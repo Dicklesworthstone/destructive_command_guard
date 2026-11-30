@@ -17705,6 +17705,8 @@ fn proven_posix_pipeline_executable_view(
     if root.get_inner_node().has_error() {
         return Ok(None);
     }
+    let binding_scopes = binding_scope_needs_ast(command)
+        .then(|| parent_shell_binding_scopes_from_ast(root.clone()));
     let parent_bindings: Vec<_> = root
         .children()
         .filter(|node| node.kind().as_ref() == "variable_assignment")
@@ -17712,7 +17714,12 @@ fn proven_posix_pipeline_executable_view(
             let range = node.range();
             let name = node.field("name")?;
             (name.kind().as_ref() == "variable_name"
-                && segment_binding_reaches_parent_shell(command, range.start, range.end))
+                && segment_binding_reaches_parent_shell(
+                    command,
+                    range.start,
+                    range.end,
+                    binding_scopes.as_ref(),
+                ))
             .then(|| (name.text().into_owned(), range.end))
         })
         .collect();
@@ -17742,19 +17749,20 @@ fn proven_posix_pipeline_executable_view(
             continue;
         }
         let mut pipeline_start = index;
-        while pipeline_start > 0
-            && separators[pipeline_start - 1] == PosixListSeparator::Pipe
-        {
+        while pipeline_start > 0 && separators[pipeline_start - 1] == PosixListSeparator::Pipe {
             pipeline_start -= 1;
         }
         // A general shell invocation can mutate scalars through builtins,
         // arithmetic subscripts, loaded code, or history execution. Do not
         // borrow the deny-only model's broader stepping rules for an allow
         // proof. Sibling stages are excluded: they inherit this same prefix.
-        if ranges[..pipeline_start].iter().any(|&(prefix_start, prefix_end)| {
-            posix_executable_assignment_parts(&view.command[prefix_start..prefix_end])
-                .is_none_or(|(_, raw)| literal_posix_executable_value(raw).is_none())
-        }) {
+        if ranges[..pipeline_start]
+            .iter()
+            .any(|&(prefix_start, prefix_end)| {
+                posix_executable_assignment_parts(&view.command[prefix_start..prefix_end])
+                    .is_none_or(|(_, raw)| literal_posix_executable_value(raw).is_none())
+            })
+        {
             continue;
         }
         let (start, end) = ranges[index];
@@ -17764,11 +17772,9 @@ fn proven_posix_pipeline_executable_view(
         };
         let original_argv0 = original_start + argv0.start..original_start + argv0.end;
         if !executable_ranges.contains(&(original_argv0.start, original_argv0.end))
-            || !parent_bindings
-                .iter()
-                .any(|(bound_name, bound_end)| {
-                    bound_name == &name && *bound_end <= original_ranges[pipeline_start].0
-                })
+            || !parent_bindings.iter().any(|(bound_name, bound_end)| {
+                bound_name == &name && *bound_end <= original_ranges[pipeline_start].0
+            })
         {
             continue;
         }
@@ -34346,6 +34352,11 @@ fn resolve_variable_bindings(
         } else {
             Vec::new()
         };
+    // Segmentation deliberately retains comment text. When comments or line
+    // continuations can obscure a separator, or an entire list may be
+    // backgrounded, parse once for every candidate in this proof, including
+    // the conditional-binding extensions below.
+    let binding_scopes = parent_shell_binding_scopes(source);
     let mut values: Option<Vec<String>> = None;
     for &(start, end) in segment_ranges {
         if end > segment_start {
@@ -34353,6 +34364,12 @@ fn resolve_variable_bindings(
         }
         let segment = source.get(start..end).map(str::trim)?;
         if segment.is_empty() {
+            continue;
+        }
+        if binding_scopes
+            .as_ref()
+            .is_some_and(|scopes| scopes.contains_comment(start, end))
+        {
             continue;
         }
         // A binding inside a command or process substitution runs in a
@@ -34364,6 +34381,14 @@ fn resolve_variable_bindings(
         // never binding sources but still run the mutation-hazard check
         // below, keeping a nested `NAME=` an outright refusal.
         let nested = segment_range_is_nested(segment_ranges, start, end);
+        // A loop's first body command inherits the value its own header just
+        // assigned, even when the whole loop runs in a pipeline/background
+        // shell. That local proof says nothing about uses after the loop.
+        let loop_header_reaches_first_use = posix_for_loop_binds(segment, name)
+            && binding_scopes
+                .as_ref()
+                .is_some_and(|scopes| scopes.for_headers.contains(&(start, end)))
+            && for_header_binds_first_body_command(source, end, segment_start);
         // Being a top-level segment is not enough: the shell must actually
         // perform the assignment, in this shell, before the use (#426). A
         // segment that fails this still falls through to the hazard checks
@@ -34377,12 +34402,25 @@ fn resolve_variable_bindings(
             && !heredoc_bodies
                 .iter()
                 .any(|(body, _)| body.start < end && start < body.end)
-            && (segment_binding_reaches_parent_shell(source, start, end)
+            // A conditional exception still needs an actual parent-shell
+            // statement: assignment-looking comment text is never a binding.
+            && binding_scopes
+                .as_ref()
+                .is_none_or(|scopes| {
+                    scopes.bindings.contains_key(&(start, end)) || loop_header_reaches_first_use
+                })
+            && (segment_binding_reaches_parent_shell(
+                source,
+                start,
+                end,
+                binding_scopes.as_ref(),
+            )
                 || (matches!(mode, VariableResolution::Redirect { .. })
                     && source
                         .get(..start)
                         .is_some_and(|prefix| prefix.trim_end().ends_with("&&"))
                     && conditional_binding_dominates_redirect(source, end, segment_start))
+                || loop_header_reaches_first_use
                 || (posix_for_loop_binds(segment, name)
                     && conditional_for_header_binds_first_body_command(
                         source,
@@ -35274,6 +35312,148 @@ fn segment_range_is_nested(segment_ranges: &[(usize, usize)], start: usize, end:
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParentShellBindingScope {
+    Unconditional,
+    Conditional,
+}
+
+#[derive(Default)]
+struct ParentShellBindingScopes {
+    bindings: HashMap<(usize, usize), ParentShellBindingScope>,
+    for_headers: HashSet<(usize, usize)>,
+    comments: Vec<Range<usize>>,
+}
+
+impl ParentShellBindingScopes {
+    fn contains_comment(&self, start: usize, end: usize) -> bool {
+        let index = self.comments.partition_point(|range| range.end <= start);
+        self.comments
+            .get(index)
+            .is_some_and(|range| range.start <= start && end <= range.end)
+    }
+}
+
+/// The byte separator check remains sufficient for the ordinary fast path.
+/// Comments and escaped newlines can hide the actual preceding operator or
+/// make a segmented assignment nothing more than comment text. An ampersand
+/// can background an entire AND/OR list, including its first assignment.
+fn binding_scope_needs_ast(source: &str) -> bool {
+    source.contains(['#', '&']) || source.contains("\\\n") || source.contains("\\\r\n")
+}
+
+fn parent_shell_binding_scopes(source: &str) -> Option<ParentShellBindingScopes> {
+    if !binding_scope_needs_ast(source) {
+        return None;
+    }
+    // An empty index is a refused structural proof, not a fallback to the
+    // ambiguous byte check. Keep the parser and its walk bounded.
+    if source.len() > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
+        || crate::heredoc::longest_pipeline_stages(source)
+            > crate::heredoc::MAX_PARSED_PIPELINE_STAGES
+    {
+        return Some(ParentShellBindingScopes::default());
+    }
+    Some(
+        crate::heredoc::try_parse_shell_ast(source)
+            .ok()
+            .filter(|ast| !ast.root().get_inner_node().has_error())
+            .map_or_else(ParentShellBindingScopes::default, |ast| {
+                parent_shell_binding_scopes_from_ast(ast.root())
+            }),
+    )
+}
+
+/// Record executable binding syntax separately from whether it is conditional.
+/// The latter distinction preserves the existing redirect-AND and first-loop-
+/// command dominance proofs without letting either accept a pipeline stage or
+/// assignment-looking comment. Callers reuse this index across candidates.
+fn parent_shell_binding_scopes_from_ast<D: Doc>(
+    root: ast_grep_core::Node<'_, D>,
+) -> ParentShellBindingScopes {
+    const MAX_BINDING_SCOPE_NODES: usize = 16_384;
+    let mut scopes = ParentShellBindingScopes::default();
+    for (visited, node) in root.dfs().enumerate() {
+        if visited == MAX_BINDING_SCOPE_NODES || node.is_error() || node.is_missing() {
+            return ParentShellBindingScopes::default();
+        }
+        let kind = node.kind();
+        if kind.as_ref() == "comment" {
+            scopes.comments.push(node.range());
+            continue;
+        }
+        if !matches!(
+            kind.as_ref(),
+            "variable_assignment"
+                | "variable_assignments"
+                | "declaration_command"
+                | "for_statement"
+        ) {
+            continue;
+        }
+        let mut range = node.range();
+        if kind.as_ref() == "for_statement" {
+            let Some(variable) = node.field("variable") else {
+                continue;
+            };
+            // A segment covers the header, not the whole loop. Comments
+            // between its terminator and `do` do not belong to that header.
+            range.end = node
+                .field_children("value")
+                .last()
+                .map_or(variable.range().end, |value| value.range().end);
+            scopes.for_headers.insert((range.start, range.end));
+        }
+        if let Some(scope) = ast_parent_shell_binding_scope(node) {
+            scopes.bindings.insert((range.start, range.end), scope);
+        }
+    }
+    scopes.comments.sort_unstable_by_key(|range| range.start);
+    scopes
+}
+
+fn ast_parent_shell_binding_scope<D: Doc>(
+    mut node: ast_grep_core::Node<'_, D>,
+) -> Option<ParentShellBindingScope> {
+    let mut scope = ParentShellBindingScope::Unconditional;
+    for _ in 0..64 {
+        // An entire AND/OR list can be backgrounded. Check each ancestor's
+        // terminator, rather than only the assignment's immediate suffix.
+        if node
+            .next_all()
+            .find(|sibling| sibling.kind().as_ref() != "comment")
+            .is_some_and(|sibling| sibling.kind().as_ref() == "&")
+        {
+            return None;
+        }
+        let parent = node.parent()?;
+        match parent.kind().as_ref() {
+            "program" => return Some(scope),
+            "variable_assignments" | "declaration_command" => {}
+            "redirected_statement"
+                if parent
+                    .field("body")
+                    .is_some_and(|body| body.range() == node.range()) => {}
+            "list" => {
+                if let Some(previous) = node
+                    .prev_all()
+                    .find(|sibling| sibling.kind().as_ref() != "comment")
+                {
+                    if !matches!(previous.kind().as_ref(), "&&" | "||") {
+                        return None;
+                    }
+                    scope = ParentShellBindingScope::Conditional;
+                }
+            }
+            // In particular, pipeline, subshell, function, and branch/loop
+            // body bindings cannot establish the parent shell's later value.
+            _ => return None,
+        }
+        node = parent;
+    }
+    None
+}
+
 /// Whether an assignment in this segment is one the PARENT shell performs,
 /// unconditionally, before the segment that uses the value (#426).
 ///
@@ -35297,7 +35477,7 @@ fn segment_range_is_nested(segment_ranges: &[(usize, usize)], start: usize, end:
 ///
 /// | before | meaning | verdict |
 /// |--------|---------|---------|
-/// | `\|` or `\|\|` or `&&` | pipeline stage, or conditional | reject |
+/// | `\|`, `\|&`, `\|\|` or `&&` | pipeline stage, or conditional | reject |
 /// | single `&` | the PREVIOUS command was backgrounded | accept |
 /// | `;`, newline, start | ordinary sequencing | accept |
 ///
@@ -35311,7 +35491,15 @@ fn segment_range_is_nested(segment_ranges: &[(usize, usize)], start: usize, end:
 /// `false \|\| D=/tmp/x` is rejected although bash does run it. That is an
 /// over-block, which costs one denial; the direction that matters is not
 /// trusting a value the shell never assigned.
-fn segment_binding_reaches_parent_shell(source: &str, start: usize, end: usize) -> bool {
+fn segment_binding_reaches_parent_shell(
+    source: &str,
+    start: usize,
+    end: usize,
+    scopes: Option<&ParentShellBindingScopes>,
+) -> bool {
+    if let Some(scopes) = scopes {
+        return scopes.bindings.get(&(start, end)) == Some(&ParentShellBindingScope::Unconditional);
+    }
     let bytes = source.as_bytes();
 
     // Separator immediately before the segment.
@@ -35325,7 +35513,7 @@ fn segment_binding_reaches_parent_shell(source: &str, start: usize, end: usize) 
         match previous {
             // A pipe in either spelling, and `&&`, all disqualify.
             b'|' => return false,
-            b'&' if doubled => return false,
+            b'&' if doubled || (index >= 2 && bytes[index - 2] == b'|') => return false,
             _ => {}
         }
     }
@@ -35371,6 +35559,12 @@ fn conditional_for_header_binds_first_body_command(
     if !before.ends_with("&&") && !before.ends_with("||") {
         return false;
     }
+    for_header_binds_first_body_command(source, end, use_start)
+}
+
+/// The exact first body position is independent of the shell that owns the
+/// loop. Structural callers separately verify that this is a real header.
+fn for_header_binds_first_body_command(source: &str, end: usize, use_start: usize) -> bool {
     // The header ends at `;` or a newline, then the body opens with `do`. The
     // use segment starts at that `do` or at the command right after it.
     let Some(tail) = source.get(end..) else {
@@ -45936,7 +46130,9 @@ mod tests {
         for (source, binding, reaches) in [
             ("D=/tmp/x; rm -rf \"$D\"", "D=/tmp/x", true),
             ("echo hi | D=/tmp/x; rm -rf \"$D\"", "D=/tmp/x", false),
+            ("echo hi |& D=/tmp/x; rm -rf \"$D\"", "D=/tmp/x", false),
             ("D=/tmp/x | true; rm -rf \"$D\"", "D=/tmp/x", false),
+            ("D=/tmp/x |& true; rm -rf \"$D\"", "D=/tmp/x", false),
             ("D=/tmp/x & rm -rf \"$D\"", "D=/tmp/x", false),
             ("false && D=/tmp/x; rm -rf \"$D\"", "D=/tmp/x", false),
             ("true || D=/tmp/x; rm -rf \"$D\"", "D=/tmp/x", false),
@@ -45947,10 +46143,168 @@ mod tests {
         ] {
             let start = source.find(binding).expect("binding present");
             let end = start + binding.len();
+            let scopes = parent_shell_binding_scopes(source);
             assert_eq!(
-                segment_binding_reaches_parent_shell(source, start, end),
+                segment_binding_reaches_parent_shell(source, start, end, scopes.as_ref()),
                 reaches,
                 "{source:?}: binding {binding:?} reaches parent = {reaches}"
+            );
+        }
+    }
+
+    #[test]
+    fn binding_scope_uses_shell_syntax_across_comments_and_continuations() {
+        for (source, binding, reaches) in [
+            ("echo hi | # note\nD=/tmp/x; :", "D=/tmp/x", false),
+            ("echo hi |& # note\nD=/tmp/x; :", "D=/tmp/x", false),
+            ("false && # note\nD=/tmp/x; :", "D=/tmp/x", false),
+            ("true || # note\nD=/tmp/x; :", "D=/tmp/x", false),
+            ("echo hi | \\\nD=/tmp/x; :", "D=/tmp/x", false),
+            ("false && \\\nD=/tmp/x; :", "D=/tmp/x", false),
+            ("true || \\\nD=/tmp/x; :", "D=/tmp/x", false),
+            ("D=/tmp/x && true & :", "D=/tmp/x", false),
+            ("D=/tmp/x || true & :", "D=/tmp/x", false),
+            ("D=/tmp/x && :", "D=/tmp/x", true),
+            ("echo hi & D=/tmp/x; :", "D=/tmp/x", true),
+            ("# note; D=/tmp/x\n:", "D=/tmp/x", false),
+            ("echo hi # note; D=/tmp/x\n:", "D=/tmp/x", false),
+            ("# note\nD=/tmp/x && true & :", "D=/tmp/x", false),
+            ("# note\nD=/tmp/x | cat; :", "D=/tmp/x", false),
+            ("# note\nD=/tmp/x & :", "D=/tmp/x", false),
+            ("# note contains |& and &&\nD=/tmp/x; :", "D=/tmp/x", true),
+            ("echo hi # note\nD=/tmp/x; :", "D=/tmp/x", true),
+            ("echo hi & # note\nD=/tmp/x; :", "D=/tmp/x", true),
+            ("echo '# |& &&'; D=/tmp/x; :", "D=/tmp/x", true),
+            ("echo café; # note\nD='/tmp/#|&'; :", "D='/tmp/#|&'", true),
+            ("# note\nD=/tmp/x && :", "D=/tmp/x", true),
+            ("# note\nexport D=/tmp/x; :", "export D=/tmp/x", true),
+            ("# note\nA=x D=/tmp/x; :", "A=x D=/tmp/x", true),
+            (
+                "# note\nfor D in /tmp/x; # header comment\ndo :; done",
+                "for D in /tmp/x",
+                true,
+            ),
+            (
+                "echo hi | # note\nfor D in /tmp/x; do :; done",
+                "for D in /tmp/x",
+                false,
+            ),
+        ] {
+            let start = source.find(binding).expect("binding present");
+            let scopes = parent_shell_binding_scopes(source);
+            assert!(scopes.is_some(), "{source:?} needs structural scope");
+            assert_eq!(
+                segment_binding_reaches_parent_shell(
+                    source,
+                    start,
+                    start + binding.len(),
+                    scopes.as_ref(),
+                ),
+                reaches,
+                "{source:?}: binding {binding:?} reaches parent = {reaches}",
+            );
+        }
+    }
+
+    #[test]
+    fn structural_binding_scope_preserves_existing_dominance_proofs() {
+        for (source, use_word, mode) in [
+            (
+                "true && D=/tmp/x && printf x > \"$D\"",
+                "printf",
+                VariableResolution::Redirect {
+                    remaining_depth: MAX_REDIRECT_BINDING_DEPTH,
+                },
+            ),
+            (
+                "true && for D in /tmp/x; do mv \"$D\" out; done",
+                "mv",
+                VariableResolution::QuotedUseLiteral,
+            ),
+            (
+                "# note\ntrue && D=/tmp/x && printf x > \"$D\"",
+                "printf",
+                VariableResolution::Redirect {
+                    remaining_depth: MAX_REDIRECT_BINDING_DEPTH,
+                },
+            ),
+            (
+                "# note\ntrue && for D in /tmp/x; do mv \"$D\" out; done",
+                "mv",
+                VariableResolution::QuotedUseLiteral,
+            ),
+            (
+                "# note\nfalse || for D in /tmp/x; do mv \"$D\" out; done",
+                "mv",
+                VariableResolution::QuotedUseLiteral,
+            ),
+            (
+                "# comment; D=/etc\nD=/tmp/x; rm -rf \"$D\"",
+                "rm",
+                VariableResolution::Literal,
+            ),
+        ] {
+            assert_eq!(
+                resolve_variable_bindings(
+                    source,
+                    &command_segment_ranges(source),
+                    source.find(use_word).expect("use present"),
+                    "D",
+                    mode,
+                ),
+                Some(vec!["/tmp/x".to_owned()]),
+                "{source:?} must retain its parent-shell binding",
+            );
+        }
+        let source = "# note\ntrue || D=/tmp/x && printf x > \"$D\"";
+        assert!(
+            resolve_variable_bindings(
+                source,
+                &command_segment_ranges(source),
+                source.find("printf").unwrap(),
+                "D",
+                VariableResolution::Redirect {
+                    remaining_depth: MAX_REDIRECT_BINDING_DEPTH,
+                },
+            )
+            .is_none(),
+            "an OR-list can skip the binding even when the later redirect runs",
+        );
+    }
+
+    #[test]
+    fn structural_loop_header_proof_stays_inside_first_body_command() {
+        for source in [
+            "for D in /tmp/x; do mv \"$D\" out; done &",
+            "for D in /tmp/x; do mv \"$D\" out; done |& cat",
+        ] {
+            assert_eq!(
+                resolve_variable_bindings(
+                    source,
+                    &command_segment_ranges(source),
+                    source.find("mv").unwrap(),
+                    "D",
+                    VariableResolution::QuotedUseLiteral,
+                ),
+                Some(vec!["/tmp/x".to_owned()]),
+                "the header binds its own first body command: {source:?}",
+            );
+        }
+        for source in [
+            "for D in /tmp/x; do :; done & mv \"$D\" out",
+            "for D in /tmp/x; do :; done |& cat; mv \"$D\" out",
+            "for D in /tmp/x; do :; mv \"$D\" out; done &",
+        ] {
+            assert!(
+                resolve_variable_bindings(
+                    source,
+                    &command_segment_ranges(source),
+                    source.find("mv").unwrap(),
+                    "D",
+                    VariableResolution::QuotedUseLiteral,
+                )
+                .is_none(),
+                "a loop-local proof does not establish a later value: {source:?}",
             );
         }
     }
@@ -57646,8 +58000,7 @@ mod tests {
 
     #[test]
     fn pipeline_executable_bindings_preserve_spans_and_rule_grants_680() {
-        let command =
-            "T=/usr/bin/true; U=/usr/bin/true; $T -d | $U -f | cat; git reset --hard";
+        let command = "T=/usr/bin/true; U=/usr/bin/true; $T -d | $U -f | cat; git reset --hard";
         let expected_span = MatchSpan {
             start: command.rfind("git reset --hard").expect("Git sibling"),
             end: command.len(),
@@ -57657,15 +58010,14 @@ mod tests {
         let info = result.pattern_info.expect("Git denial");
         assert_eq!(info.pattern_name.as_deref(), Some("reset-hard"));
         assert_eq!(info.matched_span, Some(expected_span));
-        assert_eq!(info.matched_text_preview.as_deref(), Some("git reset --hard"));
+        assert_eq!(
+            info.matched_text_preview.as_deref(),
+            Some("git reset --hard")
+        );
 
         let allowed = project_allowlists_for_rule("core.git:reset-hard", "reviewed Git reset");
-        let result = evaluate_with_pack_ids_and_allowlists_at_path(
-            command,
-            &["core.git"],
-            &allowed,
-            None,
-        );
+        let result =
+            evaluate_with_pack_ids_and_allowlists_at_path(command, &["core.git"], &allowed, None);
         assert!(result.is_allowed(), "{result:?}");
         let granted = result.allowlist_override.expect("specific rule grant");
         assert_eq!(granted.matched.matched_span, Some(expected_span));
@@ -57675,13 +58027,12 @@ mod tests {
         );
 
         let command = format!("{command}; git branch -D topic");
-        let result = evaluate_with_pack_ids_and_allowlists_at_path(
-            &command,
-            &["core.git"],
-            &allowed,
-            None,
+        let result =
+            evaluate_with_pack_ids_and_allowlists_at_path(&command, &["core.git"], &allowed, None);
+        assert!(
+            result.is_denied(),
+            "a grant cannot hide its sibling: {result:?}"
         );
-        assert!(result.is_denied(), "a grant cannot hide its sibling: {result:?}");
         assert_eq!(
             result.pattern_info.and_then(|info| info.pattern_name),
             Some("branch-force-delete".to_string())

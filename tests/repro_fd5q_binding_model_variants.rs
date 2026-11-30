@@ -6,6 +6,7 @@
 //!   (d) unified quoted `"$VAR"` handling between `posix` and `unknown`
 //!   (e) bounded >64 assignment handling without blanket fail-closed on later unrelated vars
 //!   (f) #680: inherited literal bindings retain their proof inside pipelines
+//!   (g) shared binding proofs distinguish parent assignments from pipeline and comment text
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -257,6 +258,99 @@ fn issue_680_unproven_or_stage_local_bindings_cannot_hide_destructive_commands()
         r#"T=/usr/bin/true; $T -d "$(git reset --hard)" | cat"#,
     ] {
         assert_binding_verdict(command, "deny", None);
+    }
+}
+
+#[test]
+fn parent_binding_proofs_reject_pipeline_conditional_and_comment_assignments() {
+    // These prefixes never establish an unconditional binding in the parent
+    // shell. The apparent temporary path must not authorize use of an ambient
+    // variable by any of the shared resolver's permission-lifting callers.
+    for prefix in [
+        "echo x |& D=/tmp/dcg-scope; ",
+        "echo x | # pipeline continues\nD=/tmp/dcg-scope\n",
+        "echo x |& # pipeline continues\nD=/tmp/dcg-scope\n",
+        "false && # assignment is skipped\nD=/tmp/dcg-scope\n",
+        "true || # assignment is skipped\nD=/tmp/dcg-scope\n",
+        "echo x | \\\nD=/tmp/dcg-scope\n",
+        "false && \\\nD=/tmp/dcg-scope\n",
+        "true || \\\nD=/tmp/dcg-scope\n",
+        "# comment; D=/tmp/dcg-scope\n",
+        "echo x # comment; D=/tmp/dcg-scope\n",
+        "D=/tmp/dcg-scope && true & ",
+        "D=/tmp/dcg-scope || true & ",
+    ] {
+        for use_site in [
+            r#"rm -rf "$D""#,
+            r#"mv "$D" /tmp/dcg-destination"#,
+            r#"printf x > "$D""#,
+        ] {
+            assert_binding_verdict(&format!("{prefix}{use_site}"), "deny", None);
+        }
+    }
+}
+
+#[test]
+fn parent_binding_proofs_preserve_independent_literal_assignments() {
+    // Comments and operator-looking data do not prevent an independent
+    // statement from assigning in the parent. A preceding background operator
+    // affects the previous command, not this assignment.
+    for prefix in [
+        "D=/tmp/dcg-scope; ",
+        "echo x\nD=/tmp/dcg-scope\n",
+        "echo x & D=/tmp/dcg-scope; ",
+        "echo x & # prior command only\nD=/tmp/dcg-scope\n",
+        "# comment mentions |& and &&\nD=/tmp/dcg-scope\n",
+    ] {
+        for use_site in [
+            r#"rm -rf "$D""#,
+            r#"mv "$D" /tmp/dcg-destination"#,
+            r#"printf x > "$D""#,
+        ] {
+            assert_binding_verdict(&format!("{prefix}{use_site}"), "allow", None);
+        }
+    }
+    // Quoted operator data is inert in POSIX. Unknown-dialect evaluation may
+    // still refuse a variable whose binding has different PowerShell syntax.
+    for use_site in [
+        r#"rm -rf "$D""#,
+        r#"mv "$D" /tmp/dcg-destination"#,
+        r#"printf x > "$D""#,
+    ] {
+        let command = format!("echo '# |& &&'; D=/tmp/dcg-scope; {use_site}");
+        let verdict = dcg_test_verdict(&command, "posix");
+        assert_eq!(verdict["decision"].as_str(), Some("allow"), "{verdict}");
+        let (decision, stdout) = hook_decision(&command, "Bash");
+        assert_eq!(decision, "allow", "{command:?}: {stdout}");
+    }
+}
+
+#[test]
+fn background_loop_bindings_prove_local_uses_only() {
+    for use_site in [
+        r#"rm -rf "$D""#,
+        r#"mv "$D" /tmp/dcg-destination"#,
+        r#"printf x > "$D""#,
+    ] {
+        for (command, expected) in [
+            (
+                format!("for D in /tmp/dcg-scope; do {use_site}; done &"),
+                "allow",
+            ),
+            (
+                format!("true && for D in /tmp/dcg-scope; do {use_site}; done &"),
+                "allow",
+            ),
+            (
+                format!("for D in /tmp/dcg-scope; do :; done & {use_site}"),
+                "deny",
+            ),
+        ] {
+            let verdict = dcg_test_verdict(&command, "posix");
+            assert_eq!(verdict["decision"].as_str(), Some(expected), "{verdict}");
+            let (decision, stdout) = hook_decision(&command, "Bash");
+            assert_eq!(decision, expected, "{command:?}: {stdout}");
+        }
     }
 }
 
