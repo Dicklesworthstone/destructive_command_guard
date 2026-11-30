@@ -5,6 +5,7 @@
 //!   (c) `export` / `readonly` / `declare` bindings and use-site wrappers (`sudo`, `env`, `time`, `exec`, `command`, `nohup`, `nice`)
 //!   (d) unified quoted `"$VAR"` handling between `posix` and `unknown`
 //!   (e) bounded >64 assignment handling without blanket fail-closed on later unrelated vars
+//!   (f) #680: inherited literal bindings retain their proof inside pipelines
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -96,6 +97,167 @@ fn hook_decision(command: &str, tool_name: &str) -> (String, String) {
         .unwrap_or("unknown")
         .to_string();
     (decision, stdout)
+}
+
+fn assert_binding_verdict(command: &str, expected: &str, rule: Option<&str>) {
+    for dialect in ["posix", "unknown"] {
+        let verdict = dcg_test_verdict(command, dialect);
+        assert_eq!(
+            verdict["decision"].as_str(),
+            Some(expected),
+            "{command:?} ({dialect}): {verdict}"
+        );
+        if let Some(rule) = rule {
+            assert_eq!(
+                verdict["rule_id"].as_str(),
+                Some(rule),
+                "resolved command must keep its rule: {command:?} ({dialect}): {verdict}"
+            );
+        }
+    }
+    let (decision, stdout) = hook_decision(command, "Bash");
+    assert_eq!(decision, expected, "hook: {command:?}: {stdout}");
+    if let Some(rule) = rule {
+        let verdict: serde_json::Value = serde_json::from_str(&stdout).expect("hook denial JSON");
+        assert_eq!(
+            verdict["hookSpecificOutput"]["ruleId"].as_str(),
+            Some(rule),
+            "hook must keep the resolved command's rule: {command:?}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn issue_680_literal_executable_bindings_allow_benign_pipelines() {
+    for command in [
+        "T=/usr/bin/true; $T -d | cat",
+        "T=/usr/bin/true; $T -D | cat",
+        "T=/usr/bin/true; $T -f | cat",
+        "T=/usr/bin/true; $T -dump | grep -c y",
+        r#"T=/usr/bin/true; "$T" -d | cat"#,
+        "T=/usr/bin/true; ${T} -D | cat",
+        r#"T='/usr/bin/true'; "${T}" -f | cat"#,
+        "T=/usr/bin/true\n$T -d | cat",
+        "T=/usr/bin/true; $T -d |& cat",
+        "T=/usr/bin/true; echo x | $T -d",
+        "T=/usr/bin/true; echo x | $T -d | cat",
+        "T=/usr/bin/true; $T -d | $T -f",
+        r#"LSR=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister; $LSR -dump 2>/dev/null | grep -c "identifier: *com.example.app$""#,
+        // Literal and non-pipeline controls from the issue remain allowed.
+        "/usr/bin/true -dump | grep -c y",
+        "T=/usr/bin/true; $T -d x",
+        "T=/usr/bin/true; $T -dump",
+        "T=/usr/bin/true; $T -x | cat",
+        // Reconstruct the complete pipeline so literal stdin stays analyzable.
+        "S=sh; printf 'echo safe' | $S",
+    ] {
+        assert_binding_verdict(command, "allow", None);
+    }
+}
+
+#[test]
+fn issue_680_bound_pipeline_producer_preserves_literal_dialect_policy() {
+    let bound = "P=printf; $P 'echo safe' | sh";
+    // POSIX quoting preserves the executable word. Unknown dialect analysis
+    // must still apply its conservative PowerShell view to that literal form.
+    let literal = "P=printf; 'printf' 'echo safe' | sh";
+    for dialect in ["posix", "unknown"] {
+        let bound_verdict = dcg_test_verdict(bound, dialect);
+        let literal_verdict = dcg_test_verdict(literal, dialect);
+        assert_eq!(
+            bound_verdict["decision"], literal_verdict["decision"],
+            "binding must preserve literal pipeline policy ({dialect}): \
+             bound={bound_verdict}; literal={literal_verdict}"
+        );
+        if dialect == "posix" {
+            assert_eq!(
+                bound_verdict["decision"].as_str(),
+                Some("allow"),
+                "literal shell stdin must remain analyzable: {bound_verdict}"
+            );
+        }
+    }
+    let plain_literal = "printf 'echo safe' | sh";
+    let plain_verdict = dcg_test_verdict(plain_literal, "posix");
+    assert_eq!(
+        plain_verdict["decision"].as_str(),
+        Some("allow"),
+        "literal POSIX pipeline control: {plain_verdict}"
+    );
+    for command in [bound, literal, plain_literal] {
+        let (decision, stdout) = hook_decision(command, "Bash");
+        assert_eq!(decision, "allow", "Bash hook: {command:?}: {stdout}");
+    }
+}
+
+#[test]
+fn issue_680_bound_git_commands_in_pipelines_keep_destructive_rules() {
+    for (command, rule) in [
+        ("G=git; $G branch -d topic | cat", "core.git:branch-delete"),
+        (
+            r#"G=/usr/bin/git; "$G" branch -D topic | cat"#,
+            "core.git:branch-force-delete",
+        ),
+        (
+            "G=git; ${G} branch -f topic HEAD | cat",
+            "core.git:branch-force-delete",
+        ),
+        ("G=git; $G reset --hard | cat", "core.git:reset-hard"),
+        (
+            "G=git; echo x | $G reset --hard | cat",
+            "core.git:reset-hard",
+        ),
+        (
+            "G='git branch'; $G -d topic | cat",
+            "core.git:branch-delete",
+        ),
+        // A safe resolved stage cannot hide an independently destructive stage.
+        (
+            "T=/usr/bin/true; $T -d | git reset --hard",
+            "core.git:reset-hard",
+        ),
+        (
+            "T=/usr/bin/true; $T -d | cat; git reset --hard",
+            "core.git:reset-hard",
+        ),
+    ] {
+        assert_binding_verdict(command, "deny", Some(rule));
+    }
+}
+
+#[test]
+fn issue_680_unproven_or_stage_local_bindings_cannot_hide_destructive_commands() {
+    for command in [
+        "$T -d | cat",
+        "T=$OTHER; $T -d | cat",
+        "T=/usr/bin/true; read T; $T -d | cat",
+        // wait -p may unset its output variable, exposing Git as the command.
+        "T=/usr/bin/true; wait -n -p T; $T git branch -D topic | cat",
+        // Array subscripts in shell tests can execute arithmetic assignments.
+        "T=/usr/bin/true; [[ -v X[T=1] ]]; $T -d | cat",
+        // The safe conditional assignment is skipped, so Git still executes.
+        "T=git; false && T=/usr/bin/true; $T branch -d topic | cat",
+        "false && # note\nT=/usr/bin/true\n$T -d | cat",
+        // Assignments in a producer cannot prove a sibling's executable or IFS.
+        "T=/usr/bin/true | $T -d",
+        "T='git branch'; IFS= | $T -d topic",
+        // Neither |& nor a comment makes a pipeline assignment unconditional.
+        "echo hi |& T=/usr/bin/true; $T -d | cat",
+        "echo hi | # note\nT=/usr/bin/true\n$T -d | cat",
+        // A producer's assignment cannot replace the parent shell's Git binding.
+        "T=git; T=/usr/bin/true | cat; $T branch -D topic",
+        // An asynchronous assignment likewise supplies no parent-shell proof.
+        "T=git; T=/usr/bin/true & $T branch -f topic HEAD | cat",
+        // An altered command lookup cannot lend its benign spelling as proof.
+        "hash -p /usr/bin/git true; T=true; $T branch -D topic | cat",
+        // Resolving either endpoint must retain the stdin producer/consumer edge.
+        "S=sh; printf 'git reset --hard' | $S",
+        "P=printf; $P 'git reset --hard' | sh",
+        // Arguments to an otherwise harmless stage may still execute commands.
+        r#"T=/usr/bin/true; $T -d "$(git reset --hard)" | cat"#,
+    ] {
+        assert_binding_verdict(command, "deny", None);
+    }
 }
 
 #[test]

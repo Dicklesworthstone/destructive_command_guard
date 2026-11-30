@@ -16493,6 +16493,13 @@ struct PosixExecutableAssignmentModel {
     invocations: Vec<ModeledPosixExecutableInvocation>,
 }
 
+#[derive(Debug)]
+struct ProvenPosixPipelineView {
+    command: String,
+    /// Original and reconstructed argv0 ranges, ordered by source position.
+    replacements: Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>,
+}
+
 const MAX_POSIX_EXECUTABLE_BINDINGS: usize = 64;
 const MAX_POSIX_EXECUTABLE_OVERFLOW_NAMES: usize = 512;
 const MAX_POSIX_EXECUTABLE_BRANCH_VALUES: usize = 4;
@@ -17643,6 +17650,208 @@ fn classify_posix_list_separator(separator: &str) -> PosixListSeparator {
         "|" | "|&" => PosixListSeparator::Pipe,
         "&" => PosixListSeparator::Background,
         _ => PosixListSeparator::Other,
+    }
+}
+
+/// Resolve proven executable words without separating a pipeline's endpoints
+/// (#680). The deny-only assignment model can enumerate possible values, but
+/// cannot discharge the original dynamic-executable finding. Its segment mask
+/// is also unsuitable here: evaluating a consumer alone loses the source on
+/// its stdin. This view changes only argv0 and evaluates the complete source.
+///
+/// Root-level assignments supply scope evidence; the shared strict binding
+/// proof supplies value and expansion evidence. Each stage inherits bindings
+/// at pipeline entry, not assignments or mutations in a sibling stage. Only a
+/// literal-assignment prefix can lift a denial: other shell commands keep the
+/// existing deny-only model. In particular, a stage assignment never becomes a
+/// parent binding, including after `|&` or a comment continuing a pipe. Batch
+/// the replacements into one bounded recursive evaluation.
+#[allow(clippy::too_many_lines)]
+fn proven_posix_pipeline_executable_view(
+    command: &str,
+    dialect: ShellDialect,
+    deadline: Option<&Deadline>,
+) -> Result<Option<ProvenPosixPipelineView>, ()> {
+    if !matches!(dialect, ShellDialect::Posix | ShellDialect::Unknown)
+        || !command.contains('$')
+        || !command.contains('=')
+        || !command.contains('|')
+        || command.len() > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
+    {
+        return Ok(None);
+    }
+    let original_ranges = top_level_segment_ranges(command);
+    if original_ranges.len() > MAX_POSIX_EXECUTABLE_SEGMENTS
+        || !redirect_proof_has_simple_scope(command)
+    {
+        return Ok(None);
+    }
+    let separators: Vec<_> = original_ranges
+        .windows(2)
+        .map(|pair| classify_posix_list_separator(&command[pair[0].1..pair[1].0]))
+        .collect();
+    if !separators.contains(&PosixListSeparator::Pipe)
+        || separators.iter().any(|separator| {
+            matches!(
+                separator,
+                PosixListSeparator::Background | PosixListSeparator::Other
+            )
+        })
+    {
+        return Ok(None);
+    }
+    let ast = crate::heredoc::parse_shell_ast(command);
+    let root = ast.root();
+    if root.get_inner_node().has_error() {
+        return Ok(None);
+    }
+    let parent_bindings: Vec<_> = root
+        .children()
+        .filter(|node| node.kind().as_ref() == "variable_assignment")
+        .filter_map(|node| {
+            let range = node.range();
+            let name = node.field("name")?;
+            (name.kind().as_ref() == "variable_name"
+                && segment_binding_reaches_parent_shell(command, range.start, range.end))
+            .then(|| (name.text().into_owned(), range.end))
+        })
+        .collect();
+    if parent_bindings.is_empty() || parent_bindings.len() > MAX_POSIX_EXECUTABLE_BINDINGS {
+        return Ok(None);
+    }
+    let executable_ranges: HashSet<_> = root
+        .dfs()
+        .filter(|node| node.kind().as_ref() == "command_name")
+        .map(|node| (node.range().start, node.range().end))
+        .collect();
+    let mut ranges = original_ranges.clone();
+    let mut view = ProvenPosixPipelineView {
+        command: command.to_string(),
+        replacements: Vec::new(),
+    };
+    for (index, &(original_start, _)) in original_ranges.iter().enumerate() {
+        if deadline_exceeded(deadline) {
+            return Err(());
+        }
+        if separators.get(index) != Some(&PosixListSeparator::Pipe)
+            && index
+                .checked_sub(1)
+                .and_then(|previous| separators.get(previous))
+                != Some(&PosixListSeparator::Pipe)
+        {
+            continue;
+        }
+        let mut pipeline_start = index;
+        while pipeline_start > 0
+            && separators[pipeline_start - 1] == PosixListSeparator::Pipe
+        {
+            pipeline_start -= 1;
+        }
+        // A general shell invocation can mutate scalars through builtins,
+        // arithmetic subscripts, loaded code, or history execution. Do not
+        // borrow the deny-only model's broader stepping rules for an allow
+        // proof. Sibling stages are excluded: they inherit this same prefix.
+        if ranges[..pipeline_start].iter().any(|&(prefix_start, prefix_end)| {
+            posix_executable_assignment_parts(&view.command[prefix_start..prefix_end])
+                .is_none_or(|(_, raw)| literal_posix_executable_value(raw).is_none())
+        }) {
+            continue;
+        }
+        let (start, end) = ranges[index];
+        let Some((name, argv0, quoted, false)) = posix_variable_argv0(&view.command[start..end])
+        else {
+            continue;
+        };
+        let original_argv0 = original_start + argv0.start..original_start + argv0.end;
+        if !executable_ranges.contains(&(original_argv0.start, original_argv0.end))
+            || !parent_bindings
+                .iter()
+                .any(|(bound_name, bound_end)| {
+                    bound_name == &name && *bound_end <= original_ranges[pipeline_start].0
+                })
+        {
+            continue;
+        }
+        let Some(values) = resolve_variable_bindings(
+            &view.command,
+            &ranges,
+            ranges[pipeline_start].0,
+            &name,
+            VariableResolution::RedirectLiteral,
+        ) else {
+            continue;
+        };
+        let [value] = values.as_slice() else {
+            continue;
+        };
+        if !literal_posix_argument_atom(value)
+            || value.len() > MAX_POSIX_EXECUTABLE_VALUE_BYTES
+            || (!value.contains('/')
+                && (std::env::var_os(format!("BASH_FUNC_{value}%%")).is_some()
+                    || crate::heredoc::shell_name_may_be_rebound(&view.command, value)))
+        {
+            continue;
+        }
+        let Ok((replacement, false)) =
+            render_posix_executable_expansion(value, quoted, ModeledPosixIfs::Default)
+        else {
+            continue;
+        };
+        if view.command.len() - argv0.len() + replacement.len()
+            > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
+        {
+            return Ok(None);
+        }
+        let resolved_argv0 = start + argv0.start..start + argv0.start + replacement.len();
+        view.command
+            .replace_range(start + argv0.start..start + argv0.end, &replacement);
+        ranges[index].1 = end - argv0.len() + replacement.len();
+        for (later_start, later_end) in &mut ranges[index + 1..] {
+            *later_start = *later_start - argv0.len() + replacement.len();
+            *later_end = *later_end - argv0.len() + replacement.len();
+        }
+        view.replacements.push((original_argv0, resolved_argv0));
+    }
+    Ok((!view.replacements.is_empty()).then_some(view))
+}
+
+fn remap_posix_pipeline_result(
+    result: &mut EvaluationResult,
+    view: &ProvenPosixPipelineView,
+    command: &str,
+) {
+    let boundary = |offset: usize, is_end: bool| -> Option<usize> {
+        let mut original_tail = 0usize;
+        let mut resolved_tail = 0usize;
+        for (original, resolved) in &view.replacements {
+            if offset <= resolved.start {
+                return original_tail.checked_add(offset.checked_sub(resolved_tail)?);
+            }
+            if offset < resolved.end {
+                return Some(if is_end { original.end } else { original.start });
+            }
+            original_tail = original.end;
+            resolved_tail = resolved.end;
+        }
+        original_tail.checked_add(offset.checked_sub(resolved_tail)?)
+    };
+    let remap = |info: &mut PatternMatch| {
+        info.matched_span = info.matched_span.and_then(|span| {
+            let mapped = MatchSpan {
+                start: boundary(span.start, false)?,
+                end: boundary(span.end, true)?,
+            };
+            command.get(mapped.start..mapped.end).map(|_| mapped)
+        });
+        info.matched_text_preview = info
+            .matched_span
+            .map(|span| extract_match_preview(command, &span));
+    };
+    if let Some(info) = result.pattern_info.as_mut() {
+        remap(info);
+    }
+    if let Some(override_info) = result.allowlist_override.as_mut() {
+        remap(&mut override_info.matched);
     }
 }
 
@@ -20105,6 +20314,33 @@ fn evaluate_command_in_single_dialect_view(
     }
     if command_allowlisted_as_written(command, allowlists, project_path) {
         return EvaluationResult::allowed();
+    }
+
+    // A proven executable in a pipeline must retain the complete stdin/data
+    // flow. Returning the fully evaluated view also prevents the original
+    // `$T -d` from being misattributed to Git after `/usr/bin/true -d` passed.
+    match proven_posix_pipeline_executable_view(command, shell_dialect, deadline) {
+        Ok(Some(view)) => {
+            let mut result = evaluate_command_with_pack_order_deadline_at_path_inner(
+                &view.command,
+                enabled_keywords,
+                ordered_packs,
+                keyword_index,
+                compiled_overrides,
+                allowlists,
+                heredoc_settings,
+                allow_once_audit,
+                project_path,
+                deadline,
+                ShellDialect::Posix,
+                nested_command_depth + 1,
+                inherited_automated_stdin,
+            );
+            remap_posix_pipeline_result(&mut result, &view, command);
+            return result;
+        }
+        Err(()) => return EvaluationResult::indeterminate_due_to_budget(),
+        Ok(None) => {}
     }
 
     // A straight-line `d=docker; $d system prune -af` carries enough static
@@ -57254,6 +57490,65 @@ mod tests {
         assert_eq!(
             result.pattern_info.and_then(|info| info.pattern_name),
             Some("inline-launcher-unverified".to_string())
+        );
+    }
+
+    #[test]
+    fn pipeline_executable_bindings_do_not_consume_one_depth_per_stage_680() {
+        let stages = std::iter::repeat_n("$T -d", MAX_EMBEDDED_SHELL_DEPTH + 2)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let command = format!("T=/usr/bin/true; {stages}");
+        for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+            let result = evaluate_with_pack_ids_in_dialect(&command, &["core.git"], dialect);
+            assert!(
+                result.is_allowed(),
+                "one pipeline shares one incoming binding proof: {dialect:?}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pipeline_executable_bindings_preserve_spans_and_rule_grants_680() {
+        let command =
+            "T=/usr/bin/true; U=/usr/bin/true; $T -d | $U -f | cat; git reset --hard";
+        let expected_span = MatchSpan {
+            start: command.rfind("git reset --hard").expect("Git sibling"),
+            end: command.len(),
+        };
+        let result = evaluate_with_pack_ids_in_dialect(command, &["core.git"], ShellDialect::Posix);
+        assert!(result.is_denied(), "{result:?}");
+        let info = result.pattern_info.expect("Git denial");
+        assert_eq!(info.pattern_name.as_deref(), Some("reset-hard"));
+        assert_eq!(info.matched_span, Some(expected_span));
+        assert_eq!(info.matched_text_preview.as_deref(), Some("git reset --hard"));
+
+        let allowed = project_allowlists_for_rule("core.git:reset-hard", "reviewed Git reset");
+        let result = evaluate_with_pack_ids_and_allowlists_at_path(
+            command,
+            &["core.git"],
+            &allowed,
+            None,
+        );
+        assert!(result.is_allowed(), "{result:?}");
+        let granted = result.allowlist_override.expect("specific rule grant");
+        assert_eq!(granted.matched.matched_span, Some(expected_span));
+        assert_eq!(
+            granted.matched.matched_text_preview.as_deref(),
+            Some("git reset --hard")
+        );
+
+        let command = format!("{command}; git branch -D topic");
+        let result = evaluate_with_pack_ids_and_allowlists_at_path(
+            &command,
+            &["core.git"],
+            &allowed,
+            None,
+        );
+        assert!(result.is_denied(), "a grant cannot hide its sibling: {result:?}");
+        assert_eq!(
+            result.pattern_info.and_then(|info| info.pattern_name),
+            Some("branch-force-delete".to_string())
         );
     }
 
