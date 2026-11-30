@@ -5,6 +5,8 @@
 //! Runs the real binary in hook mode against an isolated `HOME` so every row
 //! of the report's table is exercised end to end, including the `~`
 //! expansion and the two evaluator call sites that consult the carve-out.
+//! Issue #681 also checks that harmless sibling redirects do not invalidate
+//! the creation proof, while every destructive sibling remains visible.
 //!
 //! The existing-file fixture is `~/.vimrc`: since v0.14.2 the shell rc files
 //! and the credential files are guarded by
@@ -31,8 +33,10 @@ enum Verdict {
 
 const RULES: &[&str] = &[
     "redirect-truncate-root-home",
+    "redirect-truncate-dynamic-path",
     "credential-file-write",
     "redirect-truncate-git-internals-relative",
+    "reset-hard",
 ];
 
 /// Evaluate one shell command in hook mode with `home` as `$HOME`.
@@ -49,16 +53,18 @@ fn verdict(command: &str, home: &Path) -> Verdict {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .env_clear()
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("xdg_config"))
         .env("DCG_CONFIG", &config_path)
+        .env("DCG_ALLOWLIST_SYSTEM_PATH", "")
         .env(
             "DCG_PENDING_EXCEPTIONS_PATH",
             home.join("pending_exceptions.jsonl"),
         )
         .env("DCG_SELF_HEAL_HOOK", "0")
         .env("DCG_HOOK_TIMEOUT_MS", "5000")
-        .env_remove("DCG_FAIL_CLOSED")
+        .current_dir(home)
         .spawn()
         .expect("spawn dcg");
     child
@@ -205,6 +211,194 @@ fn absent_literal_home_targets_are_creation_regardless_of_vcs() {
     assert!(!home.join(".config/héllo-wörld.toml").exists());
     assert_eq!(
         fs::read(home.join(".vimrc")).expect("dotfile survives"),
+        b"keep"
+    );
+}
+
+#[test]
+fn harmless_sibling_redirects_preserve_home_creation_681() {
+    let home = tempfile::tempdir().expect("temp home");
+    let home = home.path();
+    fs::create_dir_all(home.join("proj/tmp")).expect("existing parent");
+    fs::write(home.join("proj/tmp/existing.txt"), b"keep").expect("append target");
+
+    for command in [
+        "/usr/bin/true > ~/proj/tmp/out.txt",
+        "/usr/bin/true 2>/dev/null",
+        "/usr/bin/true 2>/dev/null > ~/proj/tmp/out.txt",
+        "/usr/bin/true > ~/proj/tmp/out.txt 2>/dev/null",
+        "/usr/bin/true 2>/dev/null>~/proj/tmp/out.txt",
+        "/usr/bin/true>~/proj/tmp/out.txt 2>/dev/null",
+        "/usr/bin/true 2>/dev/null 1>|~/proj/tmp/out.txt",
+        "/usr/bin/true >|~/proj/tmp/out.txt 2>/dev/null",
+        "/usr/bin/true 2>&1 > ~/proj/tmp/out.txt",
+        "/usr/bin/true > ~/proj/tmp/out.txt 2>&1",
+        "/usr/bin/true > ~/proj/tmp/out.txt 2>~/proj/tmp/err.txt",
+        "/usr/bin/true 2>/dev/null > ~/proj/tmp/out.txt > ~/proj/tmp/second.txt",
+        "/usr/bin/true > ~/proj/tmp/out.txt > ~/proj/tmp/second.txt 2>/dev/null",
+        "/usr/bin/true 2>'/dev/null' > ~/proj/tmp/out.txt",
+        "/usr/bin/true > ~/proj/tmp/out.txt 42>/dev/null",
+        "/usr/bin/true 2>/tmp/dcg-681.err > ~/proj/tmp/out.txt",
+        "/usr/bin/true > ~/proj/tmp/out.txt 2>build.log",
+        "/usr/bin/true 2>>~/proj/tmp/existing.txt > ~/proj/tmp/out.txt",
+        "/usr/bin/true > ~/proj/tmp/out.txt 2>>~/proj/tmp/existing.txt",
+        "env /usr/bin/true 2>/dev/null > ~/proj/tmp/out.txt",
+        "true && /usr/bin/true > ~/proj/tmp/out.txt 2>/dev/null",
+        "/usr/bin/true 2>/dev/null > ~/proj/tmp/out.txt && true",
+    ] {
+        assert_eq!(verdict(command, home), Verdict::Allow, "{command}");
+    }
+
+    for name in ["out.txt", "err.txt", "second.txt"] {
+        assert!(
+            !home.join("proj/tmp").join(name).exists(),
+            "evaluating redirects must not create {name}"
+        );
+    }
+    assert!(!home.join("build.log").exists());
+    assert_eq!(
+        fs::read(home.join("proj/tmp/existing.txt")).expect("append target survives"),
+        b"keep"
+    );
+}
+
+#[test]
+fn literal_absolute_home_creation_survives_sibling_redirects_681() {
+    // `/tmp/...` does not match the home/system rule at all. `/var/tmp/...`
+    // gives this Unix-only test a writable absolute spelling that DOES match,
+    // so the issue's literal-path reproduction must exercise the carve-out.
+    let home = tempfile::Builder::new()
+        .prefix("dcg-681-")
+        .tempdir_in("/var/tmp")
+        .expect("temp home under a protected absolute prefix");
+    let home = home.path();
+    fs::create_dir_all(home.join("proj/tmp")).expect("existing parent");
+    let target = home.join("proj/tmp/out.txt");
+    let target = target.display();
+    let pattern = destructive_command_guard::packs::REGISTRY
+        .get("core.filesystem")
+        .expect("filesystem pack")
+        .destructive_patterns
+        .iter()
+        .find(|pattern| pattern.name == Some("redirect-truncate-root-home"))
+        .expect("home truncation rule");
+    assert!(pattern.regex.is_match(&format!("/usr/bin/true > {target}")));
+
+    for command in [
+        format!("/usr/bin/true > {target}"),
+        format!("/usr/bin/true 2>/dev/null > {target}"),
+        format!("/usr/bin/true > {target} 2>/dev/null"),
+        format!("/usr/bin/true 2>/dev/null>{target}"),
+        format!("/usr/bin/true>{target} 2>/dev/null"),
+        format!("/usr/bin/true 2>/dev/null > '{target}'"),
+        format!("/usr/bin/true > \"{target}\" 2>/dev/null"),
+    ] {
+        assert_eq!(verdict(&command, home), Verdict::Allow, "{command}");
+    }
+    assert!(!home.join("proj/tmp/out.txt").exists());
+
+    fs::write(home.join("proj/tmp/out.txt"), b"keep").expect("existing target");
+    for command in [
+        format!("/usr/bin/true 2>/dev/null > {target}"),
+        format!("/usr/bin/true > {target} 2>/dev/null"),
+    ] {
+        assert_eq!(
+            verdict(&command, home),
+            Verdict::Deny("redirect-truncate-root-home"),
+            "{command}"
+        );
+    }
+    assert_eq!(
+        fs::read(home.join("proj/tmp/out.txt")).expect("target survives"),
+        b"keep"
+    );
+}
+
+#[test]
+fn home_creation_never_exempts_destructive_sibling_redirects_681() {
+    use std::os::unix::fs::symlink;
+
+    let home = tempfile::tempdir().expect("temp home");
+    let home = home.path();
+    for dir in ["proj/tmp", "proj/.git", ".ssh"] {
+        fs::create_dir_all(home.join(dir)).expect("fixture directory");
+    }
+    fs::write(home.join("proj/tmp/existing.txt"), b"keep").expect("existing target");
+    symlink("existing.txt", home.join("proj/tmp/link.txt")).expect("symlink target");
+    symlink("missing.txt", home.join("proj/tmp/dangling.txt")).expect("dangling target");
+
+    for (target, rule) in [
+        ("~/proj/tmp/existing.txt", "redirect-truncate-root-home"),
+        ("~/proj/tmp/link.txt", "redirect-truncate-root-home"),
+        ("~/proj/tmp/dangling.txt", "redirect-truncate-root-home"),
+        ("~/missing-parent/out.txt", "redirect-truncate-root-home"),
+        ("/etc/absent-dcg-probe", "redirect-truncate-root-home"),
+        (
+            "~/proj/.git/config",
+            "redirect-truncate-git-internals-relative",
+        ),
+        ("~/.ssh/authorized_keys", "credential-file-write"),
+    ] {
+        for command in [
+            format!("/usr/bin/true 2>/dev/null > ~/proj/tmp/new.txt > {target}"),
+            format!("/usr/bin/true > {target} > ~/proj/tmp/new.txt 2>/dev/null"),
+        ] {
+            assert_eq!(verdict(&command, home), Verdict::Deny(rule), "{command}");
+        }
+    }
+
+    assert!(!home.join("proj/tmp/new.txt").exists());
+    assert_eq!(
+        fs::read(home.join("proj/tmp/existing.txt")).expect("existing target survives"),
+        b"keep"
+    );
+    assert!(fs::symlink_metadata(home.join("proj/tmp/dangling.txt")).is_ok());
+}
+
+#[test]
+fn home_creation_proof_keeps_dynamic_targets_and_execution_visible_681() {
+    let home = tempfile::tempdir().expect("temp home");
+    let home = home.path();
+    fs::create_dir_all(home.join("proj/tmp")).expect("existing parent");
+    fs::write(home.join("proj/tmp/existing.txt"), b"keep").expect("source fixture");
+
+    for command in [
+        "/usr/bin/true 2>$UNKNOWN > ~/proj/tmp/new.txt",
+        "/usr/bin/true > ~/proj/tmp/new.txt 2>$UNKNOWN",
+        "/usr/bin/true 2>/dev/null > ~/proj/tmp/${UNKNOWN:=out.txt}",
+        "/usr/bin/true > ~/proj/tmp/${UNKNOWN:=out.txt} 2>/dev/null",
+        "/usr/bin/true 2>/dev/null > ~/proj/tmp/$(git reset --hard)",
+        "/usr/bin/true > ~/proj/tmp/$(git reset --hard) 2>/dev/null",
+        "/usr/bin/true $(git reset --hard) 2>/dev/null > ~/proj/tmp/new.txt",
+        "git reset --hard > ~/proj/tmp/new.txt 2>/dev/null",
+        "/usr/bin/true > ~/proj/tmp/new.txt 2>/dev/null; git reset --hard",
+    ] {
+        assert!(
+            matches!(verdict(command, home), Verdict::Deny(_)),
+            "must deny {command}"
+        );
+    }
+
+    // Argument expansions run before the redirect opens its target. These
+    // copies would make the supposedly absent file exist first; neither an
+    // echo-argument mask nor wrapper normalization may hide that from the
+    // creation proof. The cp command alone is harmless and is not the denial.
+    for command in [
+        "echo > ~/proj/tmp/new.txt 2>/dev/null \"$(cp ~/proj/tmp/existing.txt ~/proj/tmp/new.txt)\"",
+        "echo 2>/dev/null > ~/proj/tmp/new.txt \"$(cp ~/proj/tmp/existing.txt ~/proj/tmp/new.txt)\"",
+        "echo > ~/proj/tmp/new.txt 2>/dev/null \"${MISSING:=$(cp ~/proj/tmp/existing.txt ~/proj/tmp/new.txt)}\"",
+        "env echo > ~/proj/tmp/new.txt 2>/dev/null \"$(cp ~/proj/tmp/existing.txt ~/proj/tmp/new.txt)\"",
+    ] {
+        assert_eq!(
+            verdict(command, home),
+            Verdict::Deny("redirect-truncate-root-home"),
+            "source expansion must invalidate the creation proof: {command}"
+        );
+    }
+    assert!(!home.join("proj/tmp/new.txt").exists());
+    assert!(!home.join("proj/tmp/out.txt").exists());
+    assert_eq!(
+        fs::read(home.join("proj/tmp/existing.txt")).expect("source fixture survives"),
         b"keep"
     );
 }

@@ -32206,7 +32206,12 @@ fn evaluate_packs_with_allowlists_at_depth(
             // Existing and unprovable targets stay denied.
             if pattern.name == Some("redirect-truncate-root-home")
                 && pack_id == "core.filesystem"
-                && redirect_targets_are_new_home_files(command_for_packs, shell_dialect)
+                && redirect_targets_are_new_home_files(
+                    command_for_packs,
+                    shell_dialect,
+                    normalized_offset.map(|offset| (original_command, offset)),
+                    Some(span),
+                )
             {
                 continue;
             }
@@ -37155,8 +37160,115 @@ fn redirect_targets_are_new_home_files_with_home(
     })
 }
 
-/// Suppress the home-path truncation rule only when every redirect target is a
-/// currently absent literal file under the home directory whose parent exists.
+/// Prove each output independently without changing the policy for any target
+/// (#681). A literal companion that this rule does not govern, such as
+/// `/dev/null` or `/tmp/out`, cannot invalidate a new-home-file proof. Append
+/// and static descriptor duplication do not truncate; every other target must
+/// still pass the existing absence proof or be outside this rule's scope.
+fn proven_home_redirect_offsets(
+    command: &str,
+    dialect: ShellDialect,
+    home: &Path,
+) -> Option<Vec<usize>> {
+    if !matches!(dialect, ShellDialect::Posix | ShellDialect::Unknown)
+        || command.len() > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
+    {
+        return None;
+    }
+    // Reuse the bounded #634 parser: inspect complete words and argv, including
+    // expansions after the redirects that could change shell state or files.
+    let redirects = posix_output_redirects_for_proof(command, false)?;
+    let targets = unquoted_output_redirect_targets(command, dialect)?;
+    if !targets.iter().map(String::as_str).eq(redirects
+        .iter()
+        .filter(|redirect| !redirect.fd_duplication)
+        .map(|redirect| redirect.target))
+    {
+        // In Unknown mode, another shell's quoting may expose an additional
+        // redirect. Never let the POSIX reading hide that target.
+        return None;
+    }
+    let pattern = REGISTRY
+        .get("core.filesystem")?
+        .destructive_patterns
+        .iter()
+        .find(|pattern| pattern.name == Some("redirect-truncate-root-home"))?;
+    let mut proved_creation = false;
+    for redirect in &redirects {
+        if redirect.append || redirect.fd_duplication {
+            continue;
+        }
+        if redirect.target.len() > MAX_REDIRECT_VALUE_BYTES {
+            return None;
+        }
+        if literal_home_redirect_path(redirect.target, home)
+            .is_some_and(|target| path_is_new_file_under_home(&target, home))
+        {
+            proved_creation = true;
+        } else if !literal_redirect_word(redirect.target)
+            || pattern.regex.is_match(&format!("> {}", redirect.target))
+        {
+            return None;
+        }
+    }
+    proved_creation.then(|| redirects.iter().map(|redirect| redirect.operator).collect())
+}
+
+/// Recover the complete source segment owning this match before granting the
+/// new composition proof. A sanitized view can omit trailing argv expansions;
+/// a normalized offset alone can also be approximate after token rewriting.
+fn home_redirect_companions_are_proven_in_source(
+    command: &str,
+    dialect: ShellDialect,
+    home: &Path,
+    source_context: Option<(&str, usize)>,
+    matched_span: Option<MatchSpan>,
+) -> bool {
+    let (Some((source, base)), Some(span)) = (source_context, matched_span) else {
+        return false;
+    };
+    if source.len() > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES {
+        return false;
+    }
+    let Some(mapped) = map_span_with_offset(span, Some(base), source.len()) else {
+        return false;
+    };
+    let Some(matched) = command.get(span.start..span.end) else {
+        return false;
+    };
+    if source.get(mapped.start..mapped.end) != Some(matched) {
+        return false;
+    }
+    let Some(operator) = matched.find('>').map(|index| mapped.start + index) else {
+        return false;
+    };
+    let ranges = command_segment_ranges(source);
+    if ranges.len() > MAX_REDIRECT_PROOF_SEGMENTS {
+        return false;
+    }
+    let Some(&(start, end)) = ranges
+        .iter()
+        .filter(|&&(start, end)| start <= base && base.saturating_add(command.len()) <= end)
+        .min_by_key(|&&(start, end)| end - start)
+    else {
+        return false;
+    };
+    let source_segment = &source[start..end];
+    if !proven_home_redirect_offsets(source_segment, dialect, home)
+        .is_some_and(|offsets| offsets.contains(&(operator - start)))
+    {
+        return false;
+    }
+    // The regex span can stop at `~/` or `/home/`. A rewritten source map
+    // must not attach that shared prefix to a different complete destination.
+    // Prove the detection view too unless it is exactly the source segment.
+    source_segment == command
+        || proven_home_redirect_offsets(command, dialect, home)
+            .is_some_and(|offsets| offsets.contains(&(operator - base)))
+}
+
+/// Suppress the home-path truncation rule only when every governed truncating
+/// target is a currently absent literal home file whose parent exists.
 ///
 /// The hazard this rule models is `O_TRUNC` destroying existing contents. A
 /// target that does not exist has no contents to destroy, so creating it is
@@ -37170,8 +37282,10 @@ fn redirect_targets_are_new_home_files_with_home(
 ///
 /// This is intentionally evaluated only after the destructive redirect regex
 /// has matched, so ordinary hook traffic pays no filesystem cost. Existing
-/// files, symlinks, missing parents, dynamic targets, system paths, paths
-/// outside the caller's home, and `.git` internals remain denied.
+/// files, symlinks, missing parents, dynamic targets, protected system paths,
+/// and `.git` internals remain denied. Independently harmless companions do
+/// not invalidate the proof, but only a complete original-source reading can
+/// grant that additional composition (#681).
 ///
 /// The existence check cannot make the shell's later `open()` atomic: a file
 /// created between this check and the command running would be truncated.
@@ -37179,12 +37293,25 @@ fn redirect_targets_are_new_home_files_with_home(
 /// #337, it requires a concurrent writer racing the agent's own command, and
 /// it is exactly what `dcg create-new` exists for when exclusive creation must
 /// be guaranteed.
-fn redirect_targets_are_new_home_files(command: &str, dialect: ShellDialect) -> bool {
+fn redirect_targets_are_new_home_files(
+    command: &str,
+    dialect: ShellDialect,
+    source_context: Option<(&str, usize)>,
+    matched_span: Option<MatchSpan>,
+) -> bool {
     if NonlocalFilesystemScope::active() {
         return false;
     }
-    crate::config::home_dir()
-        .is_some_and(|home| redirect_targets_are_new_home_files_with_home(command, dialect, &home))
+    crate::config::home_dir().is_some_and(|home| {
+        redirect_targets_are_new_home_files_with_home(command, dialect, &home)
+            || home_redirect_companions_are_proven_in_source(
+                command,
+                dialect,
+                &home,
+                source_context,
+                matched_span,
+            )
+    })
 }
 
 /// Apply the truncating-redirect policy to a PowerShell writer's bound file operand.
@@ -40765,7 +40892,16 @@ fn evaluate_pack_destructive_patterns(
                 continue;
             }
             if pattern.name == Some("redirect-truncate-root-home")
-                && redirect_targets_are_new_home_files(redirect_syntax_command, shell_dialect)
+                && redirect_targets_are_new_home_files(
+                    redirect_syntax_command,
+                    shell_dialect,
+                    normalized_offset
+                        .map(|offset| (original_command, offset.saturating_add(slice_offset))),
+                    matched_span.map(|span| MatchSpan {
+                        start: span.start.saturating_sub(slice_offset),
+                        end: span.end.saturating_sub(slice_offset),
+                    }),
+                )
             {
                 continue;
             }
@@ -57927,6 +58063,9 @@ mod tests {
 
         // Inside a worktree (unchanged from #337).
         allowed("echo hi > ~/repo/docs/new.md");
+        // The #681 composition parser is deliberately stricter about named
+        // descriptors; preserve the existing single-target absence proof.
+        allowed("true {fd}> ~/repo/docs/new.md");
         // A native Windows path in a POSIX redirect is backslash escapes, so
         // the carve-out correctly declines it there (fail closed).
         if cfg!(unix) {
@@ -57981,6 +58120,138 @@ mod tests {
         denied("echo hi > \"~/absent.txt\"");
         // Ordinary punctuation and non-ASCII names are still literal.
         allowed("echo hi > ~/.config/héllo-wörld+v1,2@x%y=z:w.toml");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_home_redirects_compose_with_safe_targets_issue_681() {
+        let home = tempfile::tempdir().expect("temp home");
+        fs::create_dir(home.path().join("notes")).expect("parent directory");
+        fs::write(home.path().join("notes/existing.txt"), b"keep").expect("existing file");
+        let absolute = home.path().join("notes/new.txt");
+
+        for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+            for command in [
+                "true 2>/dev/null > ~/notes/new.txt".to_string(),
+                "true > ~/notes/new.txt 2>/dev/null".to_string(),
+                "true 12>'/dev/null'>|~/notes/new.txt".to_string(),
+                "true > ~/notes/new.txt 2>/tmp/diagnostics".to_string(),
+                "true > ~/notes/new.txt 2>diagnostics.log".to_string(),
+                "true > ~/notes/new.txt 2>>~/notes/existing.txt".to_string(),
+                "true 2>&1 > ~/notes/new.txt 3>/dev/null".to_string(),
+                "true > ~/notes/new.txt > ~/notes/other.txt 2>/dev/null".to_string(),
+                format!("true 2>/dev/null > '{}'", absolute.display()),
+                format!("true > \"{}\" 2>/dev/null", absolute.display()),
+            ] {
+                assert!(
+                    proven_home_redirect_offsets(&command, dialect, home.path()).is_some(),
+                    "{dialect:?}: {command:?}"
+                );
+            }
+            for target in [
+                "~/notes/existing.txt",
+                "~/missing/new.txt",
+                "/etc/new.txt",
+                "/var/tmp/new.txt",
+                "/dev/stdout",
+                "/dev/fd/1",
+                "$UNKNOWN",
+                "~/notes/existing.txt{,}",
+                "~/notes/existing.\"txt\"",
+                "~/notes/*",
+            ] {
+                for command in [
+                    format!("true 2>/dev/null > ~/notes/new.txt > {target}"),
+                    format!("true > {target} > ~/notes/new.txt 2>/dev/null"),
+                ] {
+                    assert!(
+                        proven_home_redirect_offsets(&command, dialect, home.path()).is_none(),
+                        "{dialect:?}: {command:?}"
+                    );
+                }
+            }
+        }
+        let ambiguous = "true 'data > /etc/old.txt' > ~/notes/new.txt 2>/dev/null";
+        assert!(
+            proven_home_redirect_offsets(ambiguous, ShellDialect::Posix, home.path()).is_some()
+        );
+        assert!(
+            proven_home_redirect_offsets(ambiguous, ShellDialect::Unknown, home.path()).is_none(),
+            "a POSIX quote cannot hide another shell's redirect"
+        );
+        assert!(!absolute.exists());
+        assert_eq!(
+            fs::read(home.path().join("notes/existing.txt")).unwrap(),
+            b"keep"
+        );
+    }
+
+    #[test]
+    fn home_redirect_composition_requires_complete_original_source_issue_681() {
+        let home = tempfile::tempdir().expect("temp home");
+        fs::write(home.path().join("old.txt"), b"keep").expect("existing target");
+        let prove = |source: &str, view: &str, base: usize, dialect| {
+            let start = view.find("> ~/").expect("matched home redirect");
+            home_redirect_companions_are_proven_in_source(
+                view,
+                dialect,
+                home.path(),
+                Some((source, base)),
+                Some(MatchSpan {
+                    start,
+                    end: start + 4,
+                }),
+            )
+        };
+        let view = "echo 2>/dev/null > ~/new.txt";
+        for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+            assert!(prove(view, view, 0, dialect));
+            let wrapped = format!("env CHECK=1 {view}");
+            assert!(prove(&wrapped, view, "env CHECK=1 ".len(), dialect));
+            let chained = format!("true; {view}");
+            assert!(prove(&chained, view, "true; ".len(), dialect));
+            for suffix in [
+                " $(touch ~/new.txt)",
+                " `touch ~/new.txt`",
+                " ${HOME:=/etc}",
+                " $((HOME=0))",
+                " 3>&1$UNKNOWN",
+            ] {
+                let source = format!("{view}{suffix}");
+                // Matching sanitization can blank or trim trailing argv. The
+                // permission-lifting proof must still read those source bytes.
+                assert!(!prove(&source, view, 0, dialect), "{source:?}");
+            }
+            assert!(!prove(view, view, 1, dialect), "unverified source offset");
+            assert!(
+                !prove(view, "echo 2>/dev/null > ~/old.txt", 0, dialect),
+                "the same root prefix cannot prove a different target"
+            );
+        }
+        let quoted = "sh -c 'true > ~/other.txt' 2>/dev/null > ~/new.txt";
+        assert!(
+            !prove(quoted, quoted, 0, ShellDialect::Posix),
+            "an outer redirect cannot prove a matched operator inside a quoted payload"
+        );
+        assert!(!home.path().join("new.txt").exists());
+    }
+
+    #[test]
+    fn home_redirect_composition_is_bounded_issue_681() {
+        let home = tempfile::tempdir().expect("temp home");
+        for count in [MAX_REDIRECT_PROOF_TARGETS, MAX_REDIRECT_PROOF_TARGETS + 1] {
+            let command = format!("true > ~/new.txt{}", " 2>/dev/null".repeat(count - 1));
+            assert_eq!(
+                proven_home_redirect_offsets(&command, ShellDialect::Posix, home.path()).is_some(),
+                count == MAX_REDIRECT_PROOF_TARGETS,
+                "a partial target list is never proof"
+            );
+        }
+        let command = format!(
+            "true {} > ~/new.txt 2>/dev/null",
+            "x".repeat(crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES)
+        );
+        assert!(proven_home_redirect_offsets(&command, ShellDialect::Posix, home.path()).is_none());
     }
 
     #[cfg(unix)]
