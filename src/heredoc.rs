@@ -10460,7 +10460,7 @@ fn literal_receiver_word(word: &str) -> bool {
     let bytes = word.as_bytes();
     bytes.first().is_some_and(u8::is_ascii_alphanumeric)
         && bytes.iter().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+            byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'-' | b'.')
         })
 }
 
@@ -10522,7 +10522,7 @@ fn configured_data_receiver_matches(command: &str, heredoc_start: usize) -> bool
                             && path.iter().all(|word| literal_receiver_word(word))
                             && words.len() > path.len()
                             && words[1..].iter().zip(path).all(|(actual, expected)| {
-                                *actual == expected
+                                *actual == expected.as_str()
                             })
                     }))
         })
