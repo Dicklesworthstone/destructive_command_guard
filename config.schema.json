@@ -81,7 +81,8 @@
         "languages": null,
         "fallback_on_parse_error": null,
         "fallback_on_timeout": null,
-        "allowlist": null
+        "allowlist": null,
+        "data_receivers": []
       }
     },
     "confidence": {
@@ -642,6 +643,14 @@
             }
           ],
           "default": null
+        },
+        "data_receivers": {
+          "description": "User-declared, parsed heredoc stdin data receivers (issue #684).\nOnly trusted user, system or explicit config layers may supply these.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HeredocDataReceiver"
+          },
+          "default": []
         }
       }
     },
@@ -754,6 +763,33 @@
       "required": [
         "path"
       ]
+    },
+    "HeredocDataReceiver": {
+      "description": "A user-trusted program that consumes specific heredoc stdin as literal data.\n\nUnlike `heredoc.allowlist.commands`, this does not exempt a command line.\nOnly a parsed heredoc body owned by the exact executable and (if listed)\na leading subcommand path is eligible for data treatment.",
+      "type": "object",
+      "properties": {
+        "program": {
+          "description": "Literal executable basename, with no path, shell metacharacters or wrapper.",
+          "type": "string",
+          "default": ""
+        },
+        "subcommands": {
+          "description": "Allowed leading subcommand word sequences (for example, [[\"search\"],\n[\"task\", \"comment\"]]). An empty list trusts every mode of this program;\nuse that only for programs that NEVER execute stdin in any mode.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "default": []
+        },
+        "reason": {
+          "description": "Human-readable justification for treating this receiver's stdin as data.",
+          "type": "string",
+          "default": ""
+        }
+      }
     },
     "ConfidenceConfig": {
       "description": "Confidence scoring configuration for ambiguous pattern matches.\n\nWhen enabled, confidence scoring analyzes the context of pattern matches\nto determine if they're likely true positives or false positives. Matches\nin data contexts (quoted strings, commit messages, search patterns) have\nlower confidence and may be downgraded from Deny to Warn.\n\n# Example Configuration (TOML)\n\n```toml\n[confidence]\nenabled = true\nwarn_threshold = 0.5\nprotect_critical = true\n```",
