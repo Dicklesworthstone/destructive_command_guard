@@ -21,7 +21,14 @@ use destructive_command_guard::packs::REGISTRY;
 use destructive_command_guard::{Config, LayeredAllowlist};
 
 fn evaluate(command: &str, dialect: ShellDialect) -> destructive_command_guard::EvaluationResult {
-    let config = Config::default();
+    evaluate_with_config(command, dialect, &Config::default())
+}
+
+fn evaluate_with_config(
+    command: &str,
+    dialect: ShellDialect,
+    config: &Config,
+) -> destructive_command_guard::EvaluationResult {
     let enabled_packs = config.enabled_pack_ids();
     let enabled_keywords = REGISTRY.collect_enabled_keywords(&enabled_packs);
     let ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
@@ -70,6 +77,120 @@ fn assert_denied(command: &str) {
             result.is_denied(),
             "{command:?} must be denied under {dialect:?}, got {result:?}"
         );
+    }
+}
+
+
+fn declared_mytool_receiver() -> Config {
+    toml::from_str(
+        r#"
+[[heredoc.data_receivers]]
+program = "mytool"
+subcommands = [["search"], ["apply"], ["task", "comment"]]
+reason = "These subcommands consume stdin as text."
+"#,
+    )
+    .expect("trusted receiver declaration parses")
+}
+
+fn assert_configured_allowed(command: &str) {
+    let config = declared_mytool_receiver();
+    for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+        let result = evaluate_with_config(command, dialect, &config);
+        assert!(
+            result.is_allowed(),
+            "configured data should be inert: {command:?} / {dialect:?} -> {result:?}"
+        );
+    }
+}
+
+fn assert_configured_denied(command: &str) {
+    let config = declared_mytool_receiver();
+    for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+        let result = evaluate_with_config(command, dialect, &config);
+        assert!(
+            result.is_denied(),
+            "configured receiver must not hide live shell: {command:?} / {dialect:?} -> {result:?}"
+        );
+    }
+}
+
+/// #684: declarations are parsed receiver contracts, not command-prefix grants.
+#[test]
+fn configured_heredoc_data_receiver_masks_only_quoted_data_body() {
+    for command in [
+        "mytool search --pattern R - <<'EOF'\ngit restore src\nEOF",
+        "mytool apply - <<'EOF'\ngit reset --hard HEAD~1\nEOF",
+        "mytool task comment - <<'EOF'\nrm -rf /home/user\nEOF",
+        "/usr/bin/mytool search - <<'EOF'\ngit restore src\nEOF",
+    ] {
+        assert_configured_allowed(command);
+    }
+
+    // A receiver declaration must not survive into a later independent
+    // evaluation where no such trust grant exists.
+    assert_denied("mytool search --pattern R - <<'EOF'\ngit restore src\nEOF");
+}
+
+/// #684: a program's executable stdin mode, or a shell's own stdin, is code.
+#[test]
+fn configured_receivers_do_not_exempt_other_subcommands_or_interpreters() {
+    for command in [
+        "mytool batch - <<'EOF'\ngit restore src\nEOF",
+        "mytool task run - <<'EOF'\ngit restore src\nEOF",
+        "mytool searches - <<'EOF'\ngit restore src\nEOF",
+        "mytool search - <<EOF\ngit restore src\nEOF",
+        "bash <<'EOF'\ngit restore src\nEOF",
+        "sh <<'EOF'\ngit restore src\nEOF",
+        "mytool search - <<'EOF' | bash\ngit restore src\nEOF",
+    ] {
+        assert_configured_denied(command);
+    }
+
+    // Even a misguided trusted declaration cannot turn a known interpreter
+    // into a text receiver.
+    let config: Config = toml::from_str(
+        r#"[[heredoc.data_receivers]]
+program = "bash"
+reason = "unsafe declaration"
+"#,
+    )
+    .expect("config");
+    let result = evaluate_with_config(
+        "bash <<'EOF'\ngit restore src\nEOF",
+        ShellDialect::Posix,
+        &config,
+    );
+    assert!(result.is_denied(), "{result:?}");
+}
+
+/// #684: wrappers, aliases and arbitrary executable paths do not establish
+/// the identity of the declared program.
+#[test]
+fn configured_receivers_reject_shadowing_and_path_spoofing() {
+    for command in [
+        "env mytool search - <<'EOF'\ngit restore src\nEOF",
+        "sudo mytool search - <<'EOF'\ngit restore src\nEOF",
+        "./mytool search - <<'EOF'\ngit restore src\nEOF",
+        "/tmp/mytool search - <<'EOF'\ngit restore src\nEOF",
+        "mytool() { bash -s; }\nmytool search - <<'EOF'\ngit restore src\nEOF",
+        "alias mytool='bash -s'\nmytool search - <<'EOF'\ngit restore src\nEOF",
+    ] {
+        assert_configured_denied(command);
+    }
+}
+
+/// #684: text after the terminator, another receiver's heredoc, and
+/// independent commands on the same line remain subject to normal scanning.
+#[test]
+fn configured_receivers_do_not_create_whole_command_bypasses() {
+    for command in [
+        "mytool search - <<'EOF'\nnotes\nEOF\ngit restore src",
+        "mytool search - <<'EOF'\ngit restore src\nEOF\ngit reset --hard",
+        "mytool search - <<'EOF'\ngit restore src\nEOF\nbash <<'RUN'\ngit restore src\nRUN",
+        "mytool search - <<'EOF'; git restore src\nnotes\nEOF",
+    ] {
+        assert_configured_denied(command);
     }
 }
 
