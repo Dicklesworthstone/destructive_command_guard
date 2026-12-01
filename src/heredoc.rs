@@ -10424,6 +10424,137 @@ fn shell_command_may_override_name(tokens: &[String], target: &str) -> bool {
 
 const SHELL_WRAPPER_COMMANDS: &[&str] = &["sudo", "env", "command", "builtin", "nohup"];
 
+thread_local! {
+    /// Trusted receiver contracts scoped to one evaluator invocation (#684).
+    /// Never read project config directly here: its automatic layer is untrusted.
+    static CONFIGURED_DATA_RECEIVERS: std::cell::RefCell<Vec<crate::config::HeredocDataReceiver>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Restore the prior receiver policy on every exit, including nested evaluation.
+pub(crate) struct DataReceiverScope {
+    previous: Vec<crate::config::HeredocDataReceiver>,
+}
+
+impl DataReceiverScope {
+    pub(crate) fn enter(receivers: &[crate::config::HeredocDataReceiver]) -> Self {
+        let previous = CONFIGURED_DATA_RECEIVERS.with(|policy| {
+            std::mem::replace(&mut *policy.borrow_mut(), receivers.to_vec())
+        });
+        Self { previous }
+    }
+}
+
+impl Drop for DataReceiverScope {
+    fn drop(&mut self) {
+        CONFIGURED_DATA_RECEIVERS.with(|policy| {
+            *policy.borrow_mut() = std::mem::take(&mut self.previous);
+        });
+    }
+}
+
+/// Only literal basenames and leading subcommand words are eligible for a
+/// receiver contract. Shell syntax, quoting, expansions, and paths must not
+/// turn a superficial string match into a data-execution proof.
+fn literal_receiver_word(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+        })
+}
+
+/// Match the owning simple command, not a raw prefix of the submitted shell
+/// program. A user declaration never grants an exemption to later statements,
+/// other pipeline stages, wrappers or overwritten receiver names.
+fn configured_data_receiver_matches(command: &str, heredoc_start: usize) -> bool {
+    if !CONFIGURED_DATA_RECEIVERS.with(|policy| !policy.borrow().is_empty()) {
+        return false;
+    }
+    // A numbered descriptor (3<<'EOF') is not the program's standard input.
+    if heredoc_start.checked_sub(1).and_then(|i| command.as_bytes().get(i))
+        .is_some_and(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let Some((lexical, wrapped)) =
+        extract_heredoc_target_resolution(command, heredoc_start)
+    else {
+        return false;
+    };
+    if wrapped || lexical.contains('\\') {
+        return false;
+    }
+    let basename = lexical.rsplit('/').next().unwrap_or(&lexical);
+    if !literal_receiver_word(basename)
+        || (lexical.contains('/') && !is_trusted_os_data_sink_path(&lexical, basename))
+        || runs_its_input_as_code(basename)
+        || SHELL_WRAPPER_COMMANDS.contains(&basename)
+        || matches!(
+            basename,
+            "ssh" | "mosh" | "su" | "doas" | "docker" | "podman"
+                | "kubectl" | "nsenter" | "chroot" | "time" | "nice"
+                | "timeout" | "stdbuf" | "setsid"
+        )
+    {
+        return false;
+    }
+
+    let Some(header) = command.get(..heredoc_start) else {
+        return false;
+    };
+    let line_start = header.rfind(['\n', '\r']).map_or(0, |at| at + 1);
+    let words = tokenize_backwards(header[line_start..].trim_end());
+    let words: Vec<&str> = words.iter().rev().map(String::as_str).collect();
+    // The first shell word must be the declared receiver, not a wrapper,
+    // environment assignment, arbitrary argument or preceding command.
+    if words.first().copied() != Some(lexical.as_str()) {
+        return false;
+    }
+
+    let declared = CONFIGURED_DATA_RECEIVERS.with(|policy| {
+        policy.borrow().iter().any(|receiver| {
+            receiver.program == basename
+                && literal_receiver_word(&receiver.program)
+                && (receiver.subcommands.is_empty()
+                    || receiver.subcommands.iter().any(|path| {
+                        !path.is_empty()
+                            && path.iter().all(|word| literal_receiver_word(word))
+                            && words.len() > path.len()
+                            && words[1..].iter().zip(path).all(|(actual, expected)| {
+                                *actual == expected
+                            })
+                    }))
+        })
+    });
+    declared && !stdin_data_sink_may_be_overridden(command, heredoc_start, basename)
+}
+
+/// The common proof for extraction and fallback paths. Each consumer must
+/// prove a real quoted heredoc with a contained data result before waiving its
+/// embedded-language scan; a pipe to an interpreter is not such a result.
+pub(crate) fn is_proven_configured_data_heredoc(command: &str, operator: usize) -> bool {
+    if !CONFIGURED_DATA_RECEIVERS.with(|policy| !policy.borrow().is_empty()) {
+        return false;
+    }
+    let Some(heredocs) = active_heredocs(command) else {
+        return false;
+    };
+    heredocs.iter().any(|heredoc| {
+        heredoc.operator_start == operator
+            && matches!(
+                heredoc.body,
+                ActiveHeredocBody::Heredoc {
+                    delimiter_quoted: true,
+                    ..
+                }
+            )
+            && heredoc.output == Some(HeredocOutput::Contained)
+            && !stdin_is_the_program(command, operator)
+            && configured_data_receiver_matches(command, operator)
+    })
+}
+
 /// Check if a command executes its heredoc/stdin content as code.
 ///
 /// Returns `true` if the command is known to NOT execute its input,
@@ -13618,11 +13749,18 @@ fn mask_non_executing_heredocs_with_policy(
         //     (python -/node -/ruby/…), which the language-aware AST path has
         //     already analyzed authoritatively (#136). Shell interpreters are
         //     excluded so real `bash <<SH … rm -rf … SH` still blocks.
+        // Configured receivers are restricted to completed quoted heredocs
+        // whose output remains data. They never apply to here-strings,
+        // unquoted expansions, redirected descriptors or executing pipelines.
+        let configured_sink = delimiter_quoted
+            && active_heredoc.output == Some(HeredocOutput::Contained)
+            && configured_data_receiver_matches(command, heredoc_start);
         let target_is_data_sink = !target_may_be_overridden
             && !stdin_is_the_program(command, heredoc_start)
             && (target_cmd.as_ref().is_some_and(|cmd| {
                 is_non_executing_heredoc_command(cmd) || is_interpreter_source_heredoc_command(cmd)
             }) || is_structured_stdin_data_sink(command, heredoc_start)
+                || configured_sink
                 || (delimiter_quoted
                     && target_cmd
                         .as_deref()
@@ -13717,9 +13855,16 @@ pub(crate) fn data_heredoc_bodies_whose_output_may_run(command: &str) -> Vec<Ran
             continue;
         };
         if body_start >= body_end
-            || !extract_heredoc_target_command(command, heredoc.operator_start)
+            || !(extract_heredoc_target_command(command, heredoc.operator_start)
                 .as_deref()
                 .is_some_and(is_non_executing_heredoc_command)
+                || (matches!(
+                    heredoc.body,
+                    ActiveHeredocBody::Heredoc {
+                        delimiter_quoted: true,
+                        ..
+                    }
+                ) && configured_data_receiver_matches(command, heredoc.operator_start)))
         {
             continue;
         }
