@@ -18736,6 +18736,10 @@ pub fn evaluate_command_with_pack_order_deadline_at_path_in_dialect(
     deadline: Option<&Deadline>,
     shell_dialect: crate::normalize::ShellDialect,
 ) -> EvaluationResult {
+    // Bind the trusted receiver policy to this call, including recursive
+    // evaluation, without leaking it across independent hook invocations.
+    let _receiver_scope =
+        crate::heredoc::DataReceiverScope::enter(&heredoc_settings.data_receivers);
     evaluate_with_completion_deadline(deadline, || {
         evaluate_command_with_pack_order_deadline_at_path_inner(
             command,
@@ -43452,7 +43456,24 @@ fn heredoc_content_is_exempt(
     let structured_stdin_sink = content.heredoc_type.is_some()
         && crate::heredoc::is_structured_stdin_data_sink(command, content.byte_range.start)
         && content.execution_target().is_none_or(target_not_overridden);
-    if non_executing_target || structured_stdin_sink {
+    // User-declared receivers are narrower than the built-in data sinks:
+    // only an AST-proven, quoted, contained heredoc belonging to the parsed
+    // command is inert. A pipeline, here-string, rebinding or interpreter
+    // receiver cannot inherit this exemption.
+    let configured_stdin_sink = content.quoted
+        && matches!(
+            content.heredoc_type,
+            Some(
+                crate::heredoc::HeredocType::Standard
+                    | crate::heredoc::HeredocType::TabStripped
+            )
+        )
+        && content.additional_execution_target.is_none()
+        && crate::heredoc::is_proven_configured_data_heredoc(
+            command,
+            content.byte_range.start,
+        );
+    if non_executing_target || structured_stdin_sink || configured_stdin_sink {
         tracing::trace!(
             target_command = ?content.execution_target(),
             "Skipping heredoc content analysis for non-executing target"
