@@ -334,6 +334,40 @@ fallback_on_parse_error = true
 fallback_on_timeout = true
 ```
 
+### Parsed heredoc data receivers (issue #684)
+
+When a local CLI reads stdin as **data**, rather than shell commands, declare
+that receiver in a trusted user, system or explicit configuration file:
+
+```toml
+[[heredoc.data_receivers]]
+program = "mytool"
+subcommands = [["search"], ["apply"], ["task", "comment"]]
+reason = "These modes accept text on stdin and never execute it"
+```
+
+This makes the quoted body of `mytool search - <<'EOF'` inert, even if it
+mentions commands such as `git restore src`. The program's *parsed executable
+word* and *leading subcommand words* must match exactly. No raw command-line
+prefix allowlisting occurs: commands after the heredoc terminator, other
+pipeline stages and unrelated subcommands such as `mytool batch` are still
+examined.
+
+This is a **trust declaration about the CLI's actual behavior**, not a general
+safety guarantee. Specify `subcommands` whenever only particular modes read
+stdin as data. Omitting it trusts every mode of that program, which is safe
+only for a program that never interprets stdin as code. Do not register shell
+interpreters or wrappers. A declaration cannot mask unquoted delimiters (the
+outer shell may evaluate `$()`), here-strings, pipelines that execute output,
+rebound aliases/functions, or a path-spoofed executable. When DCG cannot prove
+the receiver and the body boundaries, the body remains eligible for security
+scanning.
+
+Automatically discovered repository `.dcg.toml` files **cannot add** data
+receivers: granting that authority to untrusted project files would allow a
+repository to erase its own dangerous commands from analysis. Explicitly
+selecting a config with `DCG_CONFIG` is a user trust decision.
+
 CLI overrides:
 - `--heredoc-scan` / `--no-heredoc-scan`
 - `--heredoc-timeout <ms>`
