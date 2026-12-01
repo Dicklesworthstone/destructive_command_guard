@@ -6182,6 +6182,54 @@ mod tests {
     use super::*;
     use std::str::FromStr;
 
+    /// A checkout must never authorize its own code/data exemptions (#684).
+    #[test]
+    fn automatic_project_config_cannot_supply_heredoc_data_receivers() {
+        let layer: ConfigLayer = toml::from_str(
+            r#"
+[[heredoc.data_receivers]]
+program = "bash"
+subcommands = [["-s"]]
+reason = "untrusted project grant"
+"#,
+        )
+        .expect("project TOML parses");
+        let mut config = Config::default();
+        config.merge_layer(layer.into_restricted_project_policy());
+        assert!(config.heredoc.data_receivers.is_empty());
+    }
+
+    #[test]
+    fn trusted_heredoc_data_receivers_merge_without_widening_subcommands() {
+        let first: ConfigLayer = toml::from_str(
+            r#"
+[[heredoc.data_receivers]]
+program = "mytool"
+subcommands = [["search"]]
+reason = "text"
+"#,
+        )
+        .expect("first layer");
+        let second: ConfigLayer = toml::from_str(
+            r#"
+[[heredoc.data_receivers]]
+program = "mytool"
+subcommands = [["task", "comment"]]
+reason = "text"
+"#,
+        )
+        .expect("second layer");
+        let mut config = Config::default();
+        config.merge_layer(first);
+        config.merge_layer(second);
+        assert_eq!(config.heredoc.data_receivers.len(), 2);
+        assert_eq!(config.heredoc.data_receivers[0].subcommands, vec![vec!["search"]]);
+        assert_eq!(
+            config.heredoc.data_receivers[1].subcommands,
+            vec![vec!["task", "comment"]]
+        );
+    }
+
     #[test]
     fn system_config_dir_is_platform_correct() {
         let dir = system_config_dir();
