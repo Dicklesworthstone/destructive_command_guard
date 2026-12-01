@@ -1201,6 +1201,26 @@ pub(crate) fn explicitly_trusts_project_policy(start_dir: &Path) -> bool {
 /// This configuration controls Tier 1/2/3 heredoc scanning behavior. Because the
 /// hook is performance- and UX-sensitive, extraction/parse errors use a bounded
 /// fallback scanner by default.
+/// A user-trusted program that consumes specific heredoc stdin as literal data.
+///
+/// Unlike `heredoc.allowlist.commands`, this does not exempt a command line.
+/// Only a parsed heredoc body owned by the exact executable and (if listed)
+/// a leading subcommand path is eligible for data treatment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
+pub struct HeredocDataReceiver {
+    /// Literal executable basename, with no path, shell metacharacters or wrapper.
+    pub program: String,
+
+    /// Allowed leading subcommand word sequences (for example, [["search"],
+    /// ["task", "comment"]]). An empty list trusts every mode of this program;
+    /// use that only for programs that NEVER execute stdin in any mode.
+    pub subcommands: Vec<Vec<String>>,
+
+    /// Human-readable justification for treating this receiver's stdin as data.
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct HeredocConfig {
@@ -1245,6 +1265,10 @@ pub struct HeredocConfig {
 
     /// Content-based allowlist for heredocs (patterns, hashes, commands).
     pub allowlist: Option<HeredocAllowlistConfig>,
+
+    /// User-declared, parsed heredoc stdin data receivers (issue #684).
+    /// Only trusted user, system or explicit config layers may supply these.
+    pub data_receivers: Vec<HeredocDataReceiver>,
 }
 
 /// Effective heredoc scanning settings used by the evaluator.
@@ -1257,6 +1281,8 @@ pub struct HeredocSettings {
     pub fallback_on_timeout: bool,
     /// Content-based allowlist for heredocs (patterns, hashes, commands).
     pub content_allowlist: Option<HeredocAllowlistConfig>,
+    /// Parsed receiver declarations from trusted config layers.
+    pub data_receivers: Vec<HeredocDataReceiver>,
 }
 
 impl Default for HeredocSettings {
@@ -1268,6 +1294,7 @@ impl Default for HeredocSettings {
             fallback_on_parse_error: true,
             fallback_on_timeout: true,
             content_allowlist: None,
+            data_receivers: Vec::new(),
         }
     }
 }
@@ -1684,6 +1711,7 @@ impl HeredocConfig {
             fallback_on_parse_error: self.fallback_on_parse_error.unwrap_or(true),
             fallback_on_timeout: self.fallback_on_timeout.unwrap_or(true),
             content_allowlist: self.allowlist.clone(),
+            data_receivers: self.data_receivers.clone(),
         }
     }
 }
@@ -4723,6 +4751,19 @@ impl Config {
         }
         if heredoc.fallback_on_timeout.is_some() {
             self.heredoc.fallback_on_timeout = heredoc.fallback_on_timeout;
+        }
+
+        // Receiver declarations are explicit trust grants. Automatic project
+        // config is stripped to its enforcement-only fields BEFORE this merge.
+        // Trusted layers may add receiver contracts without widening any
+        // existing receiver's subcommand scope.
+        for receiver in heredoc.data_receivers {
+            if !self.heredoc.data_receivers.iter().any(|existing| {
+                existing.program == receiver.program
+                    && existing.subcommands == receiver.subcommands
+            }) {
+                self.heredoc.data_receivers.push(receiver);
+            }
         }
 
         // Merge heredoc allowlist (additive).
