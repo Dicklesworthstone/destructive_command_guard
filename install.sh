@@ -2138,7 +2138,7 @@ AUTO_CONFIGURED=0
 CLAUDE_STATUS=""  # "created"|"merged"|"already"|"failed"
 CLAUDE_FAILURE_REASON=""
 GEMINI_STATUS=""  # "created"|"merged"|"already"|"failed"|"skipped"
-AGY_STATUS=""     # "configured"|"skipped"|"failed"
+AGY_STATUS=""     # "configured"|"unverified"|"skipped"|"failed"
 AGY_FAILURE_REASON=""
 AIDER_STATUS=""   # "created"|"merged"|"already"|"skipped"|"failed"
 CONTINUE_STATUS="" # "unsupported"|"skipped"
@@ -2995,6 +2995,41 @@ configure_gemini() {
   GEMINI_BACKUP="$JSON_HOOK_BACKUP"
 }
 
+verify_agy_registration() {
+  # Releases pinned with --version may accept a disabled or Bash-only hook.
+  # Compare the generated executable invocation as data. Never run a handler.
+  python3 - "$HOME/.gemini/config/hooks.json" "$DEST/dcg" <<'PY'
+import json
+import os
+import re
+import shlex
+import sys
+
+path, binary = sys.argv[1:]
+commands = set()
+for program in (os.path.abspath(binary), os.path.realpath(binary)):
+    commands.add(shlex.quote(program))
+    # dcg's posix_quote_hook_program uses double quotes around special paths.
+    commands.add('"' + re.sub(r'([\\"$`])', r'\\\1', program) + '"')
+
+try:
+    with open(path, encoding="utf-8") as stream:
+        groups = json.load(stream)
+    for group in groups.values():
+        if group.get("enabled", True) is not True:
+            continue
+        for entry in group.get("PreToolUse", []):
+            if entry.get("matcher") != "run_command":
+                continue
+            for hook in entry["hooks"]:
+                if hook.get("type", "command") == "command" and hook.get("command") in commands:
+                    sys.exit(0)
+except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
+    sys.exit(f"Cannot read Antigravity registrations from {path}: {error}")
+sys.exit(f"No enabled run_command hook for {binary} found in {path}")
+PY
+}
+
 configure_agy() {
   if ! is_agent_detected agy; then
     AGY_STATUS="skipped"
@@ -3005,12 +3040,16 @@ configure_agy() {
   # settings. Without --force it also leaves an already-current file untouched.
   local output
   if output=$("$DEST/dcg" install --agy 2>&1); then
-    if [ -s "$HOME/.gemini/config/hooks.json" ]; then
+    if [ ! -s "$HOME/.gemini/config/hooks.json" ]; then
+      output="dcg install --agy did not produce $HOME/.gemini/config/hooks.json"
+    elif ! command -v python3 >/dev/null 2>&1; then
+      AGY_STATUS="unverified"
+      return 0
+    elif output=$(verify_agy_registration 2>&1); then
       AGY_STATUS="configured"
       AUTO_CONFIGURED=1
       return 0
     fi
-    output="dcg install --agy did not produce $HOME/.gemini/config/hooks.json"
   fi
   AGY_STATUS="failed"
   AGY_FAILURE_REASON="${output##*$'\n'}"
@@ -4519,6 +4558,9 @@ esac
 case "$AGY_STATUS" in
   configured)
     summary_lines+=("Antigravity: Configured run_command hook. Start a new agy session to load it.")
+    ;;
+  unverified)
+    summary_lines+=("Antigravity: dcg install --agy completed. Verify the enabled run_command hook with /hooks in a new agy session.")
     ;;
   failed)
     summary_lines+=("Antigravity: Configuration failed${AGY_FAILURE_REASON:+ ($AGY_FAILURE_REASON)}")

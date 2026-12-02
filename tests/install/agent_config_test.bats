@@ -6282,7 +6282,42 @@ PYEOF
     [[ "$AGY_FAILURE_REASON" == *"did not produce"* ]]
 }
 
+@test "Antigravity bootstrap verifies an enabled global run_command registration for this binary" {
+    command -v python3 >/dev/null || skip "python3 not available"
+    DETECTED_AGENTS=(agy)
+    mkdir -p "$HOME/.gemini/config"
+    local config="$HOME/.gemini/config/hooks.json"
+    local fields
+    for fields in \
+        '"enabled":false,"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"DCG"}]}]' \
+        '"PreToolUse":[{"matcher":"Bash","hooks":[{"command":"DCG"}]}]' \
+        '"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"/other/dcg"}]}]' \
+        '"PostToolUse":[{"matcher":"run_command","hooks":[{"command":"DCG"}]}]'; do
+        printf '{"operator":{%s}}\n' "${fields//DCG/$DEST\/dcg}" > "$config"
+        configure_agy && return 1
+        [ "$AGY_STATUS" = failed ]
+        [ "$AUTO_CONFIGURED" -eq 0 ]
+        [[ "$AGY_FAILURE_REASON" == *"No enabled run_command hook"* ]]
+    done
+
+    # Earlier releases used the legacy "hooks" group. The handler remains
+    # valid there when enabled and attached to run_command.
+    printf '{"hooks":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"%s"}]}]}}\n' "$DEST/dcg" > "$config"
+    configure_agy
+    [ "$AGY_STATUS" = configured ]
+}
+
+@test "Antigravity bootstrap reports unverified when a JSON parser is unavailable" {
+    DETECTED_AGENTS=(agy)
+    mkdir -p "$HOME/.gemini/config"
+    printf '{}\n' > "$HOME/.gemini/config/hooks.json"
+    PATH="$TEST_TMPDIR/no-python" configure_agy
+    [ "$AGY_STATUS" = unverified ]
+    [ "$AUTO_CONFIGURED" -eq 0 ]
+}
+
 @test "Antigravity bootstrap registers a detected installation and honors --no-configure" {
+    command -v python3 >/dev/null || skip "python3 not available"
     mkdir -p "$HOME/.gemini/antigravity-cli"
     cat > "$DEST/dcg" <<'MOCK'
 #!/bin/sh
@@ -6294,7 +6329,7 @@ case "$*" in
             exit 1
         fi
         mkdir -p "$HOME/.gemini/config"
-        printf '%s\n' '{"dcg":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"dcg"}]}]}}' > "$HOME/.gemini/config/hooks.json"
+        printf '{"dcg":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"%s"}]}]}}\n' "$0" > "$HOME/.gemini/config/hooks.json"
         ;;
     *) exit 1 ;;
 esac
