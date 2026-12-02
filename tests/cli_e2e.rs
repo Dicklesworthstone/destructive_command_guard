@@ -7571,6 +7571,168 @@ mod config_tests {
     }
 
     #[test]
+    fn doctor_reports_external_pack_load_failures_without_claiming_a_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, xdg_config, _) = setup_doctor_env(&temp);
+        let binary = dcg_binary();
+        let run = |args: &[&str]| {
+            allowlist_doctor_command(&temp)
+                .env("PATH", binary.parent().unwrap())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let installed = run(&["install", "--agy"]);
+        assert!(
+            installed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+
+        let config_dir = xdg_config.join("dcg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let pack_path = config_dir.join("broken.yaml");
+        let pack = "schema_version: 999\nid: custom.doctor\nname: Doctor rules\nversion: 1.0.0\n";
+        std::fs::write(&pack_path, pack).unwrap();
+        let quoted_pack_path = toml::Value::String(pack_path.to_string_lossy().into_owned());
+        let config_path = config_dir.join("config.toml");
+        let config = format!("[packs]\ncustom_paths = [{quoted_pack_path}]\n");
+        std::fs::write(&config_path, &config).unwrap();
+        let hooks_path = home.join(".gemini/config/hooks.json");
+        let hooks = std::fs::read(&hooks_path).unwrap();
+
+        // Core evaluation still passes its smoke test when a custom pack is
+        // rejected. Every doctor renderer must report that lost coverage.
+        for fix in [false, true] {
+            for json in [false, true] {
+                let mut args = vec!["doctor", "--strict"];
+                if fix {
+                    args.push("--fix");
+                }
+                if json {
+                    args.extend(["--format", "json"]);
+                }
+                let output = run(&args);
+                assert!(
+                    !output.status.success(),
+                    "{args:?} accepted a rejected external pack: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                if json {
+                    let report = parse_allowlist_doctor_report(&output);
+                    assert_eq!(report["ok"], false, "{report}");
+                    assert!(
+                        report["issues"].as_u64().unwrap() > report["fixed"].as_u64().unwrap(),
+                        "{report}"
+                    );
+                    let checks = report["checks"].as_array().unwrap();
+                    let check = checks.iter().find(|check| check["id"] == "packs").unwrap();
+                    assert_eq!(check["status"], "error", "{check}");
+                    assert_ne!(check["fixed"], true, "{check}");
+                    let message = check["message"].as_str().unwrap();
+                    assert!(message.contains("Failed to load external pack"), "{check}");
+                    assert!(
+                        message.contains(pack_path.to_string_lossy().as_ref()),
+                        "{check}"
+                    );
+                    for id in ["antigravity_hook", "smoke_test"] {
+                        let healthy = checks.iter().find(|check| check["id"] == id).unwrap();
+                        assert_eq!(healthy["status"], "ok", "{healthy}");
+                    }
+                } else {
+                    let text = String::from_utf8_lossy(&output.stdout);
+                    assert!(text.contains("Failed to load external pack"), "{text}");
+                    assert!(
+                        text.contains(pack_path.to_string_lossy().as_ref()),
+                        "{text}"
+                    );
+                }
+                assert_eq!(std::fs::read(&config_path).unwrap(), config.as_bytes());
+                assert_eq!(std::fs::read(&pack_path).unwrap(), pack.as_bytes());
+                assert_eq!(std::fs::read(&hooks_path).unwrap(), hooks);
+            }
+        }
+    }
+
+    #[test]
+    fn doctor_counts_only_enabled_external_packs() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, xdg_config, _) = setup_doctor_env(&temp);
+        let binary = dcg_binary();
+        let run = |args: &[&str]| {
+            allowlist_doctor_command(&temp)
+                .env("PATH", binary.parent().unwrap())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let installed = run(&["install", "--agy"]);
+        assert!(
+            installed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        let config_dir = xdg_config.join("dcg");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let config_path = config_dir.join("config.toml");
+        let pack_path = config_dir.join("custom.yaml");
+        std::fs::write(
+            &pack_path,
+            r"schema_version: 1
+id: custom.doctor
+name: Doctor deployment rules
+version: 1.0.0
+keywords: [deploy]
+destructive_patterns:
+  - name: prod-deploy
+    pattern: deploy\s+--env\s*=?\s*prod
+    severity: critical
+    description: Direct production deployment blocked
+",
+        )
+        .unwrap();
+        let pack_count = |output: &std::process::Output| {
+            let report = parse_allowlist_doctor_report(output);
+            assert!(output.status.success(), "{report}");
+            let check = report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["id"] == "packs")
+                .unwrap();
+            assert_eq!(check["status"], "ok", "{check}");
+            assert_ne!(check["fixed"], true, "{check}");
+            check["message"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        };
+        std::fs::write(&config_path, "[packs]\n").unwrap();
+        let baseline = pack_count(&run(&["doctor", "--strict", "--format", "json"]));
+        let quoted_pack_path = toml::Value::String(pack_path.to_string_lossy().into_owned());
+        for disabled in [false, true] {
+            let excluded = if disabled {
+                "[\"custom.doctor\"]"
+            } else {
+                "[]"
+            };
+            let config =
+                format!("[packs]\ncustom_paths = [{quoted_pack_path}]\ndisabled = {excluded}\n");
+            std::fs::write(&config_path, config).unwrap();
+            let actual = pack_count(&run(&["doctor", "--strict", "--format", "json"]));
+            assert_eq!(
+                actual,
+                baseline + usize::from(!disabled),
+                "disabled={disabled}"
+            );
+        }
+    }
+
+    #[test]
     fn doctor_audits_only_active_rules_including_external_packs() {
         let temp = tempfile::tempdir().expect("tempdir");
         let (_, xdg_config, _) = setup_doctor_env(&temp);

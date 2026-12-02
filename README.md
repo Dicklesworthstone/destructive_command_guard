@@ -3383,6 +3383,11 @@ dcg doctor --format json --strict
 The default is unchanged so existing pipelines keep working, and both output
 formats answer identically.
 
+The pattern-pack check includes enabled custom packs and reports load failures
+with the offending file and error in every output format. A failed custom pack
+contributes no rules, so `--strict` remains nonzero even with `--fix`; repair the
+pack file before rerunning doctor.
+
 **Supported rules.** Target exemptions apply only where a literal target is
 actually resolvable. Configuring them anywhere else is inert, and
 `dcg doctor` warns about it rather than leaving you quietly unserved:

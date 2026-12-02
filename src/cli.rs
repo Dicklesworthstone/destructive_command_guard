@@ -11262,6 +11262,54 @@ fn hook_bypass_doctor_check() -> DoctorCheck {
     }
 }
 
+/// Diagnose the effective built-in and external pack coverage in every renderer.
+/// Loading a broken custom pack drops its rules even when core smoke tests pass.
+fn pattern_packs_doctor_check(config: &Config) -> DoctorCheck {
+    let enabled = config.enabled_pack_ids();
+    let external_paths = config.packs.expand_custom_paths();
+    let external_store = load_external_packs(&external_paths);
+    let enabled_external = config.enabled_external_pack_ids(external_store, None);
+    // Count loaded leaf packs, including auto-enabled custom packs, while
+    // respecting explicit exclusions just as runtime evaluation does.
+    let enabled_leaf_count =
+        REGISTRY.expand_enabled_ordered(&enabled).len() + enabled_external.len();
+    let failed = !external_store.warnings().is_empty();
+    let mut message = format!(
+        "{} packs enabled; hook evaluation budget {} ms ({})",
+        enabled_leaf_count,
+        config.effective_hook_timeout_ms(),
+        config.hook_timeout_source()
+    );
+    if failed {
+        message.push_str("; ");
+        message.push_str(&external_store.warnings().join("; "));
+        message.push_str("; failed packs contribute no rules");
+    }
+    for pack_id in external_store.keywordless_pack_ids() {
+        if enabled_external.contains(pack_id) {
+            message.push_str("; external pack '");
+            message.push_str(pack_id);
+            message.push_str(
+                "' declares no keywords, so it is evaluated on every command \
+                 and the global quick-reject fast path is disabled",
+            );
+        }
+    }
+    DoctorCheck {
+        id: "packs",
+        name: "Pattern packs",
+        status: if failed {
+            DoctorCheckStatus::Error
+        } else {
+            DoctorCheckStatus::Ok
+        },
+        message,
+        remediation: failed
+            .then(|| "Repair the named custom pack files and rerun 'dcg doctor'".to_string()),
+        fixed: false,
+    }
+}
+
 /// Human-readable doctor output (colored crate, non-rich fallback).
 #[allow(clippy::too_many_lines, clippy::unnecessary_unwrap)]
 fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutcome]) -> bool {
@@ -12131,42 +12179,17 @@ fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutco
 
     // Check 5: Pattern packs
     print!("Checking pattern packs... ");
-    let enabled = config.enabled_pack_ids();
-    // Count the leaf packs the registry actually loads, which is what
-    // `dcg packs --enabled` lists. `enabled_pack_ids` deliberately keeps the
-    // bare `core` category marker for registry callers to expand, so counting
-    // the raw set reported one fewer pack than the listing every time (#335).
-    let external_store = {
-        let external_paths = config.packs.expand_custom_paths();
-        load_external_packs(&external_paths)
-    };
-    // `expand_enabled_ordered` filters to registry entries, so external packs
-    // were invisible here while `dcg packs` ticked them — one of the three
-    // disagreeing counts in issue #402. Count only those `packs.disabled`
-    // leaves enabled, as `dcg packs` does (#588).
-    let enabled_leaf_count = REGISTRY.expand_enabled_ordered(&enabled).len()
-        + config.enabled_external_pack_ids(external_store, None).len();
-    if external_store.warnings().is_empty() {
-        println!("{} ({} enabled)", "OK".green(), enabled_leaf_count);
-    } else {
+    let packs = pattern_packs_doctor_check(config);
+    if packs.status == DoctorCheckStatus::Error {
         issues += 1;
-        println!("{} ({} enabled)", "WARNING".yellow(), enabled_leaf_count);
-        for warning in external_store.warnings() {
-            println!("  {warning}");
-        }
-        println!("  A pack that fails to load contributes no rules.");
+        println!("{}", "ERROR".red());
+    } else {
+        println!("{}", "OK".green());
     }
-    for pack_id in external_store.keywordless_pack_ids() {
-        println!(
-            "  Note: external pack '{pack_id}' declares no keywords, so it is evaluated on \
-             every command and the global quick-reject fast path is disabled."
-        );
+    println!("  {}", packs.message);
+    if let Some(remediation) = packs.remediation {
+        println!("  → {remediation}");
     }
-    println!(
-        "  Hook evaluation budget: {} ms ({})",
-        config.effective_hook_timeout_ms(),
-        config.hook_timeout_source()
-    );
 
     // Check 5b: History database location (#381)
     print!("Checking history database... ");
@@ -12832,24 +12855,11 @@ fn collect_doctor_report(
     });
 
     // Check 5: Pattern packs
-    let enabled = config.enabled_pack_ids();
-    // See the interactive doctor: count registry leaf packs so this agrees
-    // with `dcg packs --enabled` instead of undercounting by the `core`
-    // category marker (#335).
-    let enabled_leaf_count = REGISTRY.expand_enabled_ordered(&enabled).len();
-    checks.push(DoctorCheck {
-        id: "packs",
-        name: "Pattern packs",
-        status: DoctorCheckStatus::Ok,
-        message: format!(
-            "{} packs enabled; hook evaluation budget {} ms ({})",
-            enabled_leaf_count,
-            config.effective_hook_timeout_ms(),
-            config.hook_timeout_source()
-        ),
-        remediation: None,
-        fixed: false,
-    });
+    let packs = pattern_packs_doctor_check(config);
+    if packs.status == DoctorCheckStatus::Error {
+        issues += 1;
+    }
+    checks.push(packs);
 
     // Check 5b: History database location (#381)
     let history = history_doctor_check(config);
