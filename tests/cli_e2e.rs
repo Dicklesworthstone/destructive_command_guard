@@ -4011,6 +4011,95 @@ mod config_tests {
     }
 
     #[test]
+    fn antigravity_uninstall_validates_all_aliases_and_preserves_other_scopes() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, _, _) = setup_doctor_env(&temp);
+        let root = temp.path();
+        let nested = root.join("src");
+        let user = home.join(".gemini/config/hooks.json");
+        let claude = home.join(".claude/settings.json");
+        let legacy = root.join(".gemini/config/hooks.json");
+        let project = root.join(".agents/hooks.json");
+        let alias = nested.join("_agent/hooks.json");
+        for path in [&user, &claude, &legacy, &project, &alias] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        let handler = serde_json::json!({"type": "command", "command": "/retired/dcg"});
+        let audit = serde_json::json!({"type": "command", "command": "audit"});
+        let unrelated = serde_json::json!({"PreToolUse": [{"matcher": "other", "hooks": [audit]}]});
+        let only_guard = serde_json::json!({"enabled": false, "PreToolUse": [
+            {"matcher": "run_command", "hooks": [handler]}
+        ]});
+        let alone = serde_json::json!({"dcg": only_guard}).to_string();
+        let mixed = serde_json::json!({
+            "hooks": {"description": "operator policy", "PreToolUse": [
+                {"matcher": "run_command", "hooks": [handler, audit]}
+            ]},
+            "custom-guard": only_guard,
+            "unrelated": unrelated
+        });
+        let expected = serde_json::json!({
+            "hooks": {"description": "operator policy", "PreToolUse": [
+                {"matcher": "run_command", "hooks": [audit]}
+            ]},
+            "unrelated": unrelated
+        });
+        for path in [&user, &claude, &legacy, &alias] {
+            std::fs::write(path, &alone).unwrap();
+        }
+        #[cfg(unix)]
+        let target = {
+            let target = root.join("managed-hooks.json");
+            std::os::unix::fs::symlink(&target, &project).unwrap();
+            target
+        };
+        #[cfg(not(unix))]
+        let target = project.clone();
+        let uninstall = |project_scope| {
+            let mut cmd = allowlist_doctor_command(&temp);
+            cmd.current_dir(&nested).args(["uninstall", "--agy"]);
+            if project_scope {
+                cmd.arg("--project");
+            }
+            cmd.output().unwrap()
+        };
+        // Even a malformed file found after the nested alias prevents writes.
+        for invalid in ["{", r#"{"broken":{"PreToolUse":false}}"#] {
+            std::fs::write(&target, invalid).unwrap();
+            assert!(!uninstall(true).status.success());
+            assert_eq!(std::fs::read_to_string(&alias).unwrap(), alone);
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), invalid);
+        }
+        std::fs::write(&target, mixed.to_string()).unwrap();
+        let output = uninstall(true);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        #[cfg(unix)]
+        assert!(project.is_symlink());
+        let edited = std::fs::read(&target).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&edited).unwrap(),
+            expected
+        );
+        assert_eq!(std::fs::read_to_string(&alias).unwrap(), "{}");
+        for path in [&user, &claude, &legacy] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), alone);
+        }
+        assert!(uninstall(true).status.success());
+        assert_eq!(std::fs::read(&target).unwrap(), edited);
+        std::fs::write(&alias, &alone).unwrap();
+        assert!(uninstall(false).status.success());
+        assert!(uninstall(false).status.success());
+        assert_eq!(std::fs::read_to_string(user).unwrap(), "{}");
+        for path in [alias, claude, legacy] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), alone);
+        }
+    }
+
+    #[test]
     fn native_settings_json_reasonix_refuses_duplicate_keys() {
         assert_native_settings_json_duplicates_are_refused("--reasonix");
     }

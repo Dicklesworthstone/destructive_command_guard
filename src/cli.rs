@@ -459,7 +459,7 @@ pub enum Command {
 
     /// Remove the hook from Claude Code settings (or from Crush with `--crush`,
     /// Reasonix with `--reasonix`, Muse Code with `--muse`, Amp with `--amp`,
-    /// Factory Droid with `--droid`)
+    /// Factory Droid with `--droid`, or Antigravity CLI with `--agy`)
     #[command(name = "uninstall")]
     Uninstall {
         /// Also remove configuration files
@@ -490,12 +490,16 @@ pub enum Command {
 
         /// Remove only dcg hooks from all supported user-level Factory files.
         /// Use `--project` to remove the current project's registrations.
-        #[arg(long, conflicts_with_all = ["purge", "crush", "reasonix", "muse", "amp"])]
+        #[arg(long, group = "project_uninstall_agent", conflicts_with_all = ["purge", "crush", "reasonix", "muse", "amp"])]
         droid: bool,
 
-        /// Remove Factory Droid hooks from the Git root (or current directory
-        /// outside Git) instead of user settings.
-        #[arg(long, requires = "droid")]
+        /// Remove Antigravity CLI dcg hooks from `~/.gemini/config/hooks.json`.
+        /// Use `--project` to remove registrations from workspace hooks files.
+        #[arg(long, group = "project_uninstall_agent", conflicts_with_all = ["purge", "crush", "reasonix", "muse", "amp"])]
+        agy: bool,
+
+        /// Remove the selected agent's project registrations instead of user settings.
+        #[arg(long, requires = "project_uninstall_agent")]
         project: bool,
     },
 
@@ -2692,10 +2696,13 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             muse,
             amp,
             droid,
+            agy,
             project,
         }) => {
             if droid {
                 uninstall_droid_hook(project)?;
+            } else if agy {
+                uninstall_antigravity_hook(project)?;
             } else if amp {
                 uninstall_amp_plugin()?;
             } else if muse {
@@ -14907,13 +14914,37 @@ fn install_antigravity_hook(force: bool, project: bool) -> Result<(), Box<dyn st
 fn read_antigravity_hooks(
     hooks_path: &std::path::Path,
 ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-    match std::fs::read_to_string(hooks_path) {
-        Ok(content) if content.trim().is_empty() => Ok(serde_json::json!({})),
-        Ok(content) => Ok(parse_hook_settings_json(&content)?),
+    use std::io::Read;
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Doctor discovers these paths automatically. Open without waiting on a
+    // named pipe, then check the opened file so managed symlinks still work.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(hooks_path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !hooks_path.is_symlink() => {
-            Ok(serde_json::json!({}))
+            return Ok(serde_json::json!({}));
         }
-        Err(error) => Err(error.into()),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(format!(
+            "Expected a regular Antigravity hooks file at {}",
+            hooks_path.display()
+        )
+        .into());
+    }
+    let mut content = String::new();
+    file.read_to_string(&mut content)?;
+    if content.trim().is_empty() {
+        Ok(serde_json::json!({}))
+    } else {
+        Ok(parse_hook_settings_json(&content)?)
     }
 }
 
@@ -14924,12 +14955,81 @@ fn install_antigravity_hook_at(
     let mut settings = read_antigravity_hooks(hooks_path)?;
     let changed = install_antigravity_hook_into_settings(&mut settings, force)?;
     if changed {
-        let content = serde_json::to_string_pretty(&settings)?;
-        if let Some(parent) = hooks_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        write_installer_hook_settings(hooks_path, &content)?;
+        write_antigravity_hooks(hooks_path, &settings)?;
     }
+    Ok(changed)
+}
+
+fn write_antigravity_hooks(
+    path: &std::path::Path,
+    settings: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let content = serde_json::to_string_pretty(settings)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    write_installer_hook_settings(path, &content)
+}
+
+fn uninstall_antigravity_hook(project: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let paths = if project {
+        antigravity_workspace_hook_paths(&std::env::current_dir()?)
+    } else {
+        vec![antigravity_hooks_path()]
+    };
+    let desired = antigravity_dcg_hook()?;
+    let mut changes = Vec::new();
+    // Validate every selected file before publishing any change. A malformed
+    // alias or a later named group must not leave a partially removed guard.
+    // Both selectors above include at least one path. Use a path in this
+    // scope as the reader's preferred alias, never a separate repair target.
+    for (path, mut document) in read_antigravity_scopes(&paths, &paths[0])? {
+        if remove_antigravity_registrations(&mut document, &desired)
+            .map_err(|error| format!("{}: {error}", path.display()))?
+        {
+            changes.push((path, document));
+        }
+    }
+    for (path, document) in &changes {
+        write_antigravity_hooks(path, document)?;
+        println!("Removed Antigravity (agy) dcg hook from {}", path.display());
+    }
+    if changes.is_empty() {
+        println!("No Antigravity (agy) dcg hooks found in the selected scope.");
+    }
+    Ok(())
+}
+
+fn remove_antigravity_registrations(
+    document: &mut serde_json::Value,
+    desired: &serde_json::Value,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let groups = document
+        .as_object_mut()
+        .ok_or("expected a map of named hooks")?;
+    for (name, group) in groups.iter() {
+        probe_antigravity_group(group, desired).map_err(|error| format!("({name}): {error}"))?;
+    }
+    let mut changed = false;
+    groups.retain(|_, group| {
+        let fields = group.as_object_mut().expect("validated named hook");
+        let Some(entries) = fields
+            .get_mut("PreToolUse")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            return true;
+        };
+        if !remove_dcg_hooks_from_pre_tool_use(entries) {
+            return true;
+        }
+        changed = true;
+        if entries.is_empty() {
+            fields.remove("PreToolUse");
+        }
+        // A vacated group can shadow a user registration with the same name.
+        // Preserve every unrelated event and any operator-owned group fields.
+        fields.keys().any(|key| key != "enabled")
+    });
     Ok(changed)
 }
 
@@ -15016,25 +15116,46 @@ fn probe_antigravity_group(
     Ok(state)
 }
 
-fn probe_antigravity_paths<'a>(
+type AntigravityScope<'a> = (&'a std::path::Path, serde_json::Value);
+
+fn read_antigravity_scopes<'a>(
     paths: &'a [std::path::PathBuf],
+    default_target: &'a std::path::Path,
+) -> Result<Vec<AntigravityScope<'a>>, Box<dyn std::error::Error>> {
+    let mut sources = std::collections::HashSet::new();
+    let mut scopes = Vec::new();
+    for path in std::iter::once(default_target).chain(
+        paths
+            .iter()
+            .map(std::path::PathBuf::as_path)
+            .filter(|path| *path != default_target),
+    ) {
+        // Two customization roots can resolve to the same hooks file. An
+        // in-memory repair must apply to all aliases of that file.
+        if std::fs::canonicalize(path).is_ok_and(|source| !sources.insert(source)) {
+            continue;
+        }
+        let doc =
+            read_antigravity_hooks(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        scopes.push((path, doc));
+    }
+    Ok(scopes)
+}
+
+fn probe_antigravity_scopes<'a>(
+    scopes: &[AntigravityScope<'a>],
     default_target: &'a std::path::Path,
     desired: &serde_json::Value,
 ) -> Result<(AntigravityRegistration, &'a std::path::Path), Box<dyn std::error::Error>> {
     let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for path in paths {
-        let doc =
-            read_antigravity_hooks(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    for (path, doc) in scopes {
         let named = doc
             .as_object()
             .ok_or_else(|| format!("{}: expected a map of named hooks", path.display()))?;
         for (name, definition) in named {
             let state = probe_antigravity_group(definition, desired)
                 .map_err(|error| format!("{} ({name}): {error}", path.display()))?;
-            groups
-                .entry(name.clone())
-                .or_default()
-                .push((state, path.as_path()));
+            groups.entry(name.clone()).or_default().push((state, *path));
         }
     }
     let mut result = (AntigravityRegistration::Missing, default_target);
@@ -15132,11 +15253,36 @@ fn antigravity_doctor_check_at(
     };
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let desired = antigravity_dcg_hook()?;
-        let (mut state, mut target) = probe_antigravity_paths(paths, default_target, &desired)?;
+        let mut scopes = read_antigravity_scopes(paths, default_target)?;
+        let (mut state, mut target) = probe_antigravity_scopes(&scopes, default_target, &desired)?;
         if state != AntigravityRegistration::Active && fix {
-            install_antigravity_hook_at(target, false)
+            let index = scopes
+                .iter()
+                .position(|(path, _)| *path == target)
+                .ok_or("Antigravity repair target is outside the discovered scopes")?;
+            let original = scopes[index].1.clone();
+            install_antigravity_hook_into_settings(&mut scopes[index].1, false)
                 .map_err(|error| format!("{}: {error}", target.display()))?;
-            (state, target) = probe_antigravity_paths(paths, default_target, &desired)?;
+            // Enabling a name in this file can make it conflict with an
+            // inactive name in another scope. Check before creating or
+            // overwriting any file, using the same rules as the health check.
+            if probe_antigravity_scopes(&scopes, default_target, &desired)?.0
+                != AntigravityRegistration::Active
+            {
+                return Err(
+                    "The proposed Antigravity repair would leave the guard inactive".into(),
+                );
+            }
+            if read_antigravity_hooks(target)? != original {
+                return Err(format!(
+                    "{} changed during diagnosis; run doctor again",
+                    target.display()
+                )
+                .into());
+            }
+            write_antigravity_hooks(target, &scopes[index].1)?;
+            let written = read_antigravity_scopes(paths, default_target)?;
+            (state, target) = probe_antigravity_scopes(&written, default_target, &desired)?;
             check.fixed = state == AntigravityRegistration::Active;
         }
         check.message = match state {
@@ -29145,6 +29291,29 @@ if ($errors.Count -ne 0) {
         assert!(Cli::try_parse_from(["dcg", "uninstall", "--project"]).is_err());
     }
 
+    #[test]
+    fn test_cli_parse_uninstall_agy() {
+        let cli = Cli::try_parse_from(["dcg", "uninstall", "--agy", "--project"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Uninstall {
+                agy: true,
+                project: true,
+                ..
+            })
+        ));
+        for other in [
+            "--purge",
+            "--crush",
+            "--reasonix",
+            "--muse",
+            "--amp",
+            "--droid",
+        ] {
+            assert!(Cli::try_parse_from(["dcg", "uninstall", "--agy", other]).is_err());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn droid_destination_resolves_new_settings_beneath_a_directory_symlink() {
@@ -33479,6 +33648,13 @@ console.log(JSON.stringify({
     }
 
     #[test]
+    #[cfg(unix)]
+    fn antigravity_doctor_rejects_non_regular_hook_files() {
+        let error = read_antigravity_hooks(std::path::Path::new("/dev/null")).unwrap_err();
+        assert!(error.to_string().contains("regular Antigravity hooks file"));
+    }
+
+    #[test]
     fn antigravity_doctor_checks_the_enabled_command_for_the_shell_tool() {
         let desired = antigravity_dcg_hook().unwrap();
         let mut doc = serde_json::json!({"hooks": {"PreToolUse": [{
@@ -33559,6 +33735,61 @@ console.log(JSON.stringify({
         assert_eq!(doctor(false).status, DoctorCheckStatus::Ok);
         std::fs::write(&workspace, enabled.to_string()).unwrap();
         assert_eq!(doctor(false).status, DoctorCheckStatus::Ok);
+    }
+
+    #[test]
+    fn antigravity_doctor_checks_the_proposed_repair_before_writing_either_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let user = temp.path().join("user/hooks.json");
+        let workspace = temp.path().join("workspace-hooks.json");
+        let paths = [workspace.clone(), user.clone()];
+        let doctor = || antigravity_doctor_check_at(&paths, &user, &user, true);
+
+        // Creating the default user hook would collide with this workspace
+        // hook even though it has no PreToolUse registration at all.
+        let unrelated = r#"{ "dcg": { "PostToolUse": [] } }"#;
+        std::fs::write(&workspace, unrelated).unwrap();
+        let result = doctor();
+        assert_eq!(result.status, DoctorCheckStatus::Error);
+        assert!(result.message.contains("conflicting"));
+        assert!(!result.fixed);
+        assert!(!user.parent().unwrap().exists());
+        assert_eq!(std::fs::read_to_string(&workspace).unwrap(), unrelated);
+
+        // Enabling just one of two disabled copies creates the same
+        // ambiguity. Preserve both documents, including their formatting.
+        let disabled = serde_json::json!({"dcg": {"enabled": false, "PreToolUse": [{
+            "matcher": "run_command", "hooks": [antigravity_dcg_hook().unwrap()]
+        }]}});
+        let local = disabled.to_string();
+        let global = serde_json::to_string_pretty(&disabled).unwrap();
+        std::fs::create_dir(user.parent().unwrap()).unwrap();
+        std::fs::write(&user, &global).unwrap();
+        std::fs::write(&workspace, &local).unwrap();
+        let result = doctor();
+        assert_eq!(result.status, DoctorCheckStatus::Error);
+        assert!(result.message.contains("conflicting"));
+        assert!(!result.fixed);
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), global);
+        assert_eq!(std::fs::read_to_string(&workspace).unwrap(), local);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_doctor_repairs_a_file_discovered_through_two_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let user = temp.path().join("user-hooks.json");
+        let workspace = temp.path().join("workspace-hooks.json");
+        let disabled = serde_json::json!({"dcg": {"enabled": false, "PreToolUse": [{
+            "matcher": "run_command", "hooks": [antigravity_dcg_hook().unwrap()]
+        }]}});
+        std::fs::write(&user, disabled.to_string()).unwrap();
+        std::os::unix::fs::symlink(&user, &workspace).unwrap();
+        let paths = [workspace.clone(), user.clone()];
+        let check = antigravity_doctor_check_at(&paths, &user, &user, true);
+        assert_eq!(check.status, DoctorCheckStatus::Ok, "{}", check.message);
+        assert!(check.fixed);
+        assert_eq!(std::fs::read_link(workspace).unwrap(), user);
     }
 
     #[test]
@@ -33694,6 +33925,30 @@ console.log(JSON.stringify({
             assert!(err.to_string().contains("disabled"), "{err}");
             assert_eq!(settings, original);
         }
+    }
+
+    #[test]
+    fn antigravity_uninstall_preserves_group_metadata_and_other_events() {
+        let desired = antigravity_dcg_hook().unwrap();
+        let other_event = serde_json::json!([{"matcher": "run_command", "hooks": [
+            {"type": "command", "command": "audit"}
+        ]}]);
+        let mut settings = serde_json::json!({
+            "guard": {
+                "enabled": true, "description": "team", "PostToolUse": other_event,
+                "PreToolUse": [{"matcher": "run_command", "hooks": [desired]}]
+            },
+            "empty-before-uninstall": {}
+        });
+        assert!(remove_antigravity_registrations(&mut settings, &desired).unwrap());
+        assert_eq!(
+            settings,
+            serde_json::json!({
+                "guard": {"enabled": true, "description": "team", "PostToolUse": other_event},
+                "empty-before-uninstall": {}
+            })
+        );
+        assert!(!remove_antigravity_registrations(&mut settings, &desired).unwrap());
     }
 
     /// #677: agy runs a hook's `command` through cmd.exe on Windows and has no

@@ -1278,26 +1278,60 @@ unconfigure_crush() {
     return 0
 }
 
+hook_file_may_reference_dcg() {
+    # Inventory only. Let the native editor decide ownership, including
+    # commands spelled with JSON Unicode escapes. Read errors need inspection.
+    local candidate="$1"
+    [ -e "$candidate" ] || [ -L "$candidate" ] || return 1
+    [ -f "$candidate" ] && [ -r "$candidate" ] || return 0
+    local status=0
+    grep -Eiq 'dcg|\\u[0-9a-f]{4}' "$candidate" || status=$?
+    [ "$status" -ne 1 ]
+}
+
+antigravity_may_have_dcg_hooks() {
+    if [ "$1" = user ]; then
+        hook_file_may_reference_dcg "$HOME/.gemini/config/hooks.json"
+        return $?
+    fi
+
+    # Mirror agy's workspace discovery. A nested workspace may have its own
+    # registrations as well as registrations inherited from the Git root.
+    local root directory alias
+    root=$(current_repo_root) || return 1
+    directory=$(pwd -P) || return 1
+    while true; do
+        for alias in .agents .agent _agents _agent; do
+            hook_file_may_reference_dcg "$directory/$alias/hooks.json" && return 0
+        done
+        [ "$directory" != "$root" ] && [ "$directory" != / ] || break
+        directory=${directory%/*}
+        directory=${directory:-/}
+    done
+    return 1
+}
+
+unconfigure_antigravity() {
+    local binary="$1" scope
+    for scope in user project; do
+        antigravity_may_have_dcg_hooks "$scope" || continue
+        if [ -z "$binary" ] || [ ! -x "$binary" ]; then
+            warn "Antigravity $scope hook cleanup requires a DCG binary with 'uninstall --agy' support."
+            return 1
+        fi
+        local -a args=(uninstall --agy)
+        [ "$scope" != project ] || args+=(--project)
+        "$binary" "${args[@]}" || return 1
+    done
+    return 0
+}
+
 droid_may_have_dcg_hooks() {
-    # Conservative inventory only, never a JSON editor or an ownership claim.
-    # If a file is unreadable, retain the binary until native cleanup can check.
     local factory_dir="$1"
     local candidate
     for candidate in "$factory_dir/hooks.json" "$factory_dir/settings.json" \
         "$factory_dir/settings.local.json" "$factory_dir/hooks/hooks.json"; do
-        if [ -e "$candidate" ] || [ -L "$candidate" ]; then
-            if [ ! -f "$candidate" ] || [ ! -r "$candidate" ]; then
-                return 0
-            fi
-            # JSON may spell the executable with Unicode escapes. Delegate
-            # such files to the native parser instead of silently missing a
-            # live registration; any read error is also an unknown result.
-            local inventory_status=0
-            grep -Eiq 'dcg|\\u[0-9a-f]{4}' "$candidate" || inventory_status=$?
-            if [ "$inventory_status" -ne 1 ]; then
-                return 0
-            fi
-        fi
+        hook_file_may_reference_dcg "$candidate" && return 0
     done
     return 1
 }
@@ -1817,6 +1851,10 @@ main() {
         [ "$omp_inventory_status" -ne 2 ] || found_anything=1
     fi
     local droid_repo_root=""
+    if antigravity_may_have_dcg_hooks user || antigravity_may_have_dcg_hooks project; then
+        log "  • Antigravity hook files (checking for DCG entries)"
+        found_anything=1
+    fi
     droid_repo_root=$(current_repo_root) || true
     if droid_may_have_dcg_hooks "$HOME/.factory" ||
         { [ -n "$droid_repo_root" ] && droid_may_have_dcg_hooks "$droid_repo_root/.factory"; }; then
@@ -1903,6 +1941,10 @@ main() {
     report_unconfigure "OpenCode plugin" unconfigure_opencode
     report_unconfigure "Crush hook" unconfigure_crush
     report_unconfigure "Reasonix hook" unconfigure_reasonix
+    if ! unconfigure_antigravity "$binary"; then
+        err "Antigravity hook cleanup is incomplete; retaining the DCG binary."
+        return 1
+    fi
     if ! unconfigure_droid "$binary"; then
         err "Factory Droid hook cleanup is incomplete; retaining the DCG binary."
         return 1

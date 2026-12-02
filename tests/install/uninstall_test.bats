@@ -31,6 +31,40 @@ teardown() {
     teardown_isolated_home
 }
 
+@test "Antigravity uninstall checks user and nested workspace scopes" {
+    extract_uninstall_functions
+    local binary="$HOME/.local/bin/dcg"
+    export AGY_CALLS="$TEST_TMPDIR/agy-uninstall-calls"
+    cat > "$binary" <<'MOCK'
+#!/bin/bash
+printf '%s\n' "$PWD: $*" >> "$AGY_CALLS"
+MOCK
+    mkdir -p "$TEST_WORKDIR/.git" "$TEST_WORKDIR/child/_agent" "$TEST_WORKDIR/child/sub"
+    mkdir -p "$HOME/.gemini/config"
+    printf '%s\n' '{"dcg":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"dcg"}]}]}}' > "$HOME/.gemini/config/hooks.json"
+    cp "$HOME/.gemini/config/hooks.json" "$TEST_WORKDIR/child/_agent/hooks.json"
+    cd "$TEST_WORKDIR/child/sub"
+    unconfigure_antigravity "$binary"
+    grep -Fxq "$PWD: uninstall --agy" "$AGY_CALLS"
+    grep -Fxq "$PWD: uninstall --agy --project" "$AGY_CALLS"
+    [ "$(wc -l < "$AGY_CALLS")" -eq 2 ]
+}
+
+@test "Antigravity uninstall retains the binary when hook cleanup fails" {
+    local binary="$HOME/.local/bin/dcg"
+    cat > "$binary" <<'MOCK'
+#!/bin/bash
+if [[ "$*" == "uninstall --agy" ]]; then exit 1; fi
+echo "dcg 0.17.2"
+MOCK
+    mkdir -p "$HOME/.gemini/config"
+    printf '%s\n' '{"hooks":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"dcg"}]}]}}' > "$HOME/.gemini/config/hooks.json"
+    run bash "$UNINSTALL_SCRIPT" --yes
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"Antigravity hook cleanup is incomplete"* ]]
+    [ -x "$binary" ]
+}
+
 # ============================================================================
 # Harness Capability-Fence Tests
 # ============================================================================
