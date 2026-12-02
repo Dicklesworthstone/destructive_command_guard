@@ -289,8 +289,7 @@ function Remove-DcgHooksFromJsonFile {
   param(
     [string]$Path,
     [switch]$DeleteEmptyFile,
-    [string]$EventName = "PreToolUse",
-    [switch]$NamedGroups
+    [string]$EventName = "PreToolUse"
   )
 
   if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
@@ -302,16 +301,7 @@ function Remove-DcgHooksFromJsonFile {
   }
   if ($null -eq $config -or $config -isnot [psobject]) { return $false }
 
-  # Antigravity uses named groups, including the legacy group named "hooks".
-  # Snapshot the names because removing the last handler can prune its group.
-  $groupNames = @('hooks')
-  if ($NamedGroups) { $groupNames = @($config.PSObject.Properties | ForEach-Object { $_.Name }) }
-  $removed = $false
-  foreach ($groupName in $groupNames) {
-    $changed = Remove-DcgHooksFromGroup -Config $config -GroupName $groupName -EventName $EventName
-    if ($null -eq $changed) { return $false }
-    if ($changed) { $removed = $true }
-  }
+  $removed = Remove-DcgHooksFromGroup -Config $config -GroupName 'hooks' -EventName $EventName
   if (-not $removed) { return $false }
 
   if ((Test-EmptyObject $config) -and $DeleteEmptyFile) {
@@ -774,6 +764,58 @@ function Get-DcgRepositoryRoot {
   }
 }
 
+function Test-AntigravityHookCandidate {
+  param([string]$Path)
+  try {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    # Let the native reader diagnose broken links or unexpected file kinds.
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ($null -ne $item.UnixStat -and $item.UnixStat.ItemType -ne 'File')) { return $true }
+    # Inventory only. JSON-escaped executable names also require native inspection.
+    return ((Get-Content -Raw -Encoding UTF8 -LiteralPath $Path -ErrorAction Stop) -match '(?i)dcg|\\u[0-9a-f]{4}')
+  } catch [System.Management.Automation.ItemNotFoundException] {
+    return $false
+  } catch {
+    return $true
+  }
+}
+
+function Unconfigure-AntigravityHook {
+  param([string]$Binary, [string]$HomeDir = $HOME)
+  try {
+    $user = Test-AntigravityHookCandidate (Join-Path $HomeDir '.gemini/config/hooks.json')
+    $project = $false
+    $directory = Get-Item -LiteralPath (Get-Location).ProviderPath -Force -ErrorAction Stop
+    $root = Get-DcgRepositoryRoot -StartDir $directory.FullName
+    while ($null -ne $directory) {
+      foreach ($alias in @('.agents', '.agent', '_agents', '_agent')) {
+        if (Test-AntigravityHookCandidate (Join-Path $directory.FullName "$alias/hooks.json")) {
+          $project = $true
+          break
+        }
+      }
+      if ($project -or $directory.FullName -eq $root) { break }
+      $directory = $directory.Parent
+    }
+    if (-not $user -and -not $project) { return $true }
+
+    # The native editor owns registration matching and preserves coexisting
+    # handlers. Keep the original cwd so --project includes every active alias.
+    $exe = (Get-Item -LiteralPath $Binary -ErrorAction Stop).FullName
+    foreach ($scope in @('user', 'project')) {
+      if (($scope -eq 'user' -and -not $user) -or ($scope -eq 'project' -and -not $project)) { continue }
+      $arguments = @('uninstall', '--agy')
+      if ($scope -eq 'project') { $arguments += '--project' }
+      & $exe @arguments | Out-Host
+      if ($LASTEXITCODE -ne 0) { throw "dcg $($arguments -join ' ') exited with code $LASTEXITCODE" }
+    }
+  } catch {
+    Write-Warn "Antigravity hook cleanup failed: $_"
+    return $false
+  }
+  $true
+}
+
 function Get-OmpConfigRoot {
   param(
     [string]$HomeDir = $HOME,
@@ -1022,9 +1064,9 @@ foreach ($grokHook in @((Join-Path (Join-Path (Join-Path $HOME ".grok") "hooks")
   }
 }
 
-$agyHooks = Join-Path (Join-Path (Join-Path $HOME ".gemini") "config") "hooks.json"
-if (Remove-DcgHooksFromJsonFile -Path $agyHooks -NamedGroups -DeleteEmptyFile) {
-  Write-Ok "Removed Antigravity (agy) hook"
+if (-not (Unconfigure-AntigravityHook -Binary $binary)) {
+  Write-Err "Antigravity hook cleanup is incomplete; retaining the DCG binary."
+  exit 1
 }
 
 if (Unconfigure-OmpExtension) { Write-Ok "Removed Oh My Pi extension" }

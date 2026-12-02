@@ -122,32 +122,57 @@ try {
     Check (@($entries | Where-Object { $_.bash -eq 'linter' }).Count -eq 1) "fully-coexisting linter entry intact"
 } finally { Remove-Item -Recurse -Force $r4 -ErrorAction SilentlyContinue }
 
-Write-Host "Test 5: agy - remove current and legacy registrations, keep coexisting hooks"
+Write-Host "Test 5: agy delegates scoped cleanup from the active workspace"
 $h5 = New-Tmp
 try {
-    $cfgDir = Join-Path $h5 '.gemini/config'; New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
-    $f = Join-Path $cfgDir 'hooks.json'
-    @{
-        dcg = @{ PreToolUse = @(@{ matcher = 'run_command'; hooks = @(
-            @{ type = 'command'; command = $dcg }, @{ command = 'formatter' }) }) }
-        hooks = @{ PreToolUse = @(@{ matcher = 'Bash'; hooks = @(
-            @{ type = 'command'; command = 'dcg' }) }) }
-        audit = @{
-            PreToolUse = @(@{ matcher = 'run_command'; hooks = @(@{ command = 'dcg' }) })
-            Stop = @(@{ command = 'audit' })
-        }
-    } | ConvertTo-Json -Depth 20 | Set-Content $f
-    Check (Remove-DcgHooksFromJsonFile -Path $f -NamedGroups -DeleteEmptyFile) "agy: returns true (removed)"
-    $cfg = Get-Content -Raw $f | ConvertFrom-Json
-    $cmds = @($cfg.dcg.PreToolUse[0].hooks | ForEach-Object { $_.command })
-    Check ($cmds.Count -eq 1 -and $cmds[0] -eq 'formatter') "agy: coexisting command kept"
-    Check ($null -eq $cfg.PSObject.Properties['hooks']) "agy: emptied legacy group pruned"
-    Check ($null -eq $cfg.audit.PSObject.Properties['PreToolUse']) "agy: dcg removed from custom group"
-    Check ($cfg.audit.Stop[0].command -eq 'audit') "agy: unrelated event preserved"
-    Check (-not (Remove-DcgHooksFromJsonFile -Path $f -NamedGroups -DeleteEmptyFile)) "agy: second uninstall is a no-op"
+    $userDir = Join-Path $h5 'home/.gemini/config'
+    $home5 = Join-Path $h5 'home'
+    $repo = Join-Path $h5 'workspace'
+    $nested = Join-Path $repo 'sub/deep'
+    $native = Join-Path $h5 'fake-dcg.ps1'
+    $missing = Join-Path $h5 'missing-dcg.exe'
+    foreach ($dir in @($userDir, $nested, (Join-Path $repo '.git'), (Join-Path $repo '_agents'),
+            (Join-Path $repo '.gemini/config'), (Join-Path $h5 '.agent'))) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    $fixture = '{"guard":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"\u0064\u0063\u0067"}]}]}}'
+    $unrelated = '{"audit":{"Stop":[{"command":"formatter"}]}}'
+    $userFile = Join-Path $userDir 'hooks.json'
+    $projectFile = Join-Path $repo '_agents/hooks.json'
+    [IO.File]::WriteAllText((Join-Path $repo '.gemini/config/hooks.json'), $fixture)
+    [IO.File]::WriteAllText((Join-Path $h5 '.agent/hooks.json'), $fixture)
+    [IO.File]::WriteAllText($userFile, $unrelated)
+    Push-Location -LiteralPath $nested
+    try {
+        Check (Unconfigure-AntigravityHook -Binary $missing -HomeDir $home5) "agy: ignored project path, outside ancestor, unrelated user config need no binary"
+        Check ([IO.File]::ReadAllText($userFile) -ceq $unrelated) "agy: unrelated file preserved byte for byte"
+        [IO.File]::WriteAllText($projectFile, $fixture)
+        Check (-not (Unconfigure-AntigravityHook -Binary $missing -HomeDir $home5)) "agy: escaped registration in a repo-root alias needs a supported binary"
+        [IO.File]::WriteAllText($userFile, $fixture)
+        Set-Content -LiteralPath $native -Value @'
+Add-Content -LiteralPath (Join-Path $PSScriptRoot 'calls.txt') -Value ("{0} {1}" -f $PWD, ($args -join ' '))
+exit 0
+'@
+        Check (Unconfigure-AntigravityHook -Binary $native -HomeDir $home5) "agy: delegates both selected scopes"
+        $calls = @(Get-Content -LiteralPath (Join-Path $h5 'calls.txt'))
+        Check (($calls -join '|') -ceq "$nested uninstall --agy|$nested uninstall --agy --project") "agy: both invocations run at original nested cwd"
+        Set-Content -LiteralPath $native -Value 'if ($args -contains "--project") { exit 42 }; exit 0'
+        Check (-not (Unconfigure-AntigravityHook -Binary $native -HomeDir $home5)) "agy: project cleanup failure must retain the binary"
+        Check ([IO.File]::ReadAllText($projectFile) -ceq $fixture) "agy: bootstrap delegates ownership and keeps candidate bytes intact"
+    } finally { Pop-Location }
+    $standalone = Join-Path $h5 'standalone'
+    $bad = Join-Path $standalone '.agents/hooks.json'
+    New-Item -ItemType Directory -Force -Path $standalone | Out-Null
+    [IO.File]::WriteAllText($userFile, $unrelated)
+    Push-Location -LiteralPath $standalone
+    try {
+        Check (Unconfigure-AntigravityHook -Binary $missing -HomeDir $home5) "agy: standalone workspace ignores parent registrations"
+        New-Item -ItemType Directory -Force -Path $bad | Out-Null
+        Check (-not (Unconfigure-AntigravityHook -Binary $missing -HomeDir $home5)) "agy: unexpected hook file kind requires native inspection"
+    } finally { Pop-Location }
 } finally { Remove-Item -Recurse -Force $h5 -ErrorAction SilentlyContinue }
 
-Write-Host "Test 6: dcg-only file is deleted (Codex/agy style, -DeleteEmptyFile)"
+Write-Host "Test 6: dcg-only file is deleted (Codex, -DeleteEmptyFile)"
 $h6 = New-Tmp; New-Item -ItemType Directory -Path $h6 -Force | Out-Null
 try {
     $f = Join-Path $h6 'hooks.json'

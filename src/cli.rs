@@ -14003,6 +14003,36 @@ fn is_dcg_command(cmd: &str) -> bool {
     dcg_command_program(cmd).is_some()
 }
 
+/// agy's installer writes the executable alone. A subcommand or shell
+/// expression beginning with dcg is an operator's hook, not this guard.
+fn is_antigravity_guard_command(command: &str) -> bool {
+    let command = command.trim();
+    let double_quoted = command.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
+    if let Some(path) = double_quoted {
+        if command_token_is_windows_drive_path(path) || path.starts_with(r"\\") {
+            // cmd.exe reads backslashes and backticks literally inside quotes.
+            return cmd_quote_hook_program(path).is_ok() && is_dcg_program_basename(path);
+        }
+    }
+    let Some(program) = dcg_command_program(command) else {
+        return false;
+    };
+    if command_token_is_windows_drive_path(&program) || program.starts_with(r"\\") {
+        // Older installers wrote the PowerShell call operator (#677), or an
+        // unquoted Windows path with spaces. Accept only the complete command.
+        return command == format!("& '{}'", program.replace('\'', "''"))
+            || cmd_quote_hook_program(&program).is_ok_and(|quoted| quoted == command)
+            || (command == program && program.contains(' ') && program.chars().all(|c| {
+                c.is_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '-' | '_' | ' ')
+            }));
+    }
+    let quoted = posix_quote_hook_program(&program);
+    command == quoted
+        || (double_quoted == Some(program.as_str()) && quoted == program)
+        || (!program.contains('\'')
+            && command.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) == Some(program.as_str()))
+}
+
 /// Detect a hook executable path that is well-formed for the *other*
 /// platform (#264): a `C:\…\dcg.exe`-style path on a Unix host, or a
 /// `/home/…/dcg`-style path on native Windows. This happens when an
@@ -14239,7 +14269,10 @@ fn is_exact_hook_entry_for_matcher(
             })
 }
 
-fn remove_dcg_hooks_from_pre_tool_use(pre_tool_use: &mut Vec<serde_json::Value>) -> bool {
+fn remove_dcg_hooks_from_pre_tool_use(
+    pre_tool_use: &mut Vec<serde_json::Value>,
+    owns_command: fn(&str) -> bool,
+) -> bool {
     let mut removed = false;
     let mut retained_entries = Vec::with_capacity(pre_tool_use.len());
 
@@ -14251,7 +14284,7 @@ fn remove_dcg_hooks_from_pre_tool_use(pre_tool_use: &mut Vec<serde_json::Value>)
                 !hook
                     .get("command")
                     .and_then(|c| c.as_str())
-                    .is_some_and(is_dcg_command)
+                    .is_some_and(owns_command)
             });
             let entry_removed = hooks.len() < before;
             removed |= entry_removed;
@@ -14276,6 +14309,7 @@ fn install_dcg_hook_for_matcher(
     matcher: &str,
     legacy_matchers: &[&str],
     desired_hook: serde_json::Value,
+    owns_command: fn(&str) -> bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let hook_config = serde_json::json!({
         "matcher": matcher,
@@ -14312,7 +14346,7 @@ fn install_dcg_hook_for_matcher(
         .filter(|hook| {
             hook.get("command")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(is_dcg_command)
+                .is_some_and(owns_command)
         });
     let desired_hook =
         merge_host_owned_hook_fields(desired_hook, previous_hooks, DCG_OWNED_HOOK_KEYS)?;
@@ -14341,7 +14375,7 @@ fn install_dcg_hook_for_matcher(
                 !hook
                     .get("command")
                     .and_then(|command| command.as_str())
-                    .is_some_and(is_dcg_command)
+                    .is_some_and(owns_command)
             });
             let keep_duplicate = entry_hooks.len() == original_len || !entry_hooks.is_empty();
 
@@ -14377,7 +14411,7 @@ fn install_dcg_hook_for_matcher(
                         !hook
                             .get("command")
                             .and_then(|command| command.as_str())
-                            .is_some_and(is_dcg_command)
+                            .is_some_and(owns_command)
                     });
                     entry_hooks.len() < original_len && entry_hooks.is_empty()
                 }
@@ -14487,6 +14521,7 @@ fn install_dcg_hook_into_settings(
         CLAUDE_SHELL_MATCHER,
         LEGACY_CLAUDE_SHELL_MATCHERS,
         desired_hook,
+        is_dcg_command,
     )
 }
 
@@ -14527,7 +14562,7 @@ fn install_antigravity_hook_into_settings(
                 entry["hooks"].as_array().is_some_and(|hooks| {
                     hooks
                         .iter()
-                        .all(|hook| hook["command"].as_str().is_some_and(is_dcg_command))
+                        .all(|hook| hook["command"].as_str().is_some_and(is_antigravity_guard_command))
                 })
             })
         });
@@ -14542,6 +14577,7 @@ fn install_antigravity_hook_into_settings(
         ANTIGRAVITY_SHELL_MATCHER,
         LEGACY_ANTIGRAVITY_SHELL_MATCHERS,
         desired_hook,
+        is_antigravity_guard_command,
     )?;
     if disabled {
         settings[&group_name]["enabled"] = serde_json::Value::Bool(true);
@@ -14571,7 +14607,7 @@ fn uninstall_dcg_hook_from_settings(
         return Err("Invalid PreToolUse hooks format (expected JSON array)".into());
     };
 
-    Ok(remove_dcg_hooks_from_pre_tool_use(arr))
+    Ok(remove_dcg_hooks_from_pre_tool_use(arr, is_dcg_command))
 }
 
 /// Install the dcg hook entry into Claude Code settings.
@@ -14780,6 +14816,7 @@ fn install_grok_hook_into_settings(
         "Bash",
         &["run_terminal_cmd"],
         defaults["hooks"]["PreToolUse"][0]["hooks"][0].clone(),
+        is_dcg_command,
     )?;
 
     // Add file metadata only after validation succeeds. Existing descriptions
@@ -15024,7 +15061,7 @@ fn remove_antigravity_registrations(
         else {
             return true;
         };
-        if !remove_dcg_hooks_from_pre_tool_use(entries) {
+        if !remove_dcg_hooks_from_pre_tool_use(entries, is_antigravity_guard_command) {
             return true;
         }
         changed = true;
@@ -15099,7 +15136,7 @@ fn probe_antigravity_group(
             let command = hook["command"]
                 .as_str()
                 .ok_or("expected string hook command")?;
-            if !is_dcg_command(command) {
+            if !is_antigravity_guard_command(command) {
                 continue;
             }
             let is_command = hook.get("type").is_none_or(|kind| kind == "command");
@@ -16329,7 +16366,7 @@ fn install_droid_hook_into_document(
         .expect("validated Factory command array");
     handlers.retain(|handler| !droid_handler_is_dcg(handler));
     handlers.insert(0, handler);
-    remove_dcg_hooks_from_pre_tool_use(&mut groups);
+    remove_dcg_hooks_from_pre_tool_use(&mut groups, is_dcg_command);
     groups.insert(0, canonical);
 
     let mut candidate = document.clone();
@@ -16365,7 +16402,7 @@ fn uninstall_droid_hook_from_document(
     let groups = events["PreToolUse"]
         .as_array_mut()
         .expect("validated Factory matcher array");
-    Ok(remove_dcg_hooks_from_pre_tool_use(groups))
+    Ok(remove_dcg_hooks_from_pre_tool_use(groups, is_dcg_command))
 }
 
 /// Prefer an existing modern hook file; never create one that shadows the
@@ -33694,7 +33731,7 @@ console.log(JSON.stringify({
         assert_eq!(probe(&doc), AntigravityRegistration::Active);
         doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"] =
             format!("{} --version", desired["command"].as_str().unwrap()).into();
-        assert_eq!(probe(&doc), AntigravityRegistration::Stale);
+        assert_eq!(probe(&doc), AntigravityRegistration::Missing);
     }
 
     #[test]
@@ -33993,6 +34030,83 @@ console.log(JSON.stringify({
     }
 
     #[test]
+    fn antigravity_install_owns_only_complete_guard_invocations() {
+        for command in [
+            "dcg",
+            "\"dcg\"",
+            "'/opt/guard tools/dcg'",
+            r#""/opt/guard \$tools/dcg""#,
+            r"D:\tools\dcg.exe",
+            r"D:\Program Files\guard\dcg.exe",
+            r#""C:\Program Files\guard\dcg.exe""#,
+            r#""\\server\guard tools\dcg.exe""#,
+            r"& 'C:\O''Brien\guard\dcg.exe'",
+        ] {
+            assert!(is_antigravity_guard_command(command), "{command}");
+        }
+        for command in [
+            "dcg --version",
+            "/opt/bin/dcg scan .",
+            "'/opt/guard tools/dcg' --version",
+            r#"dcg && echo done"#,
+            "/opt/dcg;/opt/other/dcg",
+            r#"dcg | '/opt/guard tools/dcg'"#,
+            r#""$GUARD_PATH/dcg""#,
+            r#""C:\Program Files\guard\dcg.exe" scan ."#,
+            r"& 'C:\Program Files\dcg.exe' --version",
+            r#""C:\tools\dcg.exe" && "C:\other\dcg.exe""#,
+        ] {
+            assert!(!is_antigravity_guard_command(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn antigravity_install_and_uninstall_preserve_custom_dcg_commands() {
+        let operators = serde_json::json!([
+            {"type": "command", "command": "dcg scan .", "timeout": 50},
+            {"command": "dcg --version && audit", "timeout": 70}
+        ]);
+        let audit_group = serde_json::json!({"PreToolUse": [{
+            "matcher": "*", "hooks": [{"command": "dcg hook --batch"}]
+        }]});
+        let original = serde_json::json!({
+            "team": {"PreToolUse": [{"matcher": "run_command", "hooks": operators}]},
+            "audit": audit_group
+        });
+        let mut settings = original.clone();
+        settings["team"]["PreToolUse"][0]["hooks"].as_array_mut().unwrap()
+            .push(serde_json::json!({"type": "command", "command": "/old/dcg", "timeout": 9}));
+        assert!(install_antigravity_hook_into_settings(&mut settings, false).unwrap());
+        assert!(settings.get("dcg").is_none());
+        assert_eq!(settings["audit"], audit_group);
+        let handlers = settings["team"]["PreToolUse"][0]["hooks"].as_array().unwrap();
+        let guard = antigravity_dcg_hook().unwrap();
+        assert!(hook_has_dcg_identity(&handlers[0], &guard));
+        assert_eq!(handlers[0]["timeout"], 9);
+        assert_eq!(&handlers[1..], operators.as_array().unwrap().as_slice());
+        assert!(!install_antigravity_hook_into_settings(&mut settings, false).unwrap());
+        assert!(remove_antigravity_registrations(&mut settings, &guard).unwrap());
+        assert_eq!(settings, original);
+        assert!(!remove_antigravity_registrations(&mut settings, &guard).unwrap());
+    }
+
+    #[test]
+    fn antigravity_install_refuses_to_enable_a_custom_dcg_sibling() {
+        let original = serde_json::json!({"guard": {
+            "enabled": false,
+            "PreToolUse": [{"matcher": "run_command", "hooks": [
+                {"command": "dcg"}, {"command": "dcg scan ."}
+            ]}]
+        }});
+        for force in [false, true] {
+            let mut settings = original.clone();
+            let err = install_antigravity_hook_into_settings(&mut settings, force).unwrap_err();
+            assert!(err.to_string().contains("disabled"));
+            assert_eq!(settings, original);
+        }
+    }
+
+    #[test]
     fn antigravity_install_never_enables_other_disabled_handlers() {
         let original = serde_json::json!({"hooks": {
             "enabled": false,
@@ -34066,6 +34180,7 @@ console.log(JSON.stringify({
             ANTIGRAVITY_SHELL_MATCHER,
             LEGACY_ANTIGRAVITY_SHELL_MATCHERS,
             desired.clone(),
+            is_antigravity_guard_command,
         )
         .expect("repair");
         assert!(changed, "the PowerShell-form entry must be rewritten");
@@ -34091,6 +34206,7 @@ console.log(JSON.stringify({
             ANTIGRAVITY_SHELL_MATCHER,
             LEGACY_ANTIGRAVITY_SHELL_MATCHERS,
             desired,
+            is_antigravity_guard_command,
         )
         .expect("idempotent");
         assert!(!changed_again);
