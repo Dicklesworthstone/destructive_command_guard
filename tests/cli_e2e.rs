@@ -3922,6 +3922,37 @@ mod config_tests {
     }
 
     #[test]
+    fn antigravity_project_install_protects_a_standalone_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        // A custom TMPDIR inside a real checkout would select its root.
+        assert!(
+            !workspace
+                .canonicalize()
+                .unwrap()
+                .ancestors()
+                .any(|dir| dir.join(".git").exists()),
+            "this standalone workspace test needs a temporary directory outside Git"
+        );
+        let output = allowlist_doctor_command(&temp)
+            .current_dir(&workspace)
+            .args(["install", "--agy", "--project"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let hooks = std::fs::read(workspace.join(".agents/hooks.json")).unwrap();
+        let doc: serde_json::Value = serde_json::from_slice(&hooks).unwrap();
+        assert_eq!(doc["dcg"]["PreToolUse"][0]["matcher"], "run_command");
+        assert!(!temp.path().join(".agents/hooks.json").exists());
+        assert!(!temp.path().join("home/.gemini/config/hooks.json").exists());
+    }
+
+    #[test]
     fn antigravity_project_install_protects_a_nested_workspace() {
         let temp = tempfile::tempdir().unwrap();
         let (home, _, _) = setup_doctor_env(&temp);

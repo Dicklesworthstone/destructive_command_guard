@@ -322,8 +322,7 @@ pub enum Command {
         #[arg(long)]
         force: bool,
 
-        /// Install to the selected agent's project configuration (in the
-        /// current repository) instead of user-level settings
+        /// Install to the selected agent's project configuration
         #[arg(long)]
         project: bool,
 
@@ -340,7 +339,8 @@ pub enum Command {
 
         /// Install the dcg PreToolUse hook for the Antigravity CLI (`agy`) at
         /// `~/.gemini/config/hooks.json` (user-level) or
-        /// `<repo>/.agents/hooks.json` (with `--project`). `agy` reads
+        /// `.agents/hooks.json` at the repository root or, outside Git,
+        /// in the current workspace (with `--project`). `agy` reads
         /// named `PreToolUse` hooks from this file and aborts
         /// its `run_command` shell tool when dcg returns a block decision.
         #[arg(
@@ -14874,20 +14874,22 @@ fn install_grok_hook(force: bool, project: bool) -> Result<(), Box<dyn std::erro
 /// `agy` reads named hook groups from `~/.gemini/config/hooks.json`.
 /// Register the `run_command` matcher under the group's `PreToolUse` event.
 ///
-/// With `--project`, writes to `<repo>/.agents/hooks.json` instead.
-///
-/// Returns `Err` if the file cannot be read/written or, for project installs,
-/// if the current directory is not inside a git repository.
+/// With `--project`, writes to the workspace hook at the Git root or in the
+/// current directory when agy is launched outside a repository.
 fn install_antigravity_hook(force: bool, project: bool) -> Result<(), Box<dyn std::error::Error>> {
     use colored::Colorize;
 
+    let cwd = std::env::current_dir()?;
+    let user = antigravity_hooks_path();
     let hooks_path = if project {
-        project_antigravity_hooks_path()?
+        project_antigravity_hooks_path_in(antigravity_workspace_root(&cwd))
     } else {
-        antigravity_hooks_path()
+        user.clone()
     };
 
-    let changed = install_antigravity_hook_at(&hooks_path, force)?;
+    let mut paths = antigravity_workspace_hook_paths(&cwd);
+    paths.push(user);
+    let changed = install_antigravity_hook_at(&paths, &hooks_path, force)?;
     if !changed {
         println!("{}", "Hook already installed!".yellow());
         println!("Use --force to reinstall");
@@ -14949,15 +14951,18 @@ fn read_antigravity_hooks(
 }
 
 fn install_antigravity_hook_at(
+    paths: &[std::path::PathBuf],
     hooks_path: &std::path::Path,
     force: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let mut settings = read_antigravity_hooks(hooks_path)?;
-    let changed = install_antigravity_hook_into_settings(&mut settings, force)?;
-    if changed {
-        write_antigravity_hooks(hooks_path, &settings)?;
-    }
-    Ok(changed)
+    let mut scopes = read_antigravity_scopes(paths, hooks_path)?;
+    register_antigravity_hook(
+        &mut scopes,
+        paths,
+        hooks_path,
+        &antigravity_dcg_hook()?,
+        force,
+    )
 }
 
 fn write_antigravity_hooks(
@@ -15048,22 +15053,16 @@ fn antigravity_hooks_path() -> std::path::PathBuf {
         .join("hooks.json")
 }
 
-/// Path to a project-level Antigravity (`agy`) hooks file
-/// (`<repo>/.agents/hooks.json`).
-///
-/// agy loads workspace hooks from `.agents/hooks.json` at the project root;
-/// a project-level `.gemini/config/hooks.json`, which dcg wrote before, is
-/// not a location agy reads.
-///
-/// Returns `Err` if the current directory is not inside a git repository.
-fn project_antigravity_hooks_path() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    let repo_root = find_repo_root_from_cwd()
-        .ok_or("Not inside a git repository — cannot determine project root")?;
-    Ok(project_antigravity_hooks_path_in(&repo_root))
+/// agy walks up to the nearest repository boundary. A standalone workspace
+/// reads only its own customization directories.
+fn antigravity_workspace_root(cwd: &std::path::Path) -> &std::path::Path {
+    cwd.ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .unwrap_or(cwd)
 }
 
-fn project_antigravity_hooks_path_in(repo_root: &std::path::Path) -> std::path::PathBuf {
-    repo_root.join(".agents").join("hooks.json")
+fn project_antigravity_hooks_path_in(workspace_root: &std::path::Path) -> std::path::PathBuf {
+    workspace_root.join(".agents").join("hooks.json")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -15146,6 +15145,7 @@ fn probe_antigravity_scopes<'a>(
     scopes: &[AntigravityScope<'a>],
     default_target: &'a std::path::Path,
     desired: &serde_json::Value,
+    required_source: Option<&std::path::Path>,
 ) -> Result<(AntigravityRegistration, &'a std::path::Path), Box<dyn std::error::Error>> {
     let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
     for (path, doc) in scopes {
@@ -15161,6 +15161,15 @@ fn probe_antigravity_scopes<'a>(
     let mut result = (AntigravityRegistration::Missing, default_target);
     let mut conflict = None;
     for (name, definitions) in groups {
+        // For an explicit install, a different active guard is not evidence
+        // that the registration at the requested scope can run.
+        if required_source.is_some_and(|target| {
+            !definitions.iter().any(|&(state, source)| {
+                source == target && state == AntigravityRegistration::Active
+            })
+        }) {
+            continue;
+        }
         let (first, path) = definitions[0];
         // agy loads hooks by name. If the files disagree about whether this
         // name guards run_command, that name alone cannot establish coverage.
@@ -15187,16 +15196,53 @@ fn probe_antigravity_scopes<'a>(
     Ok(result)
 }
 
+fn register_antigravity_hook(
+    scopes: &mut [AntigravityScope<'_>],
+    paths: &[std::path::PathBuf],
+    target: &std::path::Path,
+    desired: &serde_json::Value,
+    force: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let index = scopes
+        .iter()
+        .position(|(path, _)| *path == target)
+        .ok_or("Antigravity registration target is outside the discovered scopes")?;
+    let original = scopes[index].1.clone();
+    let changed = install_antigravity_hook_into_settings(&mut scopes[index].1, force)
+        .map_err(|error| format!("{}: {error}", target.display()))?;
+    let verify = |sources: &[AntigravityScope<'_>]| -> Result<(), Box<dyn std::error::Error>> {
+        if probe_antigravity_scopes(sources, target, desired, Some(target))?.0
+            != AntigravityRegistration::Active
+        {
+            return Err(
+                format!("No active Antigravity registration at {}", target.display()).into(),
+            );
+        }
+        Ok(())
+    };
+    // Check the staged configuration even for an idempotent install: a new
+    // definition in another scope can shadow the unchanged target.
+    verify(scopes)?;
+    if changed {
+        if read_antigravity_hooks(target)? != original {
+            return Err(format!("{} changed during registration; retry", target.display()).into());
+        }
+        write_antigravity_hooks(target, &scopes[index].1)?;
+        verify(&read_antigravity_scopes(paths, target)?)?;
+    }
+    Ok(changed)
+}
+
 /// agy reads its workspace and each parent through the repository root.
 /// Outside Git it reads only the workspace itself.
 fn antigravity_workspace_hook_paths(cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let root = crate::config::find_repo_root(cwd, crate::config::REPO_ROOT_SEARCH_MAX_HOPS);
+    let root = antigravity_workspace_root(cwd);
     let mut paths = Vec::new();
     for directory in cwd.ancestors() {
         for name in [".agents", ".agent", "_agents", "_agent"] {
             paths.push(directory.join(name).join("hooks.json"));
         }
-        if directory == root.as_deref().unwrap_or(cwd) {
+        if directory == root {
             break;
         }
     }
@@ -15254,36 +15300,11 @@ fn antigravity_doctor_check_at(
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let desired = antigravity_dcg_hook()?;
         let mut scopes = read_antigravity_scopes(paths, default_target)?;
-        let (mut state, mut target) = probe_antigravity_scopes(&scopes, default_target, &desired)?;
+        let (mut state, target) =
+            probe_antigravity_scopes(&scopes, default_target, &desired, None)?;
         if state != AntigravityRegistration::Active && fix {
-            let index = scopes
-                .iter()
-                .position(|(path, _)| *path == target)
-                .ok_or("Antigravity repair target is outside the discovered scopes")?;
-            let original = scopes[index].1.clone();
-            install_antigravity_hook_into_settings(&mut scopes[index].1, false)
-                .map_err(|error| format!("{}: {error}", target.display()))?;
-            // Enabling a name in this file can make it conflict with an
-            // inactive name in another scope. Check before creating or
-            // overwriting any file, using the same rules as the health check.
-            if probe_antigravity_scopes(&scopes, default_target, &desired)?.0
-                != AntigravityRegistration::Active
-            {
-                return Err(
-                    "The proposed Antigravity repair would leave the guard inactive".into(),
-                );
-            }
-            if read_antigravity_hooks(target)? != original {
-                return Err(format!(
-                    "{} changed during diagnosis; run doctor again",
-                    target.display()
-                )
-                .into());
-            }
-            write_antigravity_hooks(target, &scopes[index].1)?;
-            let written = read_antigravity_scopes(paths, default_target)?;
-            (state, target) = probe_antigravity_scopes(&written, default_target, &desired)?;
-            check.fixed = state == AntigravityRegistration::Active;
+            check.fixed = register_antigravity_hook(&mut scopes, paths, target, &desired, false)?;
+            state = AntigravityRegistration::Active;
         }
         check.message = match state {
             AntigravityRegistration::Active => {
@@ -33814,7 +33835,8 @@ console.log(JSON.stringify({
     fn test_install_antigravity_hook_writes_valid_hook() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let hooks_path = tmp.path().join(".gemini").join("config").join("hooks.json");
-        assert!(install_antigravity_hook_at(&hooks_path, false).unwrap());
+        let paths = std::slice::from_ref(&hooks_path);
+        assert!(install_antigravity_hook_at(paths, &hooks_path, false).unwrap());
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
         let pre_tool_use = written["dcg"]["PreToolUse"]
@@ -33839,7 +33861,66 @@ console.log(JSON.stringify({
             ANTIGRAVITY_SHELL_MATCHER
         ));
 
-        assert!(!install_antigravity_hook_at(&hooks_path, false).unwrap());
+        assert!(!install_antigravity_hook_at(paths, &hooks_path, false).unwrap());
+    }
+
+    #[test]
+    fn antigravity_install_rejects_shadowed_fresh_and_existing_registrations() {
+        let guard = serde_json::json!({"PreToolUse": [{
+            "matcher": "run_command", "hooks": [antigravity_dcg_hook().unwrap()]
+        }]});
+        // An independently active guard makes the aggregate doctor check green
+        // but cannot establish that the requested registration will run.
+        let other_config = serde_json::json!({
+            "active-audit-guard": guard,
+            "dcg": {"PostToolUse": []}
+        })
+        .to_string();
+        let current = serde_json::json!({"dcg": guard}).to_string();
+
+        for project in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let user = tmp.path().join("user/hooks.json");
+            let workspace = tmp.path().join("workspace/hooks.json");
+            let (target, other) = if project {
+                (&workspace, &user)
+            } else {
+                (&user, &workspace)
+            };
+            let paths = [workspace.clone(), user.clone()];
+            std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+            std::fs::write(other, &other_config).unwrap();
+            for force in [false, true] {
+                let error = install_antigravity_hook_at(&paths, target, force).unwrap_err();
+                assert!(error.to_string().contains("conflicting"));
+                assert!(!target.parent().unwrap().exists());
+            }
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, &current).unwrap();
+            for force in [false, true] {
+                let error = install_antigravity_hook_at(&paths, target, force).unwrap_err();
+                assert!(error.to_string().contains("conflicting"));
+                assert_eq!(std::fs::read_to_string(target).unwrap(), current);
+            }
+            assert_eq!(std::fs::read_to_string(other).unwrap(), other_config);
+        }
+    }
+
+    #[test]
+    fn antigravity_install_writes_selected_scope_when_another_scope_is_protected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let user = tmp.path().join("user-hooks.json");
+        let workspace = tmp.path().join("workspace-hooks.json");
+        let paths = [workspace.clone(), user.clone()];
+        let guard = serde_json::json!({"PreToolUse": [{
+            "matcher": "run_command", "hooks": [antigravity_dcg_hook().unwrap()]
+        }]});
+        let other = serde_json::json!({"existing-team-guard": guard}).to_string();
+        std::fs::write(&workspace, &other).unwrap();
+        assert!(install_antigravity_hook_at(&paths, &user, false).unwrap());
+        assert_eq!(read_antigravity_hooks(&user).unwrap()["dcg"], guard);
+        assert!(!install_antigravity_hook_at(&paths, &user, false).unwrap());
+        assert_eq!(std::fs::read_to_string(&workspace).unwrap(), other);
     }
 
     #[test]
