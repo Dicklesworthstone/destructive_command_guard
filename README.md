@@ -180,6 +180,8 @@ If dcg is blocking something you genuinely need to run:
 
 `DCG_BYPASS=1` disables all protection for that invocation. Use it sparingly and prefer allowlists for recurring needs.
 
+`dcg doctor` reports an enabled `DCG_BYPASS` as an error even when hook registration is valid, and `dcg doctor --strict` exits nonzero. `doctor --fix` leaves the bypass unchanged. Unset it in the environment used to launch your agent, restart the agent, and run doctor again from that same environment.
+
 ## Modular Pack System
 
 dcg uses a modular "pack" system to organize destructive command patterns by category. Packs can be enabled or disabled in the configuration file.

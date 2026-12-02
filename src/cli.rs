@@ -11235,6 +11235,33 @@ fn doctor(
     }
 }
 
+/// Report the same bypass predicate used by hook mode before command evaluation.
+/// A CLI doctor run must not mistake successful evaluator smoke tests for an
+/// enforcing hook when the surrounding agent environment disables evaluation.
+fn hook_bypass_doctor_check() -> DoctorCheck {
+    let bypassed = Config::is_bypassed();
+    DoctorCheck {
+        id: "hook_bypass",
+        name: "Hook bypass",
+        status: if bypassed {
+            DoctorCheckStatus::Error
+        } else {
+            DoctorCheckStatus::Ok
+        },
+        message: if bypassed {
+            "DCG_BYPASS is enabled in this environment; hooks exit without evaluating commands"
+                .to_string()
+        } else {
+            "DCG_BYPASS is not enabled in this environment".to_string()
+        },
+        remediation: bypassed.then(|| {
+            "Unset DCG_BYPASS in the environment used to launch your agent, then restart the agent and rerun dcg doctor"
+                .to_string()
+        }),
+        fixed: false,
+    }
+}
+
 /// Human-readable doctor output (colored crate, non-rich fallback).
 #[allow(clippy::too_many_lines, clippy::unnecessary_unwrap)]
 fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutcome]) -> bool {
@@ -11256,6 +11283,20 @@ fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutco
         issues += 1;
         println!("  dcg binary not found in PATH");
         println!("  Run the install script or add to PATH manually");
+    }
+
+    // Check 1b: Hook evaluation can be disabled independently of registration.
+    print!("Checking hook bypass... ");
+    let bypass_check = hook_bypass_doctor_check();
+    if bypass_check.status == DoctorCheckStatus::Error {
+        println!("{}", "ENABLED".red());
+        issues += 1;
+        println!("  {}", bypass_check.message);
+        if let Some(remediation) = bypass_check.remediation {
+            println!("  → {remediation}");
+        }
+    } else {
+        println!("{}", "OFF".green());
     }
 
     // Check 2: Claude Code settings file exists
@@ -12501,6 +12542,13 @@ fn collect_doctor_report(
         remediation,
         fixed: false,
     });
+
+    // Check 1b: Hook evaluation can be disabled independently of registration.
+    let bypass_check = hook_bypass_doctor_check();
+    if bypass_check.status == DoctorCheckStatus::Error {
+        issues += 1;
+    }
+    checks.push(bypass_check);
 
     // Check 2: Claude settings file exists
     let settings_path = claude_settings_path();

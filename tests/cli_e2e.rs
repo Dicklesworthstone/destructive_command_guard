@@ -4042,6 +4042,160 @@ mod config_tests {
     }
 
     #[test]
+    fn doctor_reports_active_hook_bypass_without_claiming_a_repair() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, _, _) = setup_doctor_env(&temp);
+        let binary = dcg_binary();
+        let command = |bypassed: bool| {
+            let mut command = allowlist_doctor_command(&temp);
+            command.env("PATH", binary.parent().unwrap());
+            if bypassed {
+                command.env("DCG_BYPASS", "true");
+            }
+            command
+        };
+        let installed = command(false).args(["install", "--agy"]).output().unwrap();
+        assert!(
+            installed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        let hooks = home.join(".gemini/config/hooks.json");
+        let registered = std::fs::read(&hooks).unwrap();
+
+        // Invoke the same binary registered above. The destructive canary is
+        // only JSON input to DCG; no shell executes the proposed command.
+        let run_hook = |bypassed| {
+            let mut child = command(bypassed)
+                .env("DCG_HOOK_TIMEOUT_MS", "5000")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let write = child.stdin.take().unwrap().write_all(
+                br#"{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"git reset --hard HEAD"}}}"#,
+            );
+            if let Err(error) = write {
+                // An enabled bypass exits before reading stdin, so the pipe
+                // may already be closed when the parent supplies its input.
+                assert!(
+                    bypassed && error.kind() == std::io::ErrorKind::BrokenPipe,
+                    "could not supply hook input: {error}"
+                );
+            }
+            child.wait_with_output().unwrap()
+        };
+        let enforcing = run_hook(false);
+        assert!(
+            enforcing.status.success(),
+            "{}",
+            String::from_utf8_lossy(&enforcing.stderr)
+        );
+        let denial: serde_json::Value = serde_json::from_slice(&enforcing.stdout).unwrap();
+        assert_eq!(denial["decision"], "deny", "{denial}");
+        assert!(
+            denial["reason"]
+                .as_str()
+                .unwrap()
+                .contains("core.git:reset-hard"),
+            "{denial}"
+        );
+        let bypassed = run_hook(true);
+        assert!(bypassed.status.success());
+        assert!(bypassed.stdout.is_empty());
+
+        for fix in [false, true] {
+            for json in [false, true] {
+                let mut args = vec!["doctor", "--strict"];
+                if fix {
+                    args.push("--fix");
+                }
+                if json {
+                    args.extend(["--format", "json"]);
+                }
+                let output = command(true).args(&args).output().unwrap();
+                assert!(
+                    !output.status.success(),
+                    "{args:?} accepted bypassed hook evaluation: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+                if json {
+                    let report = parse_allowlist_doctor_report(&output);
+                    assert_eq!(report["ok"], false, "{report}");
+                    assert!(
+                        report["issues"].as_u64().unwrap() > report["fixed"].as_u64().unwrap(),
+                        "{report}"
+                    );
+                    let checks = report["checks"].as_array().unwrap();
+                    let bypass = checks
+                        .iter()
+                        .find(|check| check["id"] == "hook_bypass")
+                        .expect("doctor must report whether hook evaluation is bypassed");
+                    assert_eq!(bypass["status"], "error", "{bypass}");
+                    assert_ne!(bypass["fixed"], true, "{bypass}");
+                    assert!(
+                        bypass["message"].as_str().unwrap().contains("DCG_BYPASS"),
+                        "{bypass}"
+                    );
+                    let registration = checks
+                        .iter()
+                        .find(|check| check["id"] == "antigravity_hook")
+                        .unwrap();
+                    assert_eq!(registration["status"], "ok", "{registration}");
+                } else {
+                    assert!(
+                        String::from_utf8_lossy(&output.stdout).contains("DCG_BYPASS"),
+                        "{}",
+                        String::from_utf8_lossy(&output.stdout)
+                    );
+                }
+                assert_eq!(std::fs::read(&hooks).unwrap(), registered);
+            }
+        }
+        let still_bypassed = run_hook(true);
+        assert!(still_bypassed.status.success());
+        assert!(still_bypassed.stdout.is_empty());
+    }
+
+    #[test]
+    fn doctor_hook_bypass_uses_the_runtime_boolean_value() {
+        let temp = tempfile::tempdir().unwrap();
+        setup_doctor_env(&temp);
+        let binary = dcg_binary();
+        let command = || {
+            let mut command = allowlist_doctor_command(&temp);
+            command.env("PATH", binary.parent().unwrap());
+            command
+        };
+        let installed = command().args(["install", "--agy"]).output().unwrap();
+        assert!(
+            installed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        for (value, bypassed) in [("1", true), ("true", true), ("0", false), ("false", false)] {
+            let output = command()
+                .env("DCG_BYPASS", value)
+                .args(["doctor", "--strict", "--format", "json"])
+                .output()
+                .unwrap();
+            let report = parse_allowlist_doctor_report(&output);
+            assert_eq!(output.status.success(), !bypassed, "{value}: {report}");
+            let check = report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["id"] == "hook_bypass")
+                .expect("doctor must expose hook bypass state");
+            assert_eq!(
+                check["status"],
+                if bypassed { "error" } else { "ok" },
+                "{value}: {check}"
+            );
+            assert_ne!(check["fixed"], true, "{check}");
+        }
+    }
+
+    #[test]
     fn antigravity_doctor_accepts_valid_lifecycle_hooks_without_rewriting_them() {
         let temp = tempfile::tempdir().unwrap();
         let (home, _, _) = setup_doctor_env(&temp);
