@@ -2849,9 +2849,7 @@ if ($detectedAgents['Droid'] -or $forceConfig) {
 # Grok (xAI) and Antigravity (agy): configured via the dcg binary itself rather
 # than hand-rolled JSON. `dcg install --grok` / `--agy` are pure-Rust and use
 # current_exe(), so they produce the correct hook on Windows and stay the single
-# source of truth for those hook shapes. This is an intentional Windows
-# enhancement beyond install.sh (which does not configure Grok/agy); only when
-# the agent is detected and under -EasyMode.
+# source of truth for those hook shapes. Configure detected agents in -EasyMode.
 if ($EasyMode -and $detectedAgents['Grok']) {
   Write-Host ""
   try {

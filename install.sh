@@ -261,6 +261,7 @@ DETECTED_AGENTS=()
 CLAUDE_VERSION=""
 CODEX_VERSION=""
 GEMINI_VERSION=""
+AGY_VERSION=""
 AIDER_VERSION=""
 CONTINUE_VERSION=""
 CURSOR_VERSION=""
@@ -487,6 +488,16 @@ detect_agents() {
     GEMINI_VERSION=$(try_version gemini)
   fi
 
+  # Gemini CLI also creates ~/.gemini. Use Antigravity's own customization
+  # or CLI data directory, or the external agy executable on PATH.
+  local agy_bin
+  agy_bin=$(builtin type -P agy 2>/dev/null || true)
+  if [[ -d "$HOME/.gemini/config" || -d "$HOME/.gemini/antigravity-cli" ]] \
+    || [[ -n "$agy_bin" && -f "$agy_bin" && -x "$agy_bin" ]]; then
+    DETECTED_AGENTS+=("agy")
+    [[ -z "$agy_bin" ]] || AGY_VERSION=$(try_version "$agy_bin")
+  fi
+
   # Aider
   if command -v aider &>/dev/null; then
     DETECTED_AGENTS+=("aider")
@@ -619,6 +630,9 @@ print_detected_agents() {
           [[ -n "$GEMINI_VERSION" ]] && ver_info=" (${GEMINI_VERSION})"
           gum style --foreground 42 "  ✓ Gemini CLI${ver_info}"
           ;;
+        agy)
+          gum style --foreground 42 "  ✓ Antigravity CLI (agy)${AGY_VERSION:+ ($AGY_VERSION)}"
+          ;;
         aider)
           local ver_info=""
           [[ -n "$AIDER_VERSION" ]] && ver_info=" (${AIDER_VERSION})"
@@ -696,6 +710,9 @@ print_detected_agents() {
           local ver_info=""
           [[ -n "$GEMINI_VERSION" ]] && ver_info=" (${GEMINI_VERSION})"
           echo -e "  \033[0;32m✓\033[0m Gemini CLI${ver_info}"
+          ;;
+        agy)
+          echo -e "  \033[0;32m✓\033[0m Antigravity CLI (agy)${AGY_VERSION:+ ($AGY_VERSION)}"
           ;;
         aider)
           local ver_info=""
@@ -2121,6 +2138,8 @@ AUTO_CONFIGURED=0
 CLAUDE_STATUS=""  # "created"|"merged"|"already"|"failed"
 CLAUDE_FAILURE_REASON=""
 GEMINI_STATUS=""  # "created"|"merged"|"already"|"failed"|"skipped"
+AGY_STATUS=""     # "configured"|"skipped"|"failed"
+AGY_FAILURE_REASON=""
 AIDER_STATUS=""   # "created"|"merged"|"already"|"skipped"|"failed"
 CONTINUE_STATUS="" # "unsupported"|"skipped"
 CODEX_STATUS=""   # "created"|"merged"|"already"|"skipped"|"failed"
@@ -2974,6 +2993,28 @@ configure_gemini() {
   GEMINI_STATUS="$JSON_HOOK_STATUS"
   GEMINI_FAILURE_REASON="$JSON_HOOK_FAILURE_REASON"
   GEMINI_BACKUP="$JSON_HOOK_BACKUP"
+}
+
+configure_agy() {
+  if ! is_agent_detected agy; then
+    AGY_STATUS="skipped"
+    return 0
+  fi
+
+  # The native installer repairs stale registrations and preserves host-owned
+  # settings. Without --force it also leaves an already-current file untouched.
+  local output
+  if output=$("$DEST/dcg" install --agy 2>&1); then
+    if [ -s "$HOME/.gemini/config/hooks.json" ]; then
+      AGY_STATUS="configured"
+      AUTO_CONFIGURED=1
+      return 0
+    fi
+    output="dcg install --agy did not produce $HOME/.gemini/config/hooks.json"
+  fi
+  AGY_STATUS="failed"
+  AGY_FAILURE_REASON="${output##*$'\n'}"
+  return 1
 }
 
 configure_aider() {
@@ -4334,6 +4375,8 @@ if [ "$NO_CONFIGURE" -eq 0 ]; then
   # Configure Gemini CLI (if installed)
   configure_gemini "$GEMINI_SETTINGS" || true
 
+  configure_agy || true
+
   # Configure Aider (if installed)
   configure_aider "$AIDER_SETTINGS" || true
 
@@ -4470,6 +4513,18 @@ case "$GEMINI_STATUS" in
     else
       summary_lines+=("Gemini CLI:  Configuration failed")
     fi
+    ;;
+esac
+
+case "$AGY_STATUS" in
+  configured)
+    summary_lines+=("Antigravity: Configured run_command hook. Start a new agy session to load it.")
+    ;;
+  failed)
+    summary_lines+=("Antigravity: Configuration failed${AGY_FAILURE_REASON:+ ($AGY_FAILURE_REASON)}")
+    ;;
+  skipped)
+    summary_lines+=("Antigravity: Not installed (skipped)")
     ;;
 esac
 

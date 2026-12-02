@@ -6257,6 +6257,65 @@ PYEOF
 }
 
 # ============================================================================
+# Antigravity bootstrap delegation (#685)
+# ============================================================================
+
+@test "Antigravity detection distinguishes agy from Gemini CLI and shell functions" {
+    mkdir -p "$HOME/.gemini"
+    agy() { echo "shell function"; }
+    detect_agents
+    ! is_agent_detected agy
+
+    printf '#!/bin/sh\necho "agy 1.5.21"\n' > "$TEST_TMPDIR/bin/agy"
+    chmod +x "$TEST_TMPDIR/bin/agy"
+    AGENT_VERSION_LOOKUP=1
+    detect_agents
+    is_agent_detected agy
+    [ "$AGY_VERSION" = 'agy 1.5.21' ]
+}
+
+@test "Antigravity bootstrap reports missing hook file after a silent no-op" {
+    DETECTED_AGENTS=(agy)
+    configure_agy && return 1
+    [ "$AGY_STATUS" = failed ]
+    [ "$AUTO_CONFIGURED" -eq 0 ]
+    [[ "$AGY_FAILURE_REASON" == *"did not produce"* ]]
+}
+
+@test "Antigravity bootstrap registers a detected installation and honors --no-configure" {
+    mkdir -p "$HOME/.gemini/antigravity-cli"
+    cat > "$DEST/dcg" <<'MOCK'
+#!/bin/sh
+case "$*" in
+    --version) echo 'dcg 9.9.9' ;;
+    'install --agy')
+        if [ -n "${DCG_TEST_AGY_ERROR:-}" ]; then
+            echo "$DCG_TEST_AGY_ERROR" >&2
+            exit 1
+        fi
+        mkdir -p "$HOME/.gemini/config"
+        printf '%s\n' '{"dcg":{"PreToolUse":[{"matcher":"run_command","hooks":[{"command":"dcg"}]}]}}' > "$HOME/.gemini/config/hooks.json"
+        ;;
+    *) exit 1 ;;
+esac
+MOCK
+    local -a args=(--version v9.9.9 --dest "$DEST" --artifact-url "file://$TEST_TMPDIR/unused.tar" --offline --no-verify --no-gum)
+    run env SHELL=/bin/false bash "$INSTALL_SCRIPT" "${args[@]}" --no-configure
+    [ "$status" -eq 0 ]
+    [ ! -e "$HOME/.gemini/config/hooks.json" ]
+
+    run env SHELL=/bin/false DCG_TEST_AGY_ERROR="disabled shared hook group" bash "$INSTALL_SCRIPT" "${args[@]}"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Antigravity: Configuration failed (disabled shared hook group)"* ]]
+    [ ! -e "$HOME/.gemini/config/hooks.json" ]
+
+    run env SHELL=/bin/false bash "$INSTALL_SCRIPT" "${args[@]}"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Antigravity: Configured run_command hook"* ]]
+    [ -s "$HOME/.gemini/config/hooks.json" ]
+}
+
+# ============================================================================
 # Factory Droid bootstrap delegation (#617). Native JSON editing and hook
 # evaluation are exercised against the real binary in the Rust CLI tests.
 # ============================================================================
