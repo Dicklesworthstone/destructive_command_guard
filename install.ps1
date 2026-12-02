@@ -805,6 +805,41 @@ function Configure-GeminiHook {
   Merge-AgentHookFile -HooksFile $settingsFile -DcgHook $dcgHook -Event "BeforeTool" -Matcher "run_shell_command" -Label "Gemini settings.json"
 }
 
+function Configure-AntigravityHook {
+  param([string]$DcgPath, [bool]$Detected, [string]$HomeDir = $HOME)
+
+  if (-not $Detected) { return "skipped" }
+  $binary = (Get-Item -LiteralPath $DcgPath -ErrorAction Stop).FullName
+  & $binary install --agy | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "dcg install --agy exited with code $LASTEXITCODE" }
+
+  # Older pinned binaries can exit successfully with a disabled or Bash-only
+  # registration. Check the exact command for this executable in the shared
+  # user hook file. Antigravity runs the Windows command through cmd.exe.
+  $path = Join-Path $HomeDir '.gemini/config/hooks.json'
+  $raw = Get-Content -Raw -Encoding UTF8 -LiteralPath $path -ErrorAction Stop
+  $groups = ConvertFrom-Json -InputObject $raw -ErrorAction Stop
+  $command = if ($binary -match '[\s&|<>()^,;=]') { '"' + $binary + '"' } else { $binary }
+  if ($raw.TrimStart().StartsWith('{') -and (Test-JsonObject $groups) -and $binary -notmatch '[%"\p{Cc}]') {
+    foreach ($property in $groups.PSObject.Properties) {
+      $group = $property.Value
+      $enabled = $group.PSObject.Properties['enabled']
+      if ($null -ne $enabled -and ($enabled.Value -isnot [bool] -or -not $enabled.Value)) { continue }
+      $event = $group.PSObject.Properties['PreToolUse']
+      if ($null -eq $event -or $event.Name -cne 'PreToolUse' -or $event.Value -isnot [array]) { continue }
+      foreach ($entry in $event.Value) {
+        if ($entry.matcher -isnot [string] -or $entry.matcher -cne 'run_command' -or $entry.hooks -isnot [array]) { continue }
+        foreach ($hook in $entry.hooks) {
+          $type = $hook.PSObject.Properties['type']
+          if ($null -ne $type -and ($type.Value -isnot [string] -or $type.Value -cne 'command')) { continue }
+          if ($hook.command -is [string] -and $hook.command -ceq $command) { return "configured" }
+        }
+      }
+    }
+  }
+  throw "No enabled run_command hook invoking $binary was verified in $path. Inspect /hooks in a new agy session."
+}
+
 # Defend against zip-slip, ambiguous layouts, and non-file entries BEFORE
 # extracting. A release ZIP has one valid shape: exactly one root-level regular
 # Resolve the tar to use for archive inspection/extraction. Prefer the
@@ -2273,7 +2308,7 @@ function Detect-Agents {
   # CLI on PATH). Returns an [ordered] map of
   # agent display-name -> [bool] detected, in the order we configure them. Used to
   # print a "detected / will configure" summary (install.sh parity) and to decide
-  # which optional agents (Grok/agy) to wire via the dcg binary under -EasyMode.
+  # which agents to configure through the installed dcg binary.
   # RepoRoot is accepted for caller/test parity but intentionally does not make
   # Copilot "detected".
   param([string]$HomeDir = $HOME, [string]$RepoRoot = "")
@@ -2319,7 +2354,8 @@ function Detect-Agents {
         (Test-Path -LiteralPath $env:COPILOT_HOME -PathType Container -ErrorAction SilentlyContinue)) -or
       (_has 'copilot') -or (_has 'gh-copilot'))
     'Grok'    = ((_dir '.grok')    -or (-not [string]::IsNullOrEmpty($env:GROK_SESSION_ID)))
-    'Agy'     = (_has 'agy')
+    'Agy'     = ((_dir '.gemini/antigravity-cli') -or (_dir '.gemini/config') -or
+      ($null -ne (Get-Command agy -CommandType Application -ErrorAction SilentlyContinue)))
     'Hermes'  = ((_dir '.hermes') -or (_has 'hermes') -or
       (Test-Path -LiteralPath (Get-HermesConfigDir -HomeDir $HomeDir) -PathType Container -ErrorAction SilentlyContinue))
     # A bare ~/.posit is not enough — other Posit tools share that directory.
@@ -2384,7 +2420,8 @@ Configured agents (when detected, or with -Force/-EasyMode):
   Crush        (~/.config/crush/crush.json hooks.PreToolUse via dcg install --crush)
   Reasonix     (%APPDATA%\reasonix\settings.json hooks.PreToolUse via dcg install --reasonix)
   Factory Droid (~/.factory Execute PreToolUse via dcg install --droid)
-  Grok / agy   via dcg install --grok / --agy under -EasyMode when detected
+  Antigravity  via dcg install --agy when detected (~/.gemini/config/hooks.json)
+  Grok         via dcg install --grok under -EasyMode when detected
 '@
   exit 0
 }
@@ -2846,10 +2883,7 @@ if ($detectedAgents['Droid'] -or $forceConfig) {
   Write-Info "Factory Droid not detected; re-run with -EasyMode to configure its hook anyway"
 }
 
-# Grok (xAI) and Antigravity (agy): configured via the dcg binary itself rather
-# than hand-rolled JSON. `dcg install --grok` / `--agy` are pure-Rust and use
-# current_exe(), so they produce the correct hook on Windows and stay the single
-# source of truth for those hook shapes. Configure detected agents in -EasyMode.
+# Configure detected Grok installations through the native installer in -EasyMode.
 if ($EasyMode -and $detectedAgents['Grok']) {
   Write-Host ""
   try {
@@ -2860,14 +2894,12 @@ if ($EasyMode -and $detectedAgents['Grok']) {
     Write-Warn "Grok hook configuration failed: $_"
   }
 }
-if ($EasyMode -and $detectedAgents['Agy']) {
-  try {
-    & $dcgExe install --agy | Out-Null
-    if ($LASTEXITCODE -eq 0) { Write-Ok "Configured Antigravity (agy) hook via 'dcg install --agy'" }
-    else { Write-Warn "'dcg install --agy' exited with code $LASTEXITCODE" }
-  } catch {
-    Write-Warn "Antigravity (agy) hook configuration failed: $_"
+try {
+  if ((Configure-AntigravityHook -DcgPath $dcgExe -Detected $detectedAgents['Agy']) -eq "configured") {
+    Write-Ok "Configured Antigravity run_command hook. Start a new agy session to load it."
   }
+} catch {
+  Write-Warn "Antigravity (agy) hook configuration failed: $_"
 }
 
 # Under -EasyMode, add a PowerShell-profile startup check that warns if Claude

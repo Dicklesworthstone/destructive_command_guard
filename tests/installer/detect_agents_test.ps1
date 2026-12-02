@@ -82,6 +82,24 @@ try {
     Check (($names -join ',') -eq 'Claude,Gemini,Grok') "summary lists detected agents in config order (got '$($names -join ',')')"
     Remove-Item -Recurse -Force $h1 -ErrorAction SilentlyContinue
 
+    Write-Host "Antigravity detection distinguishes its data directories and executable from Gemini and shell functions"
+    $agyHome = New-TempHome
+    foreach ($relative in @('.gemini/config', '.gemini/antigravity-cli')) {
+        $dir = Join-Path $agyHome $relative
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+        Check ((Detect-Agents -HomeDir $agyHome)['Agy']) "Agy detected from $relative without PATH"
+        Remove-Item -LiteralPath $dir
+    }
+    function agy { throw 'detection must not execute a command named agy' }
+    Check (-not (Detect-Agents -HomeDir $agyHome)['Agy']) "Gemini directory and agy shell function do not trigger registration"
+    $name = if ([System.IO.Path]::DirectorySeparatorChar -eq '\') { 'agy.exe' } else { 'agy' }
+    Copy-Item -LiteralPath ((Get-Process -Id $PID).Path) -Destination (Join-Path $agyHome $name)
+    $env:PATH = $agyHome
+    Check ((Detect-Agents -HomeDir $agyHome)['Agy']) "external agy detected on PATH"
+    $env:PATH = ''
+    Remove-Item Function:\agy
+    Remove-Item -Recurse -Force $agyHome
+
     Write-Host "Test 1a: Factory Droid detected from ~/.factory"
     $droidHome = New-TempHome
     New-Item -ItemType Directory -Path (Join-Path $droidHome '.factory') | Out-Null

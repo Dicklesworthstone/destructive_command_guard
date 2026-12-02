@@ -72,5 +72,44 @@ try {
     Check ($status -eq 'skipped') "returns 'skipped' (got '$status')"
 } finally { $env:PATH = $savedPath; Remove-Item -Recurse -Force $h3 -ErrorAction SilentlyContinue }
 
+Write-Host "Antigravity bootstrap uses the native installer and verifies the enabled run_command handler"
+$agyHome = New-TempHome
+try {
+    $bin = Join-Path $agyHome 'tools & bin'
+    $hooksDir = Join-Path $agyHome '.gemini/config'
+    New-Item -ItemType Directory -Force -Path $bin,$hooksDir | Out-Null
+    $native = Join-Path $bin 'dcg.ps1'
+    $hooks = Join-Path $hooksDir 'hooks.json'
+    Check ((Configure-AntigravityHook -Detected $false -DcgPath $native -HomeDir $agyHome) -eq 'skipped') "absent host skips the native invocation"
+    Set-Content -LiteralPath $native -Value @'
+if (($args -join ' ') -cne 'install --agy') { exit 64 }
+exit 0
+'@
+    $command = '"' + $native + '"'
+    foreach ($name in @('dcg', 'hooks', 'operator')) {
+        $entry = @{ matcher = 'run_command'; hooks = @(@{ type = 'command'; command = $command }) }
+        @{ $name = @{ PreToolUse = @($entry) } } | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $hooks
+        Check ((Configure-AntigravityHook -Detected $true -DcgPath $native -HomeDir $agyHome) -eq 'configured') "verified cmd.exe-quoted path in enabled '$name' group"
+    }
+    foreach ($case in @(
+        @{ Enabled = $false; Matcher = 'run_command'; Command = $command },
+        @{ Enabled = $true; Matcher = 'Bash'; Command = $command },
+        @{ Enabled = $true; Matcher = 'run_command'; Command = 'C:\old\dcg.exe' },
+        @{ Enabled = $true; Matcher = 'run_command'; Command = $native }
+    )) {
+        $entry = @{ matcher = $case.Matcher; hooks = @(@{ type = 'command'; command = $case.Command }) }
+        @{ dcg = @{ enabled = $case.Enabled; PreToolUse = @($entry) } } | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $hooks
+        $errorText = ''
+        try { Configure-AntigravityHook -Detected $true -DcgPath $native -HomeDir $agyHome | Out-Null }
+        catch { $errorText = $_.Exception.Message }
+        Check ($errorText -match 'No enabled run_command hook') "native exit zero with a disabled, stale or wrong-matcher hook reports failure"
+    }
+    Set-Content -LiteralPath $native -Value 'exit 47'
+    $errorText = ''
+    try { Configure-AntigravityHook -Detected $true -DcgPath $native -HomeDir $agyHome | Out-Null }
+    catch { $errorText = $_.Exception.Message }
+    Check ($errorText -match 'exited with code 47') "surfaces native registration failure"
+} finally { Remove-Item -Recurse -Force $agyHome -ErrorAction SilentlyContinue }
+
 if ($script:failures -gt 0) { Write-Host "$script:failures FAILURE(S)" -ForegroundColor Red; exit 1 }
 Write-Host "All Configure-GeminiHook tests passed." -ForegroundColor Green
