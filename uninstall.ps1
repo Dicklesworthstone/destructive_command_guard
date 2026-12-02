@@ -216,35 +216,25 @@ function Test-EmptyObject {
   $null -eq $Object -or @($Object.PSObject.Properties).Count -eq 0
 }
 
-function Remove-DcgHooksFromJsonFile {
+function Remove-DcgHooksFromGroup {
   # Strip dcg's hook from every matcher entry under a Claude-Code-style event.
   # Looking across all matchers repairs historical misinstallations where dcg
   # was executable but attached to a matcher the agent never invoked. Removes
   # ONLY dcg-owned inner hooks, preserves coexisting hooks/matchers, prunes
-  # emptied containers. UTF-8 no BOM.
+  # emptied containers. Return null on malformed matchers so the caller
+  # discards all in-memory edits and leaves the original file intact.
   param(
-    [string]$Path,
-    [switch]$DeleteEmptyFile,
-    [string]$EventName = "PreToolUse"
+    [object]$Config,
+    [string]$GroupName,
+    [string]$EventName
   )
 
-  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
-
-  try {
-    $config = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
-  } catch {
-    Write-Warn "Could not parse $Path; leaving it unchanged"
-    return $false
-  }
-
-  if ($null -eq $config -or $config -isnot [psobject]) { return $false }
-
-  $hooks = Get-ObjectPropertyValue $config "hooks"
+  $hooks = Get-ObjectPropertyValue $config $GroupName
   if ($null -eq $hooks -or $hooks -isnot [psobject]) { return $false }
 
   if (-not (Test-ObjectPropertyExists $hooks $EventName)) { return $false }
   $preToolUse = Get-ObjectPropertyValue $hooks $EventName
-  if (-not (Test-JsonArray $preToolUse)) { return $false }
+  if (-not (Test-JsonArray $preToolUse)) { return $null }
 
   $newPreToolUse = @()
   $removed = $false
@@ -256,7 +246,7 @@ function Remove-DcgHooksFromJsonFile {
       continue
     }
     if (-not (Test-JsonArray $inner)) {
-      return $false
+      return $null
     }
 
     $entryRemoved = $false
@@ -290,8 +280,39 @@ function Remove-DcgHooksFromJsonFile {
   }
 
   if (Test-EmptyObject $hooks) {
-    Remove-ObjectPropertyValue $config "hooks"
+    Remove-ObjectPropertyValue $config $GroupName
   }
+  $true
+}
+
+function Remove-DcgHooksFromJsonFile {
+  param(
+    [string]$Path,
+    [switch]$DeleteEmptyFile,
+    [string]$EventName = "PreToolUse",
+    [switch]$NamedGroups
+  )
+
+  if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+  try {
+    $config = Get-Content -Raw -LiteralPath $Path | ConvertFrom-Json
+  } catch {
+    Write-Warn "Could not parse $Path; leaving it unchanged"
+    return $false
+  }
+  if ($null -eq $config -or $config -isnot [psobject]) { return $false }
+
+  # Antigravity uses named groups, including the legacy group named "hooks".
+  # Snapshot the names because removing the last handler can prune its group.
+  $groupNames = @('hooks')
+  if ($NamedGroups) { $groupNames = @($config.PSObject.Properties | ForEach-Object { $_.Name }) }
+  $removed = $false
+  foreach ($groupName in $groupNames) {
+    $changed = Remove-DcgHooksFromGroup -Config $config -GroupName $groupName -EventName $EventName
+    if ($null -eq $changed) { return $false }
+    if ($changed) { $removed = $true }
+  }
+  if (-not $removed) { return $false }
 
   if ((Test-EmptyObject $config) -and $DeleteEmptyFile) {
     Remove-Item -Force -LiteralPath $Path
@@ -1001,10 +1022,8 @@ foreach ($grokHook in @((Join-Path (Join-Path (Join-Path $HOME ".grok") "hooks")
   }
 }
 
-# Antigravity (agy): ~/.gemini/config/hooks.json uses the PreToolUse/Bash shape;
-# strip the dcg entry, preserving any coexisting hooks.
 $agyHooks = Join-Path (Join-Path (Join-Path $HOME ".gemini") "config") "hooks.json"
-if (Remove-DcgHooksFromJsonFile -Path $agyHooks -DeleteEmptyFile) {
+if (Remove-DcgHooksFromJsonFile -Path $agyHooks -NamedGroups -DeleteEmptyFile) {
   Write-Ok "Removed Antigravity (agy) hook"
 }
 

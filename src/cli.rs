@@ -341,7 +341,7 @@ pub enum Command {
         /// Install the dcg PreToolUse hook for the Antigravity CLI (`agy`) at
         /// `~/.gemini/config/hooks.json` (user-level) or
         /// `<repo>/.agents/hooks.json` (with `--project`). `agy` reads
-        /// Claude-Code-compatible `PreToolUse` hooks from this file and aborts
+        /// named `PreToolUse` hooks from this file and aborts
         /// its `run_command` shell tool when dcg returns a block decision.
         #[arg(
             long,
@@ -11507,6 +11507,22 @@ fn doctor_pretty(fix: bool, config: &Config, config_sources: &[ConfigSourceOutco
         }
     }
 
+    if let Some(check) = antigravity_doctor_check(fix) {
+        issues += usize::from(check.status == DoctorCheckStatus::Error || check.fixed);
+        fixed += usize::from(check.fixed);
+        wired_to_an_agent |= check.status == DoctorCheckStatus::Ok;
+        print!("Checking Antigravity (agy) hook registration... ");
+        if check.status == DoctorCheckStatus::Ok {
+            println!("{}", "OK".green());
+        } else {
+            println!("{}", "ERROR".red());
+        }
+        println!("  {}", check.message);
+        if let Some(remediation) = check.remediation {
+            println!("  → {remediation}");
+        }
+    }
+
     // Check 3b1b: Reasonix hook registration (#358). Reasonix reads native
     // hooks only from its own settings.json; an unregistered hook means the
     // guard is not guarding.
@@ -12345,10 +12361,10 @@ fn doctor_rich(fix: bool, config: &Config, config_sources: &[ConfigSourceOutcome
 fn doctor_pass_summary(report: &DoctorReport) -> &'static str {
     let wired = report.checks.iter().all(|check| {
         !(check.id == "claude_settings" && check.status == DoctorCheckStatus::Warning)
-    }) || report
-        .checks
-        .iter()
-        .any(|check| check.id == "droid_hook" && check.status == DoctorCheckStatus::Ok);
+    }) || report.checks.iter().any(|check| {
+        matches!(check.id, "antigravity_hook" | "droid_hook")
+            && check.status == DoctorCheckStatus::Ok
+    });
     if wired {
         "All checks passed!"
     } else {
@@ -13173,6 +13189,12 @@ fn collect_doctor_report(
         // This states an evidence boundary; it is not a failed registration
         // and therefore does not make --strict fail on every Droid install.
         checks.push(droid_coverage_check());
+    }
+
+    if let Some(check) = antigravity_doctor_check(fix) {
+        issues += usize::from(check.status == DoctorCheckStatus::Error || check.fixed);
+        fixed += usize::from(check.fixed);
+        checks.push(check);
     }
 
     // Muse Code hook registration (#572). Mirrored in `doctor_pretty`.
@@ -14242,6 +14264,7 @@ fn remove_dcg_hooks_from_pre_tool_use(pre_tool_use: &mut Vec<serde_json::Value>)
 
 fn install_dcg_hook_for_matcher(
     settings: &mut serde_json::Value,
+    group: &str,
     force: bool,
     matcher: &str,
     legacy_matchers: &[&str],
@@ -14258,7 +14281,7 @@ fn install_dcg_hook_for_matcher(
         .as_object()
         .ok_or("Invalid settings format (expected JSON object)")?;
     let hooks_obj = settings_obj
-        .get("hooks")
+        .get(group)
         .map(|hooks| {
             hooks
                 .as_object()
@@ -14371,7 +14394,7 @@ fn install_dcg_hook_for_matcher(
         let hooks = settings
             .as_object_mut()
             .expect("validated settings object")
-            .entry("hooks")
+            .entry(group)
             .or_insert_with(|| serde_json::json!({}));
         hooks["PreToolUse"] = serde_json::Value::Array(retained_entries);
     }
@@ -14452,6 +14475,7 @@ fn install_dcg_hook_into_settings(
     let desired_hook = claude_dcg_hook()?;
     install_dcg_hook_for_matcher(
         settings,
+        "hooks",
         force,
         CLAUDE_SHELL_MATCHER,
         LEGACY_CLAUDE_SHELL_MATCHERS,
@@ -14463,14 +14487,59 @@ fn install_antigravity_hook_into_settings(
     settings: &mut serde_json::Value,
     force: bool,
 ) -> Result<bool, Box<dyn std::error::Error>> {
+    // agy treats each top-level key as a named hook group. Keep registrations
+    // in their existing group (including older dcg's group named "hooks") so
+    // reinstalling neither runs them twice nor changes group-level policy.
+    let groups = settings
+        .as_object()
+        .ok_or("Invalid Antigravity hooks format (expected JSON object)")?;
     let desired_hook = antigravity_dcg_hook()?;
-    install_dcg_hook_for_matcher(
+    let mut registration = None;
+    for (name, group) in groups {
+        if probe_antigravity_group(group, &desired_hook)? != AntigravityRegistration::Missing
+            && registration.replace(name.as_str()).is_some()
+        {
+            return Err(
+                "Multiple Antigravity groups register dcg; choose one group before reinstalling"
+                    .into(),
+            );
+        }
+    }
+    let group_name = registration.unwrap_or("dcg").to_owned();
+    let group = &settings[&group_name];
+    let disabled = group["enabled"] == false;
+    if disabled {
+        // Enabling a group affects every event and handler in it. Only repair
+        // that flag automatically when dcg is the only command it can enable.
+        let only_dcg = group.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|key| matches!(key.as_str(), "PreToolUse" | "enabled" | "description"))
+        }) && group["PreToolUse"].as_array().is_none_or(|entries| {
+            entries.iter().all(|entry| {
+                entry["hooks"].as_array().is_some_and(|hooks| {
+                    hooks
+                        .iter()
+                        .all(|hook| hook["command"].as_str().is_some_and(is_dcg_command))
+                })
+            })
+        });
+        if !only_dcg {
+            return Err(format!("Antigravity hook group '{group_name}' is disabled; review its other hooks before enabling it").into());
+        }
+    }
+    let changed = install_dcg_hook_for_matcher(
         settings,
+        &group_name,
         force,
         ANTIGRAVITY_SHELL_MATCHER,
         LEGACY_ANTIGRAVITY_SHELL_MATCHERS,
         desired_hook,
-    )
+    )?;
+    if disabled {
+        settings[&group_name]["enabled"] = serde_json::Value::Bool(true);
+    }
+    Ok(changed || disabled)
 }
 
 /// Remove the dcg hook entry from an in-memory Claude settings JSON value.
@@ -14699,6 +14768,7 @@ fn install_grok_hook_into_settings(
     let defaults = build_grok_hook_config()?;
     let changed = install_dcg_hook_for_matcher(
         settings,
+        "hooks",
         force,
         "Bash",
         &["run_terminal_cmd"],
@@ -14794,14 +14864,8 @@ fn install_grok_hook(force: bool, project: bool) -> Result<(), Box<dyn std::erro
 
 /// Install the dcg hook into the Antigravity CLI (`agy`) hooks config.
 ///
-/// `agy` reads Claude-Code-compatible `PreToolUse` hooks from
-/// `~/.gemini/config/hooks.json` (canonical post-migration path; the legacy
-/// `~/.gemini/antigravity-cli/hooks.json` is symlinked to it). The file uses
-/// the same `{"hooks":{"PreToolUse":[{"matcher":...,"hooks":[{"type":
-/// "command","command":"/absolute/path/to/dcg"}]}]}}` shape as Claude's
-/// `settings.json`, using agy's `run_command` tool matcher (migrating any
-/// legacy `Bash` matcher entry written by older releases). When dcg returns a block decision
-/// (stdout `{"decision":"block",...}`), `agy` aborts its `run_command` tool.
+/// `agy` reads named hook groups from `~/.gemini/config/hooks.json`.
+/// Register the `run_command` matcher under the group's `PreToolUse` event.
 ///
 /// With `--project`, writes to `<repo>/.agents/hooks.json` instead.
 ///
@@ -14816,31 +14880,12 @@ fn install_antigravity_hook(force: bool, project: bool) -> Result<(), Box<dyn st
         antigravity_hooks_path()
     };
 
-    // `agy` migrates ~/.gemini/antigravity-cli/hooks.json to
-    // ~/.gemini/config/hooks.json and leaves a symlink at the old path. If the
-    // canonical file is itself a symlink (or the old path exists as a real
-    // file), prefer editing the real target so we don't clobber the symlink.
-    let mut settings = match std::fs::read_to_string(&hooks_path) {
-        Ok(content) if content.trim().is_empty() => serde_json::json!({}),
-        Ok(content) => parse_hook_settings_json(&content)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !hooks_path.is_symlink() => {
-            serde_json::json!({})
-        }
-        Err(error) => return Err(error.into()),
-    };
-
-    let changed = install_antigravity_hook_into_settings(&mut settings, force)?;
+    let changed = install_antigravity_hook_at(&hooks_path, force)?;
     if !changed {
         println!("{}", "Hook already installed!".yellow());
         println!("Use --force to reinstall");
         return Ok(());
     }
-
-    let content = serde_json::to_string_pretty(&settings)?;
-    if let Some(parent) = hooks_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    write_installer_hook_settings(&hooks_path, &content)?;
 
     let level = if project { "project" } else { "user" };
     println!(
@@ -14857,6 +14902,35 @@ fn install_antigravity_hook(force: bool, project: bool) -> Result<(), Box<dyn st
     );
 
     Ok(())
+}
+
+fn read_antigravity_hooks(
+    hooks_path: &std::path::Path,
+) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    match std::fs::read_to_string(hooks_path) {
+        Ok(content) if content.trim().is_empty() => Ok(serde_json::json!({})),
+        Ok(content) => Ok(parse_hook_settings_json(&content)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !hooks_path.is_symlink() => {
+            Ok(serde_json::json!({}))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn install_antigravity_hook_at(
+    hooks_path: &std::path::Path,
+    force: bool,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut settings = read_antigravity_hooks(hooks_path)?;
+    let changed = install_antigravity_hook_into_settings(&mut settings, force)?;
+    if changed {
+        let content = serde_json::to_string_pretty(&settings)?;
+        if let Some(parent) = hooks_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        write_installer_hook_settings(hooks_path, &content)?;
+    }
+    Ok(changed)
 }
 
 /// Path to the user-level Antigravity (`agy`) hooks file
@@ -14890,6 +14964,209 @@ fn project_antigravity_hooks_path() -> Result<std::path::PathBuf, Box<dyn std::e
 
 fn project_antigravity_hooks_path_in(repo_root: &std::path::Path) -> std::path::PathBuf {
     repo_root.join(".agents").join("hooks.json")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum AntigravityRegistration {
+    Missing,
+    Disabled,
+    Stale,
+    Active,
+}
+
+fn probe_antigravity_group(
+    definition: &serde_json::Value,
+    desired: &serde_json::Value,
+) -> Result<AntigravityRegistration, Box<dyn std::error::Error>> {
+    let definition = definition
+        .as_object()
+        .ok_or("expected a named hook object")?;
+    let enabled = match definition.get("enabled") {
+        Some(value) => value.as_bool().ok_or("expected boolean enabled flag")?,
+        None => true,
+    };
+    let mut state = AntigravityRegistration::Missing;
+    let Some(entries) = definition.get("PreToolUse") else {
+        return Ok(state);
+    };
+    for entry in entries.as_array().ok_or("expected PreToolUse array")? {
+        let matcher = match entry.get("matcher") {
+            None => "",
+            Some(value) => value.as_str().ok_or("expected string matcher")?,
+        };
+        let covers_shell = matches!(matcher, "" | "*" | ANTIGRAVITY_SHELL_MATCHER)
+            || regex::Regex::new(&format!("^(?:{matcher})$"))?.is_match(ANTIGRAVITY_SHELL_MATCHER);
+        for hook in entry["hooks"].as_array().ok_or("expected hooks array")? {
+            let command = hook["command"]
+                .as_str()
+                .ok_or("expected string hook command")?;
+            if !is_dcg_command(command) {
+                continue;
+            }
+            let is_command = hook.get("type").is_none_or(|kind| kind == "command");
+            state = state.max(if !enabled {
+                AntigravityRegistration::Disabled
+            } else if covers_shell && is_command && hook["command"] == desired["command"] {
+                AntigravityRegistration::Active
+            } else {
+                AntigravityRegistration::Stale
+            });
+        }
+    }
+    Ok(state)
+}
+
+fn probe_antigravity_paths<'a>(
+    paths: &'a [std::path::PathBuf],
+    default_target: &'a std::path::Path,
+    desired: &serde_json::Value,
+) -> Result<(AntigravityRegistration, &'a std::path::Path), Box<dyn std::error::Error>> {
+    let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for path in paths {
+        let doc =
+            read_antigravity_hooks(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let named = doc
+            .as_object()
+            .ok_or_else(|| format!("{}: expected a map of named hooks", path.display()))?;
+        for (name, definition) in named {
+            let state = probe_antigravity_group(definition, desired)
+                .map_err(|error| format!("{} ({name}): {error}", path.display()))?;
+            groups
+                .entry(name.clone())
+                .or_default()
+                .push((state, path.as_path()));
+        }
+    }
+    let mut result = (AntigravityRegistration::Missing, default_target);
+    let mut conflict = None;
+    for (name, definitions) in groups {
+        let (first, path) = definitions[0];
+        // agy loads hooks by name. If the files disagree about whether this
+        // name guards run_command, that name alone cannot establish coverage.
+        if let Some((_, other)) = definitions.iter().find(|(state, _)| {
+            (*state == AntigravityRegistration::Active)
+                != (first == AntigravityRegistration::Active)
+        }) {
+            conflict = Some(format!(
+                "Hook '{name}' has conflicting registrations in {} and {}. Inspect /hooks in agy and reconcile the named hooks.",
+                path.display(),
+                other.display()
+            ));
+        } else if first == AntigravityRegistration::Active {
+            return Ok((first, path));
+        } else if let Some(&(state, source)) = definitions.iter().max_by_key(|(state, _)| *state) {
+            if state > result.0 {
+                result = (state, source);
+            }
+        }
+    }
+    if let Some(error) = conflict {
+        return Err(error.into());
+    }
+    Ok(result)
+}
+
+/// agy reads its workspace and each parent through the repository root.
+/// Outside Git it reads only the workspace itself.
+fn antigravity_workspace_hook_paths(cwd: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let root = crate::config::find_repo_root(cwd, crate::config::REPO_ROOT_SEARCH_MAX_HOPS);
+    let mut paths = Vec::new();
+    for directory in cwd.ancestors() {
+        for name in [".agents", ".agent", "_agents", "_agent"] {
+            paths.push(directory.join(name).join("hooks.json"));
+        }
+        if directory == root.as_deref().unwrap_or(cwd) {
+            break;
+        }
+    }
+    paths
+}
+
+fn antigravity_doctor_check(fix: bool) -> Option<DoctorCheck> {
+    let user = antigravity_hooks_path();
+    let mut paths = std::env::current_dir()
+        .map(|cwd| antigravity_workspace_hook_paths(&cwd))
+        .unwrap_or_default();
+    // A file left by older project installs is evidence of intent only. agy
+    // does not load it. Repair at the same scope, leaving that file alone.
+    let legacy_project = find_repo_root_from_cwd().filter(|root| {
+        let old = root.join(".gemini/config/hooks.json");
+        old != user && old.is_file()
+    });
+    let in_use = paths.iter().any(|path| path.exists() || path.is_symlink())
+        || legacy_project.is_some()
+        || user.parent().is_some_and(std::path::Path::is_dir)
+        || crate::config::home_dir()
+            .is_some_and(|home| home.join(".gemini/antigravity-cli").is_dir())
+        || which_executable("agy").is_some()
+        || crate::agent::detect_agent() == crate::agent::Agent::Antigravity;
+    if !in_use {
+        return None;
+    }
+    paths.push(user.clone());
+    let default_target = legacy_project.map_or_else(
+        || user.clone(),
+        |root| project_antigravity_hooks_path_in(&root),
+    );
+    Some(antigravity_doctor_check_at(
+        &paths,
+        &default_target,
+        &user,
+        fix,
+    ))
+}
+
+fn antigravity_doctor_check_at(
+    paths: &[std::path::PathBuf],
+    default_target: &std::path::Path,
+    user: &std::path::Path,
+    fix: bool,
+) -> DoctorCheck {
+    let mut check = DoctorCheck {
+        id: "antigravity_hook",
+        name: "Antigravity (agy) hook registration",
+        status: DoctorCheckStatus::Error,
+        message: String::new(),
+        remediation: None,
+        fixed: false,
+    };
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let desired = antigravity_dcg_hook()?;
+        let (mut state, mut target) = probe_antigravity_paths(paths, default_target, &desired)?;
+        if state != AntigravityRegistration::Active && fix {
+            install_antigravity_hook_at(target, false)
+                .map_err(|error| format!("{}: {error}", target.display()))?;
+            (state, target) = probe_antigravity_paths(paths, default_target, &desired)?;
+            check.fixed = state == AntigravityRegistration::Active;
+        }
+        check.message = match state {
+            AntigravityRegistration::Active => {
+                check.status = DoctorCheckStatus::Ok;
+                format!("run_command guard registered in {}", target.display())
+            }
+            AntigravityRegistration::Missing => format!(
+                "No dcg PreToolUse hook found for Antigravity. Expected registration in {}",
+                target.display()
+            ),
+            AntigravityRegistration::Disabled => {
+                format!("Antigravity dcg hook disabled in {}", target.display())
+            }
+            AntigravityRegistration::Stale => format!(
+                "No enabled run_command handler invoking the current dcg executable in {}",
+                target.display()
+            ),
+        };
+        if state != AntigravityRegistration::Active {
+            let scope = if target == user { "" } else { " --project" };
+            check.remediation = Some(format!("Run 'dcg install --agy{scope}' and restart agy."));
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        check.message = format!("Cannot verify Antigravity hook registration: {error}");
+        check.remediation = Some("Inspect the hooks file and run 'dcg doctor' again.".to_string());
+    }
+    check
 }
 
 /// Regex Crush tests against the tool name; its shell tool is `bash` on
@@ -33202,32 +33479,120 @@ console.log(JSON.stringify({
     }
 
     #[test]
+    fn antigravity_doctor_checks_the_enabled_command_for_the_shell_tool() {
+        let desired = antigravity_dcg_hook().unwrap();
+        let mut doc = serde_json::json!({"hooks": {"PreToolUse": [{
+            "matcher": "read_file|run_command",
+            "hooks": [{"command": desired["command"]}]
+        }]}});
+        let probe =
+            |doc: &serde_json::Value| probe_antigravity_group(&doc["hooks"], &desired).unwrap();
+        assert_eq!(probe(&doc), AntigravityRegistration::Active);
+        doc["hooks"]["enabled"] = false.into();
+        assert_eq!(probe(&doc), AntigravityRegistration::Disabled);
+        doc["hooks"]["enabled"] = true.into();
+        doc["hooks"]["PreToolUse"][0]["matcher"] = "Bash".into();
+        assert_eq!(probe(&doc), AntigravityRegistration::Stale);
+        doc["hooks"]["PreToolUse"][0]["matcher"] = "*".into();
+        assert_eq!(probe(&doc), AntigravityRegistration::Active);
+        doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"] =
+            format!("{} --version", desired["command"].as_str().unwrap()).into();
+        assert_eq!(probe(&doc), AntigravityRegistration::Stale);
+    }
+
+    #[test]
+    fn antigravity_doctor_repairs_and_rechecks_a_disabled_workspace_hook() {
+        let temp = tempfile::tempdir().unwrap();
+        let user = temp.path().join("user-hooks.json");
+        let workspace = temp.path().join("workspace-hooks.json");
+        let paths = [workspace.clone(), user.clone()];
+        let settings = serde_json::json!({"guard": {"enabled": false, "PreToolUse": [{
+            "matcher": "run_command", "hooks": [antigravity_dcg_hook().unwrap()]
+        }]}});
+        std::fs::write(&workspace, settings.to_string()).unwrap();
+        let doctor = |fix| antigravity_doctor_check_at(&paths, &user, &user, fix);
+        let before = doctor(false);
+        assert_eq!(before.status, DoctorCheckStatus::Error);
+        assert!(before.message.contains("disabled"));
+        assert!(before.remediation.unwrap().contains("--project"));
+        let after = doctor(true);
+        assert_eq!(after.status, DoctorCheckStatus::Ok);
+        assert!(after.fixed);
+        assert!(!doctor(true).fixed);
+        assert!(!user.exists());
+        let malformed = r#"{"guard":{},"guard":{}}"#;
+        std::fs::write(&workspace, malformed).unwrap();
+        let invalid = doctor(true);
+        assert_eq!(invalid.status, DoctorCheckStatus::Error);
+        assert!(invalid.message.contains("duplicate"));
+        assert_eq!(std::fs::read_to_string(workspace).unwrap(), malformed);
+        assert!(!user.exists());
+    }
+
+    #[test]
+    fn antigravity_doctor_checks_colliding_names_across_scopes() {
+        let temp = tempfile::tempdir().unwrap();
+        let user = temp.path().join("user-hooks.json");
+        let workspace = temp.path().join("workspace-hooks.json");
+        let paths = [user.clone(), workspace.clone()];
+        let active = serde_json::json!({"PreToolUse": [{
+            "matcher": "run_command", "hooks": [antigravity_dcg_hook().unwrap()]
+        }]});
+        let enabled = serde_json::json!({"dcg": active});
+        let mut disabled = enabled.clone();
+        disabled["dcg"]["enabled"] = false.into();
+        std::fs::write(&user, enabled.to_string()).unwrap();
+        std::fs::write(&workspace, disabled.to_string()).unwrap();
+        let doctor = |fix| antigravity_doctor_check_at(&paths, &user, &user, fix);
+        let conflict = doctor(true);
+        assert_eq!(conflict.status, DoctorCheckStatus::Error);
+        assert!(conflict.message.contains("conflicting"));
+        assert!(!conflict.fixed);
+        assert_eq!(
+            std::fs::read_to_string(&workspace).unwrap(),
+            disabled.to_string()
+        );
+        assert_eq!(std::fs::read_to_string(&user).unwrap(), enabled.to_string());
+        // Another unambiguous hook is enough, independent of precedence.
+        disabled["another-guard"] = active;
+        std::fs::write(&workspace, disabled.to_string()).unwrap();
+        assert_eq!(doctor(false).status, DoctorCheckStatus::Ok);
+        std::fs::write(&workspace, enabled.to_string()).unwrap();
+        assert_eq!(doctor(false).status, DoctorCheckStatus::Ok);
+    }
+
+    #[test]
+    fn antigravity_doctor_follows_workspace_discovery_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let nested = repo.join("subdir");
+        std::fs::create_dir_all(&nested).unwrap();
+        let outside = antigravity_workspace_hook_paths(&nested);
+        assert!(outside.contains(&nested.join("_agent/hooks.json")));
+        assert!(!outside.contains(&repo.join(".agents/hooks.json")));
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        let inside = antigravity_workspace_hook_paths(&nested);
+        assert!(inside.contains(&nested.join("_agents/hooks.json")));
+        assert!(inside.contains(&repo.join(".agent/hooks.json")));
+        assert!(inside.contains(&repo.join(".agents/hooks.json")));
+        assert!(!inside.contains(&repo.join(".gemini/config/hooks.json")));
+        assert!(!inside.contains(&temp.path().join(".agents/hooks.json")));
+    }
+
+    #[test]
     fn test_install_antigravity_hook_writes_valid_hook() {
-        // Writes the dcg PreToolUse hook into a hooks.json at the resolved
-        // Antigravity path and asserts the wire shape + command match what
-        // `agy` reads. Uses a temp HOME so the real ~/.gemini is never touched.
         let tmp = tempfile::tempdir().expect("tempdir");
         let hooks_path = tmp.path().join(".gemini").join("config").join("hooks.json");
-        std::fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
-
-        // Mirror install_dcg_hook_into_settings against an empty config, which
-        // is exactly what install_antigravity_hook does for a fresh file.
-        let mut settings = serde_json::json!({});
-        let changed =
-            install_antigravity_hook_into_settings(&mut settings, false).expect("install");
-        assert!(changed, "first install should change settings");
-        std::fs::write(
-            &hooks_path,
-            serde_json::to_string_pretty(&settings).unwrap(),
-        )
-        .unwrap();
-
-        // Re-read and validate the structure the way agy parses it.
+        assert!(install_antigravity_hook_at(&hooks_path, false).unwrap());
         let written: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&hooks_path).unwrap()).unwrap();
-        let pre_tool_use = written["hooks"]["PreToolUse"]
+        let pre_tool_use = written["dcg"]["PreToolUse"]
             .as_array()
-            .expect("hooks.PreToolUse must be an array");
+            .expect("dcg.PreToolUse must be an array");
+        assert!(
+            written.get("hooks").is_none(),
+            "fresh install uses a named dcg group"
+        );
         assert_eq!(pre_tool_use.len(), 1, "exactly one dcg hook entry");
         let entry = &pre_tool_use[0];
         assert_eq!(entry["matcher"], "run_command");
@@ -33243,10 +33608,7 @@ console.log(JSON.stringify({
             ANTIGRAVITY_SHELL_MATCHER
         ));
 
-        // A second install without --force is a no-op (already installed).
-        let changed_again =
-            install_antigravity_hook_into_settings(&mut settings, false).expect("second install");
-        assert!(!changed_again, "second install should be idempotent");
+        assert!(!install_antigravity_hook_at(&hooks_path, false).unwrap());
     }
 
     #[test]
@@ -33268,6 +33630,10 @@ console.log(JSON.stringify({
         let changed =
             install_antigravity_hook_into_settings(&mut settings, false).expect("migrate legacy");
         assert!(changed, "legacy Bash matcher must migrate to run_command");
+        assert!(
+            settings.get("dcg").is_none(),
+            "must not duplicate legacy registration"
+        );
         let entries = settings["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["matcher"], "run_command");
@@ -33281,6 +33647,53 @@ console.log(JSON.stringify({
         let changed_again =
             install_antigravity_hook_into_settings(&mut settings, false).expect("idempotent");
         assert!(!changed_again, "migrated entry should be idempotent");
+    }
+
+    #[test]
+    fn antigravity_install_repairs_a_disabled_guard_in_its_original_group() {
+        let unrelated = serde_json::json!({
+            "PreToolUse": [{"matcher": "other", "hooks": [{"type": "command", "command": "audit"}]}]
+        });
+        let mut settings = serde_json::json!({
+            "audit": unrelated,
+            "team-guard": {
+                "enabled": false,
+                "description": "team guard",
+                "PreToolUse": [{"matcher": "Bash", "hooks": [
+                    {"type": "command", "command": "/retired/dcg", "timeout": 15}
+                ]}]
+            }
+        });
+        assert!(install_antigravity_hook_into_settings(&mut settings, false).unwrap());
+        assert!(settings.get("dcg").is_none());
+        assert_eq!(settings["audit"], unrelated);
+        let group = &settings["team-guard"];
+        assert_eq!(group["enabled"], true);
+        assert_eq!(group["description"], "team guard");
+        let entry = &group["PreToolUse"][0];
+        assert_eq!(entry["matcher"], "run_command");
+        assert_eq!(entry["hooks"][0]["timeout"], 15);
+        assert!(hook_has_dcg_identity(
+            &entry["hooks"][0],
+            &antigravity_dcg_hook().unwrap()
+        ));
+        assert!(!install_antigravity_hook_into_settings(&mut settings, false).unwrap());
+    }
+
+    #[test]
+    fn antigravity_install_never_enables_other_disabled_handlers() {
+        let original = serde_json::json!({"hooks": {
+            "enabled": false,
+            "PreToolUse": [{"matcher": "run_command", "hooks": [
+                {"type": "command", "command": "dcg"}, {"type": "command", "command": "audit"}
+            ]}]
+        }});
+        let mut settings = original.clone();
+        for force in [false, true] {
+            let err = install_antigravity_hook_into_settings(&mut settings, force).unwrap_err();
+            assert!(err.to_string().contains("disabled"), "{err}");
+            assert_eq!(settings, original);
+        }
     }
 
     /// #677: agy runs a hook's `command` through cmd.exe on Windows and has no
@@ -33312,6 +33725,7 @@ console.log(JSON.stringify({
         });
         let changed = install_dcg_hook_for_matcher(
             &mut settings,
+            "hooks",
             false,
             ANTIGRAVITY_SHELL_MATCHER,
             LEGACY_ANTIGRAVITY_SHELL_MATCHERS,
@@ -33336,6 +33750,7 @@ console.log(JSON.stringify({
         );
         let changed_again = install_dcg_hook_for_matcher(
             &mut settings,
+            "hooks",
             false,
             ANTIGRAVITY_SHELL_MATCHER,
             LEGACY_ANTIGRAVITY_SHELL_MATCHERS,

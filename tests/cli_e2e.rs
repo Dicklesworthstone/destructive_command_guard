@@ -3922,6 +3922,95 @@ mod config_tests {
     }
 
     #[test]
+    fn antigravity_project_install_protects_a_nested_workspace() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, _, _) = setup_doctor_env(&temp);
+        let nested = temp.path().join("src/nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let run = |args: &[&str]| {
+            allowlist_doctor_command(&temp)
+                .current_dir(&nested)
+                .env("ANTIGRAVITY_CONVERSATION_ID", "test-session")
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let check = || {
+            let output = run(&["doctor", "--format", "json"]);
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["id"] == "antigravity_hook")
+                .expect("doctor must check Antigravity sessions")
+                .clone()
+        };
+
+        // 0.17.2 could leave an otherwise valid hook at this ignored path.
+        let old = temp.path().join(".gemini/config/hooks.json");
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        let ignored = serde_json::json!({"hooks": {"PreToolUse": [{
+            "matcher": "run_command",
+            "hooks": [{"type": "command", "command": "dcg"}]
+        }]}});
+        std::fs::write(&old, ignored.to_string()).unwrap();
+        assert_eq!(check()["status"], "error");
+
+        let install = || {
+            let output = run(&["install", "--agy", "--project"]);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        install();
+        let path = temp.path().join(".agents/hooks.json");
+        let original = std::fs::read(&path).unwrap();
+        let settings: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let entry = &settings["dcg"]["PreToolUse"][0];
+        assert_eq!(entry["matcher"], "run_command");
+        assert_eq!(entry["hooks"][0]["type"], "command");
+        assert_eq!(check()["status"], "ok");
+        install();
+        assert_eq!(std::fs::read(path).unwrap(), original);
+        assert_eq!(std::fs::read_to_string(old).unwrap(), ignored.to_string());
+        assert!(!home.join(".gemini/config/hooks.json").exists());
+
+        #[cfg(unix)]
+        {
+            // Only the registered guard runs. The proposed command is hook input.
+            let mut guard = Command::new("/bin/sh")
+                .args(["-c", entry["hooks"][0]["command"].as_str().unwrap()])
+                .env_clear()
+                .env("HOME", home)
+                .env("DCG_SELF_HEAL_HOOK", "0")
+                .env("DCG_ALLOWLIST_SYSTEM_PATH", "")
+                .env("DCG_HOOK_TIMEOUT_MS", "5000")
+                .current_dir(&nested)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let payload = serde_json::json!({"toolCall": {
+                "name": "run_command", "args": {"CommandLine": "git reset --hard HEAD"}
+            }, "hookEventName": "PreToolUse"});
+            serde_json::to_writer(guard.stdin.take().unwrap(), &payload).unwrap();
+            let output = guard.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let verdict: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(verdict["decision"], "deny");
+            assert!(
+                verdict["reason"]
+                    .as_str()
+                    .unwrap()
+                    .contains("core.git:reset-hard")
+            );
+        }
+    }
+
+    #[test]
     fn native_settings_json_reasonix_refuses_duplicate_keys() {
         assert_native_settings_json_duplicates_are_refused("--reasonix");
     }

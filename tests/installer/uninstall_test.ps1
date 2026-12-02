@@ -1,7 +1,7 @@
 #!/usr/bin/env pwsh
 # Tests uninstall.ps1 agent-hook removal parity (.5.1): Gemini (generalized
 # Remove-DcgHooksFromJsonFile), Cursor (hooks.json + bridge), Copilot (user-level
-# field-level), agy/Grok (PreToolUse/Bash shape). Builds the post-install state
+# field-level), agy (named PreToolUse groups). Builds the post-install state
 # (with a coexisting hook) and asserts dcg is removed while coexisting survives.
 
 $ErrorActionPreference = 'Stop'
@@ -122,17 +122,29 @@ try {
     Check (@($entries | Where-Object { $_.bash -eq 'linter' }).Count -eq 1) "fully-coexisting linter entry intact"
 } finally { Remove-Item -Recurse -Force $r4 -ErrorAction SilentlyContinue }
 
-Write-Host "Test 5: agy (~/.gemini/config/hooks.json, PreToolUse/Bash) - remove dcg, keep coexisting"
+Write-Host "Test 5: agy - remove current and legacy registrations, keep coexisting hooks"
 $h5 = New-Tmp
 try {
     $cfgDir = Join-Path $h5 '.gemini/config'; New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null
     $f = Join-Path $cfgDir 'hooks.json'
-    @{ hooks = @{ PreToolUse = @(@{ matcher = 'Bash'; hooks = @(
-        @{ type = 'command'; command = 'dcg' }, @{ type = 'command'; command = 'keep-me' }) }) } } |
-        ConvertTo-Json -Depth 20 | Set-Content $f
-    Check ((Remove-DcgHooksFromJsonFile -Path $f -DeleteEmptyFile) -eq $true) "agy: returns true (removed)"
-    $cmds = @((Get-Content -Raw $f | ConvertFrom-Json).hooks.PreToolUse[0].hooks | ForEach-Object { $_.command })
-    Check (($cmds -notcontains 'dcg') -and ($cmds -contains 'keep-me')) "agy: dcg gone, coexisting kept"
+    @{
+        dcg = @{ PreToolUse = @(@{ matcher = 'run_command'; hooks = @(
+            @{ type = 'command'; command = $dcg }, @{ command = 'formatter' }) }) }
+        hooks = @{ PreToolUse = @(@{ matcher = 'Bash'; hooks = @(
+            @{ type = 'command'; command = 'dcg' }) }) }
+        audit = @{
+            PreToolUse = @(@{ matcher = 'run_command'; hooks = @(@{ command = 'dcg' }) })
+            Stop = @(@{ command = 'audit' })
+        }
+    } | ConvertTo-Json -Depth 20 | Set-Content $f
+    Check (Remove-DcgHooksFromJsonFile -Path $f -NamedGroups -DeleteEmptyFile) "agy: returns true (removed)"
+    $cfg = Get-Content -Raw $f | ConvertFrom-Json
+    $cmds = @($cfg.dcg.PreToolUse[0].hooks | ForEach-Object { $_.command })
+    Check ($cmds.Count -eq 1 -and $cmds[0] -eq 'formatter') "agy: coexisting command kept"
+    Check ($null -eq $cfg.PSObject.Properties['hooks']) "agy: emptied legacy group pruned"
+    Check ($null -eq $cfg.audit.PSObject.Properties['PreToolUse']) "agy: dcg removed from custom group"
+    Check ($cfg.audit.Stop[0].command -eq 'audit') "agy: unrelated event preserved"
+    Check (-not (Remove-DcgHooksFromJsonFile -Path $f -NamedGroups -DeleteEmptyFile)) "agy: second uninstall is a no-op"
 } finally { Remove-Item -Recurse -Force $h5 -ErrorAction SilentlyContinue }
 
 Write-Host "Test 6: dcg-only file is deleted (Codex/agy style, -DeleteEmptyFile)"
