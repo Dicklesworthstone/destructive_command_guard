@@ -15110,6 +15110,26 @@ enum AntigravityRegistration {
     Active,
 }
 
+/// Validate the documented handler fields even for commands not owned by dcg.
+/// agy rejects a whole hooks file when any of its handlers cannot be loaded.
+fn validate_antigravity_handler(
+    hook: &serde_json::Value,
+) -> Result<&str, Box<dyn std::error::Error>> {
+    let hook = hook.as_object().ok_or("expected hook handler object")?;
+    if hook.get("type").is_some_and(|kind| kind != "command") {
+        return Err("expected hook type 'command'".into());
+    }
+    let command = hook
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .filter(|command| !command.is_empty())
+        .ok_or("expected nonempty string hook command")?;
+    if hook.get("timeout").is_some_and(|timeout| !timeout.is_i64()) {
+        return Err("expected integer hook timeout in seconds".into());
+    }
+    Ok(command)
+}
+
 fn probe_antigravity_group(
     definition: &serde_json::Value,
     desired: &serde_json::Value,
@@ -15121,32 +15141,61 @@ fn probe_antigravity_group(
         Some(value) => value.as_bool().ok_or("expected boolean enabled flag")?,
         None => true,
     };
-    let mut state = AntigravityRegistration::Missing;
-    let Some(entries) = definition.get("PreToolUse") else {
-        return Ok(state);
-    };
-    for entry in entries.as_array().ok_or("expected PreToolUse array")? {
-        let matcher = match entry.get("matcher") {
-            None => "",
-            Some(value) => value.as_str().ok_or("expected string matcher")?,
-        };
-        let covers_shell = matches!(matcher, "" | "*" | ANTIGRAVITY_SHELL_MATCHER)
-            || regex::Regex::new(&format!("^(?:{matcher})$"))?.is_match(ANTIGRAVITY_SHELL_MATCHER);
-        for hook in entry["hooks"].as_array().ok_or("expected hooks array")? {
-            let command = hook["command"]
-                .as_str()
-                .ok_or("expected string hook command")?;
-            if !is_antigravity_guard_command(command) {
-                continue;
+    // Non-tool events use flat handler arrays, unlike Pre/PostToolUse. A
+    // malformed sibling event invalidates the file containing a valid guard:
+    // https://github.com/google-antigravity/antigravity-cli/issues/925
+    // Validate disabled groups too, and leave unknown metadata untouched.
+    for event in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+        if let Some(handlers) = definition.get(event) {
+            let handlers = handlers
+                .as_array()
+                .ok_or_else(|| format!("{event}: expected handler array"))?;
+            for (index, hook) in handlers.iter().enumerate() {
+                validate_antigravity_handler(hook)
+                    .map_err(|error| format!("{event}[{index}]: {error}"))?;
             }
-            let is_command = hook.get("type").is_none_or(|kind| kind == "command");
-            state = state.max(if !enabled {
-                AntigravityRegistration::Disabled
-            } else if covers_shell && is_command && hook["command"] == desired["command"] {
-                AntigravityRegistration::Active
-            } else {
-                AntigravityRegistration::Stale
-            });
+        }
+    }
+    let mut state = AntigravityRegistration::Missing;
+    for event in ["PreToolUse", "PostToolUse"] {
+        let Some(entries) = definition.get(event) else {
+            continue;
+        };
+        let entries = entries
+            .as_array()
+            .ok_or_else(|| format!("{event}: expected matcher group array"))?;
+        for (index, entry) in entries.iter().enumerate() {
+            let entry = entry
+                .as_object()
+                .ok_or_else(|| format!("{event}[{index}]: expected matcher group object"))?;
+            let matcher = match entry.get("matcher") {
+                None => "",
+                Some(value) => value
+                    .as_str()
+                    .ok_or_else(|| format!("{event}[{index}]: expected string matcher"))?,
+            };
+            let covers_shell = matches!(matcher, "" | "*" | ANTIGRAVITY_SHELL_MATCHER)
+                || regex::Regex::new(&format!("^(?:{matcher})$"))
+                    .map_err(|error| format!("{event}[{index}].matcher: {error}"))?
+                    .is_match(ANTIGRAVITY_SHELL_MATCHER);
+            let hooks = entry
+                .get("hooks")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| format!("{event}[{index}]: expected hooks array"))?;
+            for (hook_index, hook) in hooks.iter().enumerate() {
+                let command = validate_antigravity_handler(hook)
+                    .map_err(|error| format!("{event}[{index}].hooks[{hook_index}]: {error}"))?;
+                if event != "PreToolUse" || !is_antigravity_guard_command(command) {
+                    continue;
+                }
+                state = state.max(if !enabled {
+                    AntigravityRegistration::Disabled
+                } else if covers_shell && hook["command"] == desired["command"] {
+                    AntigravityRegistration::Active
+                } else {
+                    AntigravityRegistration::Stale
+                });
+            }
         }
     }
     Ok(state)
@@ -33732,6 +33781,87 @@ console.log(JSON.stringify({
         doc["hooks"]["PreToolUse"][0]["hooks"][0]["command"] =
             format!("{} --version", desired["command"].as_str().unwrap()).into();
         assert_eq!(probe(&doc), AntigravityRegistration::Missing);
+    }
+
+    #[test]
+    fn antigravity_doctor_rejects_malformed_lifecycle_events_in_guard_groups() {
+        let desired = antigravity_dcg_hook().unwrap();
+        for event in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+            for enabled in [true, false] {
+                let mut group = serde_json::json!({
+                    "enabled": enabled,
+                    "PreToolUse": [{"matcher": "run_command", "hooks": [desired]}]
+                });
+                // Non-tool events take flat handlers. agy rejects the entire
+                // file when a copied tool-event wrapper hides the command.
+                group[event] = serde_json::json!([{"hooks": [{"command": "audit"}]}]);
+                let error = probe_antigravity_group(&group, &desired).unwrap_err();
+                assert!(error.to_string().contains(event), "{event}: {error}");
+                assert!(error.to_string().contains("command"), "{event}: {error}");
+
+                group[event] = serde_json::json!({"command": "audit"});
+                let error = probe_antigravity_group(&group, &desired).unwrap_err();
+                assert!(error.to_string().contains(event), "{event}: {error}");
+                assert!(error.to_string().contains("array"), "{event}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_doctor_validates_unrelated_handlers_before_accepting_a_guard() {
+        let desired = antigravity_dcg_hook().unwrap();
+        let invalid_handlers = [
+            (serde_json::json!(null), "object"),
+            (serde_json::json!({}), "command"),
+            (serde_json::json!({"command": ""}), "command"),
+            (serde_json::json!({"command": 7}), "command"),
+            (serde_json::json!({"command": "audit", "type": false}), "type"),
+            (serde_json::json!({"command": "audit", "type": "prompt"}), "type"),
+            (serde_json::json!({"command": "audit", "timeout": "30"}), "timeout"),
+            (serde_json::json!({"command": "audit", "timeout": 0.5}), "timeout"),
+            (serde_json::json!({"command": "audit", "timeout": u64::MAX}), "timeout"),
+        ];
+        for event in ["PreToolUse", "PostToolUse", "PreInvocation"] {
+            for (invalid, field) in &invalid_handlers {
+                let mut group = serde_json::json!({
+                    "PreToolUse": [{"matcher": "run_command", "hooks": [desired]}]
+                });
+                let entry = if event == "PreInvocation" {
+                    invalid.clone()
+                } else {
+                    serde_json::json!({"matcher": "read_file", "hooks": [invalid]})
+                };
+                if event == "PreToolUse" {
+                    group[event].as_array_mut().unwrap().push(entry);
+                } else {
+                    group[event] = serde_json::json!([entry]);
+                }
+                let error = probe_antigravity_group(&group, &desired).unwrap_err();
+                assert!(error.to_string().contains(event), "{event}: {error}");
+                assert!(error.to_string().contains(*field), "{invalid}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_doctor_validates_post_tool_matchers_and_handler_arrays() {
+        let desired = antigravity_dcg_hook().unwrap();
+        for (entries, field) in [
+            (serde_json::json!({}), "array"),
+            (serde_json::json!([null]), "object"),
+            (serde_json::json!([{}]), "hooks"),
+            (serde_json::json!([{"hooks": {}}]), "hooks"),
+            (serde_json::json!([{"matcher": 7, "hooks": []}]), "matcher"),
+            (serde_json::json!([{"matcher": "[", "hooks": []}]), "matcher"),
+        ] {
+            let group = serde_json::json!({
+                "PreToolUse": [{"matcher": "run_command", "hooks": [desired]}],
+                "PostToolUse": entries
+            });
+            let error = probe_antigravity_group(&group, &desired).unwrap_err();
+            assert!(error.to_string().contains("PostToolUse"), "{error}");
+            assert!(error.to_string().contains(field), "{entries}: {error}");
+        }
     }
 
     #[test]

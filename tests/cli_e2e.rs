@@ -4042,6 +4042,153 @@ mod config_tests {
     }
 
     #[test]
+    fn antigravity_doctor_accepts_valid_lifecycle_hooks_without_rewriting_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, _, _) = setup_doctor_env(&temp);
+        let binary = dcg_binary();
+        let run = |args: &[&str]| {
+            allowlist_doctor_command(&temp)
+                .env("PATH", binary.parent().unwrap())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let installed = run(&["install", "--agy"]);
+        assert!(
+            installed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        let path = home.join(".gemini/config/hooks.json");
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        document["dcg"]["PreToolUse"][0]["hooks"][0]["timeout"] = 15.into();
+        // https://antigravity.google/docs/hooks documents matcher groups for
+        // tool events and flat handler arrays for the other lifecycle events.
+        let handler = serde_json::json!({"command": "echo audit", "timeout": 30});
+        document["audit"] = serde_json::json!({
+            "enabled": true,
+            "SessionStart": [handler],
+            "PreInvocation": [handler],
+            "PostInvocation": [handler],
+            "Stop": [handler],
+            "PreToolUse": [{"matcher": "read_file", "hooks": [handler]}],
+            "PostToolUse": [{"matcher": "read_file|run_command", "hooks": [handler]}]
+        });
+        let original = serde_json::to_vec_pretty(&document).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        for fix in [false, true] {
+            let mut args = vec!["doctor", "--format", "json", "--strict"];
+            if fix {
+                args.push("--fix");
+            }
+            let output = run(&args);
+            let report = parse_allowlist_doctor_report(&output);
+            assert!(output.status.success(), "{report}");
+            let check = report["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["id"] == "antigravity_hook")
+                .unwrap();
+            assert_eq!(check["status"], "ok", "{check}");
+            assert_ne!(check["fixed"], true, "{check}");
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn antigravity_doctor_rejects_invalid_lifecycle_hooks_without_rewriting_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let (home, _, _) = setup_doctor_env(&temp);
+        let binary = dcg_binary();
+        let run = |args: &[&str]| {
+            allowlist_doctor_command(&temp)
+                .env("PATH", binary.parent().unwrap())
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        for args in [
+            vec!["install", "--agy"],
+            vec!["install", "--agy", "--project"],
+        ] {
+            let output = run(&args);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let user = home.join(".gemini/config/hooks.json");
+        let workspace = temp.path().join(".agents/hooks.json");
+        let user_bytes = std::fs::read(&user).unwrap();
+        let workspace_bytes = std::fs::read(&workspace).unwrap();
+        let baseline = run(&["doctor", "--format", "json", "--strict"]);
+        assert!(
+            baseline.status.success(),
+            "{}",
+            String::from_utf8_lossy(&baseline.stdout)
+        );
+
+        // agy rejects the whole file when an unrelated lifecycle handler is
+        // malformed; finding a valid DCG PreToolUse entry is not sufficient.
+        // https://github.com/google-antigravity/antigravity-cli/issues/925
+        // https://github.com/google-antigravity/antigravity-cli/issues/1358
+        for (target, original, other, other_original) in [
+            (&user, &user_bytes, &workspace, &workspace_bytes),
+            (&workspace, &workspace_bytes, &user, &user_bytes),
+        ] {
+            let mut document: serde_json::Value = serde_json::from_slice(original).unwrap();
+            document["audit"] = serde_json::json!({
+                "PreInvocation": [{"hooks": [{"command": "echo audit"}]}]
+            });
+            let broken = serde_json::to_vec_pretty(&document).unwrap();
+            std::fs::write(target, &broken).unwrap();
+            for fix in [false, true] {
+                for json in [false, true] {
+                    let mut args = vec!["doctor", "--strict"];
+                    if json {
+                        args.extend(["--format", "json"]);
+                    }
+                    if fix {
+                        args.push("--fix");
+                    }
+                    let output = run(&args);
+                    assert!(
+                        !output.status.success(),
+                        "{args:?} accepted invalid PreInvocation in {}: {}",
+                        target.display(),
+                        String::from_utf8_lossy(&output.stdout)
+                    );
+                    if json {
+                        let report = parse_allowlist_doctor_report(&output);
+                        let check = report["checks"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|check| check["id"] == "antigravity_hook")
+                            .unwrap();
+                        assert_eq!(check["status"], "error", "{check}");
+                        assert_ne!(check["fixed"], true, "{check}");
+                        assert!(
+                            check["message"].as_str().unwrap().contains("PreInvocation"),
+                            "{check}"
+                        );
+                    } else {
+                        let text = String::from_utf8_lossy(&output.stdout);
+                        assert!(text.contains("Antigravity (agy)"), "{text}");
+                        assert!(text.contains("PreInvocation"), "{text}");
+                    }
+                    assert_eq!(std::fs::read(target).unwrap(), broken);
+                    assert_eq!(std::fs::read(other).unwrap(), *other_original);
+                }
+            }
+            std::fs::write(target, original).unwrap();
+        }
+    }
+
+    #[test]
     fn antigravity_uninstall_validates_all_aliases_and_preserves_other_scopes() {
         let temp = tempfile::tempdir().unwrap();
         let (home, _, _) = setup_doctor_env(&temp);
