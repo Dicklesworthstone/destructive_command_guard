@@ -10496,10 +10496,19 @@ impl DataReceiverScope {
 }
 
 /// Whether every heredoc header in the submitted `command` that names a
-/// declared receiver program (as any word, by basename) passes
-/// [`configured_data_receiver_matches`] on that same text. Operators inside
-/// quotes or bodies are included: a false answer only withholds the
-/// exemption. Past a bounded number of operators the answer is false.
+/// declared receiver program (as any word, by basename) is a heredoc of the
+/// command's own clean parse and passes [`configured_data_receiver_matches`]
+/// on that same text. Operators inside quotes or bodies are included: a false
+/// answer only withholds the exemption. Past a bounded number of operators
+/// the answer is false.
+///
+/// A `<<` inside a quoted argument belongs to a nested shell's script
+/// (`bash -c "mytool() { bash -s; }; mytool search - <<'EOF' …"`). The text
+/// checks read the `;` inside the string as the end of a statement, so the
+/// declared name looks like the header's first word, while the override scan
+/// sees the whole string as one word and misses the function, alias or
+/// `hash -p` that rebinds the name in that same script. Such a header gets no
+/// exemption.
 fn submitted_receivers_are_literal(command: &str) -> bool {
     const MAX_CHECKED_OPERATORS: usize = 64;
     let programs: Vec<String> = CONFIGURED_DATA_RECEIVERS.with(|policy| {
@@ -10511,6 +10520,8 @@ fn submitted_receivers_are_literal(command: &str) -> bool {
     });
     let bytes = command.as_bytes();
     let mut checked = 0usize;
+    // Computed once, and only when a header names a receiver.
+    let mut parsed_operators: Option<Option<Vec<usize>>> = None;
     for operator in memchr::memmem::find_iter(bytes, b"<<") {
         // Both `<<` positions of a `<<<` here-string; receivers never apply.
         if bytes.get(operator + 2) == Some(&b'<')
@@ -10538,11 +10549,46 @@ fn submitted_receivers_are_literal(command: &str) -> bool {
                 let basename = word.rsplit(['/', '\\']).next().unwrap_or(word);
                 programs.iter().any(|program| program == basename)
             });
-        if names_a_receiver && !configured_data_receiver_matches(command, operator) {
+        if !names_a_receiver {
+            continue;
+        }
+        let parsed = parsed_operators.get_or_insert_with(|| parsed_heredoc_operators(command));
+        if !parsed
+            .as_ref()
+            .is_some_and(|operators| operators.binary_search(&operator).is_ok())
+        {
+            return false;
+        }
+        if !configured_data_receiver_matches(command, operator) {
             return false;
         }
     }
     true
+}
+
+/// The `<<` offsets, sorted, of the heredocs and here-strings in `command`'s
+/// own parse tree; `None` when the command is too long to parse here or does
+/// not parse cleanly. Text inside quotes, such as a nested shell's `-c`
+/// script, contributes none.
+fn parsed_heredoc_operators(command: &str) -> Option<Vec<usize>> {
+    const MAX_PARSED_SOURCE_BYTES: usize = 256 * 1024;
+    if command.len() > MAX_PARSED_SOURCE_BYTES {
+        return None;
+    }
+    let ast = parse_shell_ast(command);
+    let mut heredocs = Vec::new();
+    let mut parse_error = false;
+    let plumbed = output_may_be_replumbed(&ast.root());
+    collect_active_heredocs(ast.root(), &mut heredocs, &mut parse_error, plumbed);
+    if parse_error {
+        return None;
+    }
+    let mut operators: Vec<usize> = heredocs
+        .iter()
+        .map(|heredoc| heredoc.operator_start)
+        .collect();
+    operators.sort_unstable();
+    Some(operators)
 }
 
 impl Drop for DataReceiverScope {

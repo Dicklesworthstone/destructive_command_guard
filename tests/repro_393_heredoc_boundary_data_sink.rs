@@ -243,6 +243,26 @@ fn configured_receivers_resist_rebinding_and_output_execution() {
     }
 }
 
+/// #684: a heredoc inside a nested shell's quoted script is not a heredoc of
+/// the submitted command. A function, alias or `hash -p` before it in the
+/// same script rebinds the declared name where the checks on the submitted
+/// command cannot see it, and the inner shell then runs the body. No receiver
+/// applies there.
+#[test]
+fn configured_receivers_do_not_apply_inside_a_nested_shell_script() {
+    for command in [
+        "bash -c \"mytool() { bash -s; }; mytool search - <<'EOF'\ngit restore src\nEOF\"",
+        "bash -O expand_aliases -c \"alias mytool=bash\nmytool search - <<'EOF'\ngit restore src\nEOF\"",
+        "bash -c \"hash -p /bin/bash mytool; mytool search - <<'EOF'\ngit restore src\nEOF\"",
+        "sh -c 'mytool() { sh -s; }; mytool search - <<\"EOF\"\ngit restore src\nEOF'",
+        "bash -c \"true; mytool search - <<'EOF'\ngit restore src\nEOF\"",
+    ] {
+        assert_configured_denied(command);
+    }
+    // The same receiver at the top level still reads data.
+    assert_configured_allowed("true; mytool search - <<'EOF'\ngit restore src\nEOF");
+}
+
 /// The reporter's exact repro, in every delimiter spelling. The body is a
 /// commit message; `restore` inside it is prose.
 #[test]
