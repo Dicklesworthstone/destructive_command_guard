@@ -1203,11 +1203,6 @@ pub(crate) fn explicitly_trusts_project_policy(start_dir: &Path) -> bool {
     selected == expected && fs::metadata(expected).is_ok_and(|metadata| metadata.is_file())
 }
 
-/// Heredoc and inline-script scanning configuration.
-///
-/// This configuration controls Tier 1/2/3 heredoc scanning behavior. Because the
-/// hook is performance- and UX-sensitive, extraction/parse errors use a bounded
-/// fallback scanner by default.
 /// A user-trusted program that consumes specific heredoc stdin as literal data.
 ///
 /// Unlike `heredoc.allowlist.commands`, this does not exempt a command line.
@@ -1228,6 +1223,11 @@ pub struct HeredocDataReceiver {
     pub reason: String,
 }
 
+/// Heredoc and inline-script scanning configuration.
+///
+/// This configuration controls Tier 1/2/3 heredoc scanning behavior. Because the
+/// hook is performance- and UX-sensitive, extraction/parse errors use a bounded
+/// fallback scanner by default.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct HeredocConfig {
