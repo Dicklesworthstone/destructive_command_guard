@@ -13014,6 +13014,7 @@ fn collect_doctor_report(
     if let Ok(cwd) = std::env::current_dir() {
         let detections = detect_project_packs(&cwd);
         if !detections.is_empty() {
+            let enabled = config.enabled_pack_ids();
             let not_enabled: Vec<&PackDetection> = detections
                 .iter()
                 .filter(|d| !enabled.contains(&d.pack_id))

@@ -66158,6 +66158,7 @@ mod tests {
                 limits: crate::heredoc::ExtractionLimits::default(),
                 allowed_languages: None,
                 content_allowlist: None,
+                data_receivers: Vec::new(),
             }
         }
 
@@ -66171,6 +66172,7 @@ mod tests {
                 limits,
                 allowed_languages: None,
                 content_allowlist: None,
+                data_receivers: Vec::new(),
             }
         }
 
