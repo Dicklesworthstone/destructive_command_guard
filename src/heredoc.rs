@@ -10591,7 +10591,7 @@ pub(crate) fn is_proven_configured_data_heredoc(command: &str, operator: usize) 
                     ..
                 }
             )
-            && heredoc.output == Some(HeredocOutput::Contained)
+            && heredoc.receiver_output == Some(HeredocOutput::Contained)
             && !stdin_is_the_program(command, operator)
             && configured_data_receiver_matches(command, operator)
     })
@@ -13795,7 +13795,7 @@ fn mask_non_executing_heredocs_with_policy(
         // whose output remains data. They never apply to here-strings,
         // unquoted expansions, redirected descriptors or executing pipelines.
         let configured_sink = delimiter_quoted
-            && active_heredoc.output == Some(HeredocOutput::Contained)
+            && active_heredoc.receiver_output == Some(HeredocOutput::Contained)
             && configured_data_receiver_matches(command, heredoc_start);
         let target_is_data_sink = !target_may_be_overridden
             && !stdin_is_the_program(command, heredoc_start)
@@ -15148,6 +15148,11 @@ struct ActiveHeredoc {
     /// tree proves it; `None` when it does not, and the masker falls back to
     /// [`command_may_run_heredoc_output`] over the text outside the bodies.
     output: Option<HeredocOutput>,
+    /// Where the owning command's output goes even when that command does
+    /// not pass the body through ([`heredoc_receiver_output`]). Only the
+    /// user-declared data receivers (#684) consult it; `None` when the parse
+    /// tree does not prove it.
+    receiver_output: Option<HeredocOutput>,
 }
 
 /// Where the standard output of the command that reads a heredoc goes.
@@ -15351,6 +15356,7 @@ fn active_single_heredoc_fallback(command: &str) -> Option<Vec<ActiveHeredoc>> {
         live_spans,
         // No parse tree, so nothing about the output is proven.
         output: None,
+        receiver_output: None,
     }])
 }
 
@@ -15399,6 +15405,8 @@ fn collect_active_heredoc_node<D: ast_grep_core::Doc>(
                 body: ActiveHeredocBody::HereString,
                 live_spans: None,
                 output: (!plumbed).then(|| heredoc_output(node)).flatten(),
+                // Data receivers never apply to here-strings.
+                receiver_output: None,
             });
         } else {
             *parse_error = true;
@@ -15458,6 +15466,7 @@ fn collect_active_heredoc_node<D: ast_grep_core::Doc>(
             },
             live_spans,
             output: (!plumbed).then(|| heredoc_output(node)).flatten(),
+            receiver_output: (!plumbed).then(|| heredoc_receiver_output(node)).flatten(),
         });
         return false;
     }
@@ -16188,6 +16197,26 @@ fn follow_pipe_stages<D: ast_grep_core::Doc>(
 fn heredoc_output<D: ast_grep_core::Doc>(
     redirect: &ast_grep_core::Node<'_, D>,
 ) -> Option<HeredocOutput> {
+    heredoc_owner_output(redirect, true)
+}
+
+/// Where the output of the command that owns this heredoc goes, whatever that
+/// command prints. [`heredoc_output`] answers only for an owner that passes
+/// the body through unchanged, because only then is the body's own text what
+/// travels on. A user-declared data receiver (#684) is different: its stdin
+/// is data by declaration, and what remains to prove is that the receiver's
+/// output does not reach a program that runs it (`| sh`, `$(...)`, `>(sh)`).
+/// The same parse-tree reading answers that, without the pass-through test.
+fn heredoc_receiver_output<D: ast_grep_core::Doc>(
+    redirect: &ast_grep_core::Node<'_, D>,
+) -> Option<HeredocOutput> {
+    heredoc_owner_output(redirect, false)
+}
+
+fn heredoc_owner_output<D: ast_grep_core::Doc>(
+    redirect: &ast_grep_core::Node<'_, D>,
+    owner_must_pass_body_through: bool,
+) -> Option<HeredocOutput> {
     let statement = redirect.parent()?;
     if statement.kind() != "redirected_statement" {
         return None;
@@ -16211,8 +16240,9 @@ fn heredoc_output<D: ast_grep_core::Doc>(
         _ => return None,
     };
     // The body is only as contained as the output when its owner passes it
-    // through untouched; otherwise nothing about it is proven here.
-    if !owner_passes_body_through(command.clone()) {
+    // through untouched; otherwise nothing about it is proven here. A
+    // declared receiver's own output is asked about instead (#684).
+    if owner_must_pass_body_through && !owner_passes_body_through(command.clone()) {
         return None;
     }
     let mut filed = false;

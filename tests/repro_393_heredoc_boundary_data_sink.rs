@@ -210,14 +210,27 @@ fn configured_receivers_resist_rebinding_and_output_execution() {
         "$(mytool search - <<'EOF'\ngit restore src\nEOF\n)",
         "eval \"$(mytool search - <<'EOF'\ngit restore src\nEOF\n)\"",
         "bash <(mytool search - <<'EOF'\ngit restore src\nEOF\n)",
+        "bash < <(mytool search - <<'EOF'\ngit restore src\nEOF\n)",
+        "{ mytool search - <<'EOF'\ngit restore src\nEOF\n} | sh",
+        "(mytool search - <<'EOF'\ngit restore src\nEOF\n) | bash",
+        "mytool search - <<'EOF' | xargs -I{} sh -c {}\ngit restore src\nEOF",
+        "mytool search - <<'EOF' > run.sh\ngit restore src\nEOF\nsh run.sh",
+        "mytool search - <<'EOF' | tee run.sh\ngit restore src\nEOF\nbash run.sh",
         // Live shell outside the body.
         "mytool search $(git restore src) - <<'EOF'\nnotes\nEOF",
         "mytool search - <<'EOF' && git restore src\nnotes\nEOF",
     ] {
         assert_configured_denied(command);
     }
-    // A declared receiver run through a nested shell still reads data.
-    assert_configured_allowed("bash -c \"mytool search - <<'EOF'\ngit restore src\nEOF\"");
+    // The receiver's own output may go to the terminal, a file, or a
+    // read-only filter.
+    for command in [
+        "mytool search - <<'EOF' > results.txt\ngit restore src\nEOF",
+        "mytool search - <<'EOF' | grep -c restore\ngit restore src\nEOF",
+        "mytool task comment - <<'EOF' 2>/dev/null\ngit restore src\nEOF",
+    ] {
+        assert_configured_allowed(command);
+    }
 }
 
 /// The reporter's exact repro, in every delimiter spelling. The body is a
