@@ -8577,9 +8577,21 @@ fn extract_heredocs(
                 // python3 - <<'EOF'` and `S=…;` in `S=…; python3 - <<'EOF'`;
                 // a Python body without an import line then fell to the shell
                 // analysis and its strings were judged as commands (#560).
+                //
+                // The fallback scans the command's pipes for an interpreter
+                // (`cat <<'EOF' | python3`). It must not read this body's own
+                // lines as part of that pipeline: a shell script for
+                // `./run.sh` or `ssh h 'bash -s'` that contains
+                // `docker exec c true | python3 -c …` was labelled Python
+                // and then failed to parse as Python (#687). The header line
+                // and anything after the terminator still name the consumer.
                 let (mut language, _confidence) =
                     heredoc_receiver_language(command, full_match.start()).map_or_else(
-                        || ScriptLanguage::detect(command, &content),
+                        || {
+                            let receiver_view =
+                                command_without_heredoc_body(command, body_start_abs, end_pos);
+                            ScriptLanguage::detect(&receiver_view, &content)
+                        },
                         |language| (language, DetectionConfidence::CommandPrefix),
                     );
                 // A literal cat write immediately consumed as a script is
@@ -8761,6 +8773,25 @@ fn extract_heredoc_target_command(command: &str, heredoc_start: usize) -> Option
 /// This runs inside extraction, and that override check can extract the same
 /// command again through [`quoted_heredoc_bodies_blanked`].
 /// [`StructuralExtractionScope`] allows one nested extraction (#628).
+/// The command with one heredoc's body and terminator line cut out, for
+/// naming the program that consumes that body (#687). The text before the
+/// body (the header line with any `| python3` on it) and the text after the
+/// terminator (a pipeline continued there) are kept, joined by a newline so
+/// no two words fuse. An offset that is not a valid boundary keeps the whole
+/// command, which is the previous behaviour.
+fn command_without_heredoc_body(command: &str, body_start: usize, body_end: usize) -> Cow<'_, str> {
+    match (command.get(..body_start), command.get(body_end..)) {
+        (Some(before), Some(after)) if body_start <= body_end => {
+            let mut view = String::with_capacity(before.len() + 1 + after.len());
+            view.push_str(before);
+            view.push('\n');
+            view.push_str(after);
+            Cow::Owned(view)
+        }
+        _ => Cow::Borrowed(command),
+    }
+}
+
 fn heredoc_receiver_language(command: &str, heredoc_start: usize) -> Option<ScriptLanguage> {
     let (token, wrapped) = extract_heredoc_target_resolution(command, heredoc_start)?;
     if wrapped {
@@ -24607,6 +24638,54 @@ fi"#;
         let content = "print('hello')"; // ambiguous content
         let (lang, _) = ScriptLanguage::detect(cmd, content);
         assert_eq!(lang, ScriptLanguage::Python);
+    }
+
+    /// #687: a pipe inside a heredoc body does not name that body's consumer.
+    /// A pipe on the header line, or one continued after the terminator, does.
+    #[test]
+    fn heredoc_body_pipes_do_not_choose_its_language_issue_687() {
+        let stage = "docker exec c true | python3 -c 'print(1)'";
+        let cases = [
+            (format!("./run.sh <<'EOF'\n{stage}\nEOF"), false),
+            (format!("ssh h 'bash -s' <<'EOF'\n{stage}\nEOF"), false),
+            (format!("./run.sh --root <<'EOF'\n{stage}\nEOF\necho done"), false),
+            ("cat <<'EOF' | python3\nprint(1)\nEOF".to_string(), true),
+            ("cat <<'EOF' |\nprint(1)\nEOF\npython3".to_string(), true),
+            ("cat <<'EOF' |\nprint(1)\nEOF\n  /usr/bin/env python3 -".to_string(), true),
+        ];
+        for (command, python) in cases {
+            let ExtractionResult::Extracted(contents) =
+                extract_content(&command, &ExtractionLimits::default())
+            else {
+                panic!("the body is extracted: {command:?}");
+            };
+            let body = contents
+                .iter()
+                .find(|content| content.heredoc_type.is_some())
+                .unwrap_or_else(|| panic!("a heredoc: {command:?} -> {contents:?}"));
+            assert_eq!(
+                body.language == ScriptLanguage::Python,
+                python,
+                "{command:?} -> {:?}",
+                body.language
+            );
+        }
+    }
+
+    #[test]
+    fn command_without_heredoc_body_keeps_header_and_tail_issue_687() {
+        let command = "cat <<'EOF' |\nx | python3\nEOF\nruby";
+        let body_start = command.find("x |").expect("body");
+        let tail = command.find("\nruby").expect("tail");
+        assert_eq!(
+            command_without_heredoc_body(command, body_start, tail),
+            "cat <<'EOF' |\n\n\nruby"
+        );
+        // Offsets that are not boundaries leave the command as it was.
+        assert_eq!(command_without_heredoc_body(command, 9, 3), command);
+        assert_eq!(command_without_heredoc_body(command, 0, 999), command);
+        let multibyte = "é <<'EOF'\nx\nEOF";
+        assert_eq!(command_without_heredoc_body(multibyte, 1, 2), multibyte);
     }
 
     #[test]

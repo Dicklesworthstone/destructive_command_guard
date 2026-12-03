@@ -375,3 +375,45 @@ fn written_note_run_by_a_later_program_stays_denied() {
         assert_decision_with_home_dirs(source, "deny", &["notes"]);
     }
 }
+
+/// Issue #687: a heredoc for a program dcg does not know (a local script,
+/// `ssh h 'bash -s'`) holds a shell script. A pipe from a container exec into
+/// Python inside that script does not make the script Python.
+#[test]
+fn shell_script_bodies_that_pipe_into_python_are_judged_as_shell_issue_687() {
+    for stage in [
+        "docker exec c true | python3 -c 'print(1)'",
+        "incus exec c -- true | python3 x.py",
+        "kubectl exec p -- cat /etc/hostname | python3 -c 'import sys; print(sys.stdin.read())'",
+    ] {
+        for receiver in ["./run.sh", "./run.sh --root", "ssh host 'bash -s'"] {
+            assert_decision(&format!("{receiver} <<'EOF'\n{stage}\nEOF"), "allow");
+            assert_decision(&format!("{receiver} <<'EOF'\n{stage}\nEOF\necho done"), "allow");
+        }
+    }
+}
+
+#[test]
+fn shell_script_bodies_and_piped_python_keep_their_denials_issue_687() {
+    let stage = "docker exec c true | python3 -c 'print(1)'";
+    for source in [
+        // Destructive shell in the same script body, or after it.
+        format!("./run.sh <<'EOF'\n{stage}\ngit reset --hard\nEOF"),
+        format!("ssh host 'bash -s' <<'EOF'\n{stage}\nrm -rf /\nEOF"),
+        format!("./run.sh <<'EOF'\n{stage}\nEOF\ngit reset --hard"),
+        "./run.sh <<'EOF'\nincus exec c -- bash -c 'rm -rf /'\nEOF".to_string(),
+        "./run.sh <<'EOF'\nkubectl exec p -- sh -c 'git reset --hard' | python3 x.py\nEOF"
+            .to_string(),
+        // Python that the script itself runs.
+        "./run.sh <<'EOF'\ndocker exec c true | python3 -c 'import os; os.system(\"git reset --hard\")'\nEOF"
+            .to_string(),
+        // A pipe on the header line, or continued after the body, still makes
+        // the body the program of that interpreter.
+        "cat <<'EOF' | python3\n__import__('os').system('git reset --hard')\nEOF".to_string(),
+        "cat <<'EOF' |\n__import__('os').system('git reset --hard')\nEOF\npython3".to_string(),
+        "cat <<'EOF' | sh\ndocker exec c true | python3 -c 'print(1)'\ngit reset --hard\nEOF"
+            .to_string(),
+    ] {
+        assert_decision(&source, "deny");
+    }
+}
