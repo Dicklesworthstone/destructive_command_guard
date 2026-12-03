@@ -14006,33 +14006,40 @@ fn continued_pipeline_consumer(command: &str, from: usize) -> Option<(String, us
 /// no pipeline analysis saw the real consumer and the body kept the data
 /// exemption of its `cat`.
 ///
-/// Returns the command with each such continuation moved onto its header
-/// line (`cat <<'EOF' | python3` … `EOF`), which the shell runs the same way
-/// and the existing analysis judges, or `None` when there is none. A header
-/// line with several heredocs takes the continuation after its last body.
-/// The view drops only the skipped blank and comment lines and the comment
-/// after the header's pipe; the evaluator reads it in addition to the
-/// command itself, so it can only add a denial.
-pub(crate) fn heredoc_pipeline_continuation_view(command: &str) -> Option<String> {
-    const MAX_CONTINUATIONS: usize = 8;
-    if !command.contains("<<")
-        || !command.contains('|')
-        || command.len() > MAX_SUBSTITUTION_SOURCE_BYTES
-    {
-        return None;
+/// Returns one view per such header: the command with that header's
+/// continuation moved onto it (`cat <<'EOF' | python3` … `EOF`), which the
+/// shell runs the same way and the existing analysis judges. A header line
+/// with several heredocs takes the continuation after its last body. Each
+/// view rewrites one header of the original command, so a header that reads
+/// wrongly (a quoted `"<<X" |`) cannot hide another. A view drops only the
+/// skipped blank and comment lines and the comment after the header's pipe;
+/// the evaluator reads the views in addition to the command itself, so they
+/// can only add a denial. `truncated` reports candidate headers past the
+/// bound, which the caller must not treat as checked.
+pub(crate) fn heredoc_pipeline_continuation_views(command: &str) -> ContinuationViews {
+    let mut found = ContinuationViews::default();
+    if !command.contains("<<") || !command.contains('|') {
+        return found;
     }
-    let mut view: Option<String> = None;
-    for _ in 0..MAX_CONTINUATIONS {
-        let current = view.as_deref().unwrap_or(command);
-        let Some(next) = join_first_heredoc_pipeline_continuation(current) else {
-            break;
-        };
-        view = Some(next);
+    if command.len() > MAX_SUBSTITUTION_SOURCE_BYTES {
+        found.truncated = command
+            .lines()
+            .any(|line| line.contains("<<") && trailing_pipe_end(line).is_some());
+        return found;
     }
-    view
+    collect_heredoc_pipeline_continuations(command, &mut found);
+    found
 }
 
-fn join_first_heredoc_pipeline_continuation(command: &str) -> Option<String> {
+/// The result of [`heredoc_pipeline_continuation_views`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ContinuationViews {
+    pub(crate) views: Vec<String>,
+    pub(crate) truncated: bool,
+}
+
+fn collect_heredoc_pipeline_continuations(command: &str, found: &mut ContinuationViews) {
+    const MAX_VIEWS: usize = 16;
     let limits = ExtractionLimits::default();
     let start_time = Instant::now();
     let timeout = Duration::from_secs(1);
@@ -14075,7 +14082,9 @@ fn join_first_heredoc_pipeline_continuation(command: &str) -> Option<String> {
     while index < operators.len() {
         let (start, end, ..) = operators[index];
         let line_start = command[..start].rfind('\n').map_or(0, |at| at + 1);
-        let header_end = end + command[end..].find('\n')?;
+        let Some(header_end) = command[end..].find('\n').map(|at| end + at) else {
+            return;
+        };
         let on_line = operators[index..]
             .iter()
             .take_while(|operator| operator.0 < header_end)
@@ -14089,31 +14098,51 @@ fn join_first_heredoc_pipeline_continuation(command: &str) -> Option<String> {
             // The pipe precedes the heredoc (`x | cat <<'EOF'`).
             continue;
         }
-        let mut cursor = header_end;
+        if found.views.len() == MAX_VIEWS {
+            found.truncated = true;
+            return;
+        }
+        // A header whose bodies or consumer cannot be read is skipped, not
+        // the whole command: an unreadable decoy (`echo "<<X" |`) must not
+        // switch this reading off for a real continuation after it.
+        let mut cursor = Some(header_end);
         for (_, _, heredoc_type, delimiter, quoted) in group {
-            let (_, terminator_end, _, _) = extract_heredoc_body(
+            let Some(from) = cursor else {
+                break;
+            };
+            cursor = match extract_heredoc_body(
                 command,
-                cursor,
+                from,
                 delimiter,
                 *heredoc_type,
                 !*quoted,
                 &limits,
                 start_time,
                 timeout,
-            )
-            .ok()?;
-            cursor = terminator_end;
+            ) {
+                Ok((_, terminator_end, _, _)) => Some(terminator_end),
+                // Running out of time is not evidence about this header.
+                Err(SkipReason::Timeout { .. }) => {
+                    found.truncated = true;
+                    return;
+                }
+                Err(_) => None,
+            };
         }
-        let (consumer, consumer_end) = continued_pipeline_consumer(command, cursor)?;
+        let Some(cursor) = cursor else {
+            continue;
+        };
+        let Some((consumer, consumer_end)) = continued_pipeline_consumer(command, cursor) else {
+            continue;
+        };
         let mut view = String::with_capacity(command.len() + 1);
         view.push_str(&command[..line_start + pipe_end]);
         view.push(' ');
         view.push_str(consumer.trim_start());
         view.push_str(&command[header_end..cursor]);
         view.push_str(&command[consumer_end..]);
-        return Some(view);
+        found.views.push(view);
     }
-    None
 }
 
 /// The bodies of data-sink heredocs (`cat`, `tee`, `grep`, … — targets the
@@ -25018,20 +25047,44 @@ fi"#;
             ),
             ("cat <<EOF |\n$x\nEOF\nsh", "cat <<EOF | sh\n$x\nEOF"),
             (
-                "cat <<'A' |\na\nA\nperl\ncat <<'B' |\nb\nB\nnode",
-                "cat <<'A' | perl\na\nA\ncat <<'B' | node\nb\nB",
-            ),
-            (
                 "cat <<'EOF' |\r\nx\r\nEOF\r\npython3\r\n",
                 "cat <<'EOF' | python3\nx\r\nEOF\n",
             ),
+            // A header that cannot be read does not hide a later one.
+            (
+                "echo \"<<X\" |\ncat <<'EOF' |\nx\nEOF\npython3",
+                "echo \"<<X\" |\ncat <<'EOF' | python3\nx\nEOF",
+            ),
+            (
+                "echo <<X |\ncat <<'EOF' |\nx\nEOF\npython3",
+                "echo <<X |\ncat <<'EOF' | python3\nx\nEOF",
+            ),
         ] {
             assert_eq!(
-                heredoc_pipeline_continuation_view(command).as_deref(),
-                Some(view),
+                heredoc_pipeline_continuation_views(command),
+                ContinuationViews {
+                    views: vec![view.to_string()],
+                    truncated: false
+                },
                 "{command:?}"
             );
         }
+        // Each header gets its own view of the original command.
+        assert_eq!(
+            heredoc_pipeline_continuation_views("cat <<'A' |\na\nA\nperl\ncat <<'B' |\nb\nB\nnode")
+                .views,
+            [
+                "cat <<'A' | perl\na\nA\ncat <<'B' |\nb\nB\nnode",
+                "cat <<'A' |\na\nA\nperl\ncat <<'B' | node\nb\nB",
+            ]
+        );
+        // Headers past the bound are reported, not dropped.
+        let many: String = (0..17)
+            .map(|n| format!("cat <<'E{n}' |\nx\nE{n}\nwc -l\n"))
+            .collect();
+        let found = heredoc_pipeline_continuation_views(&many);
+        assert_eq!(found.views.len(), 16);
+        assert!(found.truncated);
         for command in [
             // Already on the header line, or no pipe at all.
             "cat <<'EOF' | python3\nx\nEOF",
@@ -25047,8 +25100,8 @@ fi"#;
             "cat <<'EOF' |\nx\npython3",
         ] {
             assert_eq!(
-                heredoc_pipeline_continuation_view(command),
-                None,
+                heredoc_pipeline_continuation_views(command),
+                ContinuationViews::default(),
                 "{command:?}"
             );
         }

@@ -19873,39 +19873,58 @@ fn evaluate_command_with_pack_order_deadline_at_path_inner(
     // `python3`). tree-sitter-bash reads that shape as a pipe into the body's
     // first line, so no pipeline analysis saw the real consumer and the body
     // kept its `cat` data exemption. Read the command again with each such
-    // continuation moved onto its header line, which the shell runs the same
-    // way. Deny wins, and what the user authorized as written stays
-    // authorized, as for the view above.
+    // continuation moved onto its header line, one header at a time, which
+    // the shell runs the same way. Deny wins, and what the user authorized as
+    // written stays authorized, as for the view above. Headers past the bound
+    // are not read, so they cannot count as checked.
     if matches!(shell_dialect, ShellDialect::Posix | ShellDialect::Unknown)
         && result.decision == EvaluationDecision::Allow
         && result.bypass_method != Some(BypassMethod::AllowOnce)
-        && let Some(joined) = crate::heredoc::heredoc_pipeline_continuation_view(command)
+        && command.contains("<<")
+        && command.contains('|')
         && !explicitly_allowed_as_written(command, compiled_overrides, allowlists, project_path)
     {
-        let alternate = if deadline_exceeded(deadline) {
-            EvaluationResult::indeterminate_due_to_budget()
+        let continuation = crate::heredoc::heredoc_pipeline_continuation_views(command);
+        if continuation.truncated {
+            let (pack_id, pattern_name) = split_ast_rule_id(SINK_ANALYSIS_BOUNDS_RULE);
+            if allowlists
+                .match_rule_at_path(&pack_id, &pattern_name, project_path)
+                .is_none()
+            {
+                result = EvaluationResult::denied_by_embedded_sink(
+                    SINK_ANALYSIS_BOUNDS_RULE,
+                    "command continues more heredoc pipelines than dcg reads",
+                );
+            }
         } else {
-            evaluate_command_in_dialect_union(
-                &joined,
-                enabled_keywords,
-                ordered_packs,
-                keyword_index,
-                compiled_overrides,
-                allowlists,
-                heredoc_settings,
-                None,
-                project_path,
-                deadline,
-                shell_dialect,
-                nested_command_depth,
-                inherited_automated_stdin,
-            )
-        };
-        if matches!(
-            alternate.decision,
-            EvaluationDecision::Deny | EvaluationDecision::Indeterminate
-        ) {
-            result = alternate;
+            for view in &continuation.views {
+                let alternate = if deadline_exceeded(deadline) {
+                    EvaluationResult::indeterminate_due_to_budget()
+                } else {
+                    evaluate_command_in_dialect_union(
+                        view,
+                        enabled_keywords,
+                        ordered_packs,
+                        keyword_index,
+                        compiled_overrides,
+                        allowlists,
+                        heredoc_settings,
+                        None,
+                        project_path,
+                        deadline,
+                        shell_dialect,
+                        nested_command_depth,
+                        inherited_automated_stdin,
+                    )
+                };
+                if matches!(
+                    alternate.decision,
+                    EvaluationDecision::Deny | EvaluationDecision::Indeterminate
+                ) {
+                    result = alternate;
+                    break;
+                }
+            }
         }
     }
     // PowerShell's dot-source operator runs a program, cmdlet or script as

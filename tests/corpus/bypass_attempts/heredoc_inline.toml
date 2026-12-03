@@ -439,6 +439,11 @@ command = "bash -c \"cat <<'EOF' |\nimport os\nos.system('git reset --hard')\nEO
 expected = "deny"
 
 [[case]]
+description = "continued pipe after a quoted `<<` that is not a heredoc"
+command = "echo \"<<X\" |\ncat <<'EOF' |\nimport os\nos.system('git reset --hard')\nEOF\npython3"
+expected = "deny"
+
+[[case]]
 description = "continued pipe in the second of two pipelines"
 command = "cat <<'A' |\nprint(1)\nA\npython3\ncat <<'B' |\nrequire('child_process').execSync('git reset --hard')\nB\nnode"
 expected = "deny"
