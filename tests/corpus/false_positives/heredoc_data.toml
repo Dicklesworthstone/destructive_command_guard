@@ -240,15 +240,19 @@ command = "git apply --check <<'PATCH'\ndiff --git a/a.txt b/a.txt\n--- a/a.txt\
 expected = "allow"
 
 # A pipe continued after the heredoc's terminator is judged like the same
-# pipe on the header line: a harmless program or plain text stays allowed.
+# pipe on the header line, so plain text into a text filter stays allowed.
+# (This corpus runs in the unknown dialect, where even the header-line form
+# `cat <<'EOF' | python3` with a harmless program is denied as an unverified
+# pipeline consumer; the POSIX hook allows both forms, which
+# tests/repro_560_source_boundaries.rs checks.)
 [[case]]
-description = "continued pipe into python3 with a harmless program"
-command = "cat <<'EOF' |\nprint('hello')\nEOF\npython3"
+description = "continued pipe of plain text into sort"
+command = "cat <<'EOF' |\nbeta\nalpha\nEOF\nsort"
 expected = "allow"
 
 [[case]]
-description = "continued pipe into python3 - after a comment line"
-command = "cat <<'EOF' |\nprint('hello')\nEOF\n# then\npython3 -"
+description = "continued pipe of plain text into tr after a comment line"
+command = "cat <<'EOF' |\nrelease notes\nEOF\n# shout it\ntr a-z A-Z"
 expected = "allow"
 
 [[case]]

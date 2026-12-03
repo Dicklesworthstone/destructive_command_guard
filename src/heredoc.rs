@@ -14040,9 +14040,11 @@ pub(crate) struct ContinuationViews {
 
 fn collect_heredoc_pipeline_continuations(command: &str, found: &mut ContinuationViews) {
     const MAX_VIEWS: usize = 16;
-    let limits = ExtractionLimits::default();
+    // The structural budget (#443): which headers continue a pipeline is a
+    // property of the command, not of how busy the host is.
+    let limits = ExtractionLimits::structural_scan();
     let start_time = Instant::now();
-    let timeout = Duration::from_secs(1);
+    let timeout = Duration::from_millis(limits.timeout_ms);
     let bytes = command.as_bytes();
     let operators: Vec<(usize, usize, HeredocType, String, bool)> =
         heredoc_operator_captures(command)
