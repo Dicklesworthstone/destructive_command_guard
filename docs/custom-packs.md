@@ -111,6 +111,13 @@ is at most 80 characters, the trailer at most 400, and neither may be empty or
 contain control characters (a newline could forge structure in the reason). A
 pack that fails validation does not load.
 
+An operator can also replace the generic trailer from config, globally with
+`[output] denial_trailer` or per rule with `[rules."<pack_id>:<pattern_name>"]
+denial_trailer` (see [configuration](configuration.md#denial-trailer)). That
+setting replaces only the generic default: a trailer the pack authors keeps
+precedence for the pack's rules, and a rule of the pack without one gets the
+operator's text.
+
 ### Offering Safer Alternatives
 
 > **Status: accepted but not yet rendered.** A `suggestions` array is parsed,

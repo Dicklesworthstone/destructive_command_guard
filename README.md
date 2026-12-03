@@ -854,9 +854,9 @@ entries, opt into `general.fail_closed`, enable
 heredoc scanning, or turn off heredoc bounded fallbacks. Settings that grant
 trust or reduce coverage — including allow overrides, pack disables, custom
 pack paths, custom regex overrides (including block regexes), resource limits,
-language filters, agent profiles, nested project overrides, and per-rule
-[target-path exemptions](#per-rule-target-path-exemptions) — are ignored during
-automatic discovery.
+language filters, agent profiles, nested project overrides, per-rule
+[target-path exemptions](#per-rule-target-path-exemptions), and
+[denial trailers](#denial-trailer) — are ignored during automatic discovery.
 
 Automatic project discovery reads only a direct regular file bound to the
 handle it actually reads: `O_NOFOLLOW` plus descriptor identity on Unix
@@ -929,6 +929,29 @@ packs = { enabled = ["database.postgresql", "cloud.aws"], disabled = [] }
 [projects."/home/user/personal/experiments"]
 packs = { enabled = [], disabled = ["core.git"] }  # More permissive for experiments
 ```
+
+### Denial Trailer
+
+A denial reason ends with a closing instruction for the agent: use a safer
+alternative if one reaches the goal, do not reword the command past the guard,
+and otherwise ask the user. If you run your own procedure for blocked work,
+point agents at it instead:
+
+```toml
+[output]
+denial_trailer = "Follow the block procedure in docs/runbook.md. Do not reword, wrap, or split this command to get it past the guard."
+
+[rules."core.git:reset-hard"]      # a rule's own entry wins over [output]
+denial_trailer = "Stash or commit first, then follow docs/runbook.md."
+```
+
+Only the wording changes: the command is still denied, the `BLOCKED` header,
+reason and `Rule:` line stay dcg's, and the `dcg allow-once <code>` line still
+follows when a code is minted. An external pack's own trailer keeps precedence
+for that pack's rules. The text must be non-empty, at most 400 characters and
+free of control characters; an invalid value is ignored and reported by
+`dcg doctor`. A repository's automatically discovered `.dcg.toml` cannot set
+it. See [docs/configuration.md](docs/configuration.md#denial-trailer).
 
 ### Bounded Failure Policy
 

@@ -28,7 +28,8 @@
       "default": {
         "highlight_enabled": null,
         "explanations_enabled": null,
-        "high_contrast": null
+        "high_contrast": null,
+        "denial_trailer": null
       }
     },
     "theme": {
@@ -208,7 +209,7 @@
       "default": {}
     },
     "rules": {
-      "description": "Per-rule settings keyed by `\"<pack_id>:<pattern_name>\"` (#284).\n\nCurrently carries `exempt_target_globs`, the rule-scoped target-path\nexemption. See [`RuleConfig`].",
+      "description": "Per-rule settings keyed by `\"<pack_id>:<pattern_name>\"` (#284).\n\nCarries `exempt_target_globs`, the rule-scoped target-path exemption,\nand `denial_trailer`, the rule's closing instruction (#679). See\n[`RuleConfig`].",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/RuleConfig"
@@ -345,6 +346,14 @@
           "description": "Enable high-contrast output.\nUses ASCII borders and a black/white palette for accessibility.\nDefault: false",
           "type": [
             "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "denial_trailer": {
+          "description": "Operator text that replaces dcg's closing instruction in the denial\nreason an agent reads (#679).\n\nWording only: the decision, the `BLOCKED` header, the rule id and the\nreason stay dcg's, and the `dcg allow-once <code>` line still follows\nwhen a code is minted. A `denial_trailer` in the rule's `[rules]` table\nwins over this one, and an external pack's own trailer wins over both.\nNot empty, at most 400 characters, no control characters: an invalid\nvalue is ignored (the built-in trailer is used) and reported by\n`dcg config` and `dcg doctor`. Ignored in an automatically discovered\n`.dcg.toml`.",
+          "type": [
+            "string",
             "null"
           ],
           "default": null
@@ -1400,7 +1409,7 @@
       }
     },
     "RuleConfig": {
-      "description": "Per-rule settings, keyed by `\"<pack_id>:<pattern_name>\"` in a\n`[rules.\"core.filesystem:rm-rf-general\"]` table.\n\nThis is the rule-scoped sibling of `[policy.rules]`: `[policy.rules]` picks\nthe *mode* a rule decides with, `[rules]` narrows the *targets* the rule\ndecides about.",
+      "description": "Per-rule settings, keyed by `\"<pack_id>:<pattern_name>\"` in a\n`[rules.\"core.filesystem:rm-rf-general\"]` table.\n\nThis is the rule-scoped sibling of `[policy.rules]`: `[policy.rules]` picks\nthe *mode* a rule decides with, `[rules]` narrows the *targets* the rule\ndecides about and can set the instruction its denial ends with.",
       "type": "object",
       "properties": {
         "exempt_target_globs": {
@@ -1409,6 +1418,13 @@
           "items": {
             "type": "string"
           }
+        },
+        "denial_trailer": {
+          "description": "Operator text that replaces dcg's closing instruction in this rule's\ndenial reason, in place of `[output] denial_trailer` (#679).\n\nAn external pack's own trailer for the rule still wins. Validated like\n`[output] denial_trailer`.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
     }

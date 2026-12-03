@@ -111,8 +111,13 @@ pub const MAX_DENIAL_TRAILER_CHARS: usize = 400;
 
 /// Validate pack-authored denial text: agent-facing, so bounded and free of
 /// control characters (a newline or escape could forge structure in the
-/// reason the agent parses).
-fn validate_denial_text(field: &str, text: &str, max_chars: usize) -> Result<(), String> {
+/// reason the agent parses). Operator-configured trailers (#679) use the same
+/// rules.
+pub(crate) fn validate_denial_text(
+    field: &str,
+    text: &str,
+    max_chars: usize,
+) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err(format!("{field} must not be empty"));
     }

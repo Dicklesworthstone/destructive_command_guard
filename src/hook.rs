@@ -3667,6 +3667,20 @@ pub const BUILTIN_DENIAL_TRAILER_WITH_APPROVAL_CODE: &str = "If a safer alternat
      Do not reword, wrap, or split this command to get it past the guard. \
      If no safer path reaches the goal, ask the user to approve this command.";
 
+/// The operator's closing instruction (#679) for a denial by `pack`/`pattern`:
+/// `None` when none is configured, or when the pack authored its own trailer
+/// for the rule (#416), which keeps precedence.
+fn operator_denial_trailer(pack: Option<&str>, pattern: Option<&str>) -> Option<String> {
+    let pack_authored =
+        pack.and_then(|pack_id| crate::packs::external_denial_trailer(pack_id, pattern));
+    if pack_authored.is_some() {
+        return None;
+    }
+    crate::config::active_denial_trailers()?
+        .trailer_for(pack, pattern)
+        .map(str::to_string)
+}
+
 /// Format the denial message for the JSON output (plain text).
 ///
 /// When an allow-once code was minted for this denial, the message names the
@@ -3695,14 +3709,20 @@ pub fn format_denial_message(
     // It forbids rewording the command to get past the guard, and the command
     // itself still needs the user: with a code minted, the line after this
     // names `dcg allow-once`; without one, the user runs it by hand.
+    //
+    // An operator may replace that default from trusted config (#679), per
+    // rule or globally, to point agents at their own procedure for blocked
+    // work. A pack's own trailer still wins for that pack's rules, and the
+    // allow-once line below is appended either way.
     let builtin = if allow_once_code.is_some() {
         BUILTIN_DENIAL_TRAILER_WITH_APPROVAL_CODE
     } else {
         BUILTIN_DENIAL_TRAILER
     };
-    let trailer = pack
-        .and_then(|pack_id| crate::packs::external_denial_trailer(pack_id, pattern))
-        .unwrap_or(builtin);
+    let pack_authored: Option<&str> =
+        pack.and_then(|pack_id| crate::packs::external_denial_trailer(pack_id, pattern));
+    let operator = operator_denial_trailer(pack, pattern);
+    let trailer: &str = pack_authored.or(operator.as_deref()).unwrap_or(builtin);
     let mut message = format_matched_message(
         "BLOCKED by dcg",
         command,
@@ -3901,9 +3921,16 @@ pub(crate) fn print_colorful_warning_to(
             if let Some(ref rule) = rule_id {
                 let _ = writeln!(writer, "{footer_style}Rule: {rule}{reset}");
             }
+            // The model reads this footer beside the reason, so an operator's
+            // closing instruction (#679) replaces the "ask the user" sentence
+            // here as well. The no-bypass sentence always stays.
+            let operator = operator_denial_trailer(pack, pattern);
+            let closing = operator.as_deref().unwrap_or(
+                "Ask the user for explicit permission if the operation is truly required.",
+            );
             let _ = writeln!(
                 writer,
-                "{footer_style}This command is blocked. Do not retry it, create a bypass, or change dcg policy yourself. Ask the user for explicit permission if the operation is truly required.{reset}"
+                "{footer_style}This command is blocked. Do not retry it, create a bypass, or change dcg policy yourself. {closing}{reset}"
             );
             let _ = writeln!(writer);
         }
@@ -7224,6 +7251,88 @@ python3 /tmp/x/a.py && for f in a.txt; do rg -c '^(<<<<<<<|=======|>>>>>>>)( |$)
         );
     }
 
+    /// #679: an operator trailer from trusted config replaces the built-in
+    /// closing instruction, with or without an allow-once code. A rule's own
+    /// entry wins over the global one, and the header, reason, rule line and
+    /// allow-once line stay dcg's.
+    #[test]
+    fn operator_denial_trailer_replaces_the_builtin_issue_679() {
+        let mut config = crate::config::Config::default();
+        config.output.denial_trailer = Some("GLOBAL: follow the blocked-work runbook.".to_string());
+        config.rules.insert(
+            "core.git:reset-hard".to_string(),
+            crate::config::RuleConfig {
+                denial_trailer: Some("RULE: stash first, then follow the runbook.".to_string()),
+                ..crate::config::RuleConfig::default()
+            },
+        );
+        let scope = crate::config::DenialTrailerScope::install(&config);
+
+        let rule_level = format_denial_message(
+            "git reset --hard",
+            "destructive",
+            None,
+            Some("core.git"),
+            Some("reset-hard"),
+            Some("137527"),
+        );
+        let global = format_denial_message(
+            "git clean -fd",
+            "destructive",
+            None,
+            Some("core.git"),
+            Some("clean-force"),
+            None,
+        );
+        drop(scope);
+        let _no_trailers =
+            crate::config::DenialTrailerScope::install(&crate::config::Config::default());
+        let without_trailers = format_denial_message(
+            "git clean -fd",
+            "destructive",
+            None,
+            Some("core.git"),
+            Some("clean-force"),
+            None,
+        );
+
+        assert!(rule_level.starts_with("BLOCKED by dcg\n\n"), "{rule_level}");
+        assert!(
+            rule_level.contains("\n\nReason: destructive\n\n"),
+            "{rule_level}"
+        );
+        assert!(
+            rule_level.contains("Rule: core.git:reset-hard\n\nRULE: stash first"),
+            "{rule_level}"
+        );
+        assert!(
+            rule_level.ends_with(
+                "RULE: stash first, then follow the runbook.\n\n\
+                 To permit this single command once, the user can approve it with: \
+                 dcg allow-once 137527"
+            ),
+            "the allow-once line still follows the operator trailer: {rule_level}"
+        );
+        assert!(!rule_level.contains("GLOBAL:"), "{rule_level}");
+        assert!(
+            !rule_level.contains(BUILTIN_DENIAL_TRAILER_WITH_APPROVAL_CODE),
+            "{rule_level}"
+        );
+
+        assert!(
+            global.ends_with(
+                "Rule: core.git:clean-force\n\nGLOBAL: follow the blocked-work runbook."
+            ),
+            "{global}"
+        );
+        assert!(!global.contains(BUILTIN_DENIAL_TRAILER), "{global}");
+
+        assert!(
+            without_trailers.ends_with(BUILTIN_DENIAL_TRAILER),
+            "a config without trailers keeps the built-in trailer: {without_trailers}"
+        );
+    }
+
     /// A hook decision is replayed in the agent transcript on every later
     /// turn, so the command must be echoed exactly ONCE. Guards against a
     /// second echo (e.g. a `Command:` line) creeping back in.
@@ -9085,6 +9194,66 @@ python3 /tmp/x/a.py && for f in a.txt; do rg -c '^(<<<<<<<|=======|>>>>>>>)( |$)
         assert!(
             stderr_str.contains("Do not retry it, create a bypass, or change dcg policy yourself"),
             "Codex stderr should give an explicit no-bypass instruction; got: {stderr_str}"
+        );
+    }
+
+    /// #679: a Codex model reads the stderr footer beside the reason, so an
+    /// operator trailer replaces the footer's "ask the user" sentence too. The
+    /// no-bypass sentence stays, and stderr still names no allow-once code.
+    #[test]
+    fn codex_footer_takes_the_operator_trailer_issue_679() {
+        let codex_denial = || {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            write_denial_to(
+                &mut stdout,
+                &mut stderr,
+                HookProtocol::Codex,
+                "git reset --hard HEAD~1",
+                "destroys uncommitted changes",
+                Some("core.git"),
+                Some("reset-hard"),
+                None,
+                Some(&test_allow_once()),
+                None,
+                Some(crate::packs::Severity::Critical),
+                Some(0.95),
+                &[],
+                None,
+            );
+            (
+                String::from_utf8_lossy(&stdout).into_owned(),
+                String::from_utf8_lossy(&stderr).into_owned(),
+            )
+        };
+        let mut config = crate::config::Config::default();
+        config.output.denial_trailer = Some("GLOBAL: follow the blocked-work runbook.".to_string());
+        let scope = crate::config::DenialTrailerScope::install(&config);
+        let (stdout, stderr) = codex_denial();
+        drop(scope);
+        let _no_trailers =
+            crate::config::DenialTrailerScope::install(&crate::config::Config::default());
+        let (_, default_stderr) = codex_denial();
+
+        assert!(
+            stdout.contains("GLOBAL: follow the blocked-work runbook."),
+            "{stdout}"
+        );
+        assert!(
+            stderr.contains(
+                "Do not retry it, create a bypass, or change dcg policy yourself. \
+                 GLOBAL: follow the blocked-work runbook."
+            ),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("Ask the user"), "{stderr}");
+        assert!(!stderr.contains("dcg allow-once"), "{stderr}");
+        assert!(
+            default_stderr.contains(
+                "change dcg policy yourself. \
+                 Ask the user for explicit permission if the operation is truly required."
+            ),
+            "{default_stderr}"
         );
     }
 

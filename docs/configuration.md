@@ -29,8 +29,9 @@ therefore accepts only settings that monotonically add enforcement:
 Every other project setting is ignored by automatic discovery. In particular,
 a repository cannot add allow rules, disable packs, load repository-controlled
 custom pack files, inject custom regex overrides (including block regexes),
-reduce resource limits, restrict scanned languages, relax agent profiles, or
-alter global logging/history/output paths.
+reduce resource limits, restrict scanned languages, relax agent profiles,
+alter global logging/history/output paths, or set the instruction a denial
+ends with (`denial_trailer`).
 
 After reviewing a repository's config, a user can deliberately give the whole
 file normal config authority for an invocation:
@@ -186,6 +187,44 @@ high_contrast = true
 palette = "high-contrast"
 use_unicode = false
 ```
+
+### Denial Trailer
+
+Every denial reason an agent reads ends with a closing instruction. By default
+it sends the agent to a safer alternative first and to the user only when no
+safer path reaches the goal. If you have your own procedure for blocked work,
+point agents at it instead:
+
+```toml
+[output]
+denial_trailer = "Follow the block procedure in docs/runbook.md. Do not reword, wrap, or split this command to get it past the guard."
+
+# A rule's own entry wins over the global one. The key is the rule id a
+# denial prints after "Rule:".
+[rules."core.git:reset-hard"]
+denial_trailer = "Stash or commit first, then follow docs/runbook.md."
+```
+
+- **Wording only.** The command is still denied. The `BLOCKED by dcg` header,
+  reason, explanation and `Rule:` line are unchanged, and when an allow-once
+  code is minted the `dcg allow-once <code>` line still follows your text.
+- **Precedence.** An external pack's own `denial_trailer`
+  ([custom packs](custom-packs.md)) wins for that pack's rules. Then the
+  rule's `[rules."<pack_id>:<pattern_name>"]` entry, then `[output]`, then the
+  built-in trailer.
+- **Validation.** The text must not be empty, must be at most 400 characters
+  and must not contain control characters (a newline could forge structure in
+  the reason). An invalid value is ignored, so the built-in trailer is used,
+  and `dcg config` and `dcg doctor` report it.
+- **Trust.** Honored from the system and user config and from an explicit
+  `DCG_CONFIG`. A repository's automatically discovered `.dcg.toml` cannot set
+  it: a repository must not tell agents what to do after a denial.
+- **Scope.** The text replaces the trailer of the agent-facing reason
+  (`permissionDecisionReason`, or the stderr reason of exit-status hooks such
+  as Reasonix). Codex models also read the stderr footer, so there it replaces
+  the footer's "ask the user" sentence too; the footer's instruction not to
+  retry, bypass, or change dcg policy stays. The human-facing stderr warning
+  of other hooks is unchanged, and so is the wording of `ask` review requests.
 
 ### Robot and Hook Modes
 

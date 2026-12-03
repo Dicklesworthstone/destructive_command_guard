@@ -79,6 +79,11 @@ fields. The reason carries the command explanation and matching rule when
 available. Codex stderr retains its warning and instruction against self-bypass;
 integrations must read the reason on stdout to obtain the review code (#537).
 
+An operator-configured `denial_trailer` (see
+[configuration](configuration.md#denial-trailer)) replaces the closing
+instruction in both places: the end of the reason, and the "ask the user"
+sentence of the stderr footer. The instruction against self-bypass stays.
+
 The implementation points are:
 
 - `src/hook.rs:output_denial_for_protocol` selects the minimal Codex JSON shape.
