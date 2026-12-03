@@ -194,6 +194,33 @@ fn configured_receivers_do_not_create_whole_command_bypasses() {
     }
 }
 
+/// #684: other ways to rebind the declared name, to run its output, or to
+/// put live shell outside the body keep the body under normal scanning.
+#[test]
+fn configured_receivers_resist_rebinding_and_output_execution() {
+    for command in [
+        // Rebinding the name before it runs.
+        "hash -p /bin/bash mytool; mytool search - <<'EOF'\ngit restore src\nEOF",
+        "function mytool { bash -s; }\nmytool search - <<'EOF'\ngit restore src\nEOF",
+        "PATH=/tmp/x:$PATH; mytool search - <<'EOF'\ngit restore src\nEOF",
+        "PATH=/tmp/x mytool search - <<'EOF'\ngit restore src\nEOF",
+        // The receiver's output reaches a shell.
+        "mytool search - <<'EOF' |& bash\ngit restore src\nEOF",
+        "mytool search - <<'EOF' | tee /dev/null | sh\ngit restore src\nEOF",
+        "mytool search - <<'EOF' > >(bash)\ngit restore src\nEOF",
+        "$(mytool search - <<'EOF'\ngit restore src\nEOF\n)",
+        "eval \"$(mytool search - <<'EOF'\ngit restore src\nEOF\n)\"",
+        "bash <(mytool search - <<'EOF'\ngit restore src\nEOF\n)",
+        // Live shell outside the body.
+        "mytool search $(git restore src) - <<'EOF'\nnotes\nEOF",
+        "mytool search - <<'EOF' && git restore src\nnotes\nEOF",
+    ] {
+        assert_configured_denied(command);
+    }
+    // A declared receiver run through a nested shell still reads data.
+    assert_configured_allowed("bash -c \"mytool search - <<'EOF'\ngit restore src\nEOF\"");
+}
+
 /// The reporter's exact repro, in every delimiter spelling. The body is a
 /// commit message; `restore` inside it is prose.
 #[test]
