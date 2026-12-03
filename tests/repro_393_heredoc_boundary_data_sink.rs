@@ -80,7 +80,6 @@ fn assert_denied(command: &str) {
     }
 }
 
-
 fn declared_mytool_receiver() -> Config {
     toml::from_str(
         r#"

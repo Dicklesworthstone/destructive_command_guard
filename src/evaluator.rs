@@ -43498,16 +43498,10 @@ fn heredoc_content_is_exempt(
     let configured_stdin_sink = content.quoted
         && matches!(
             content.heredoc_type,
-            Some(
-                crate::heredoc::HeredocType::Standard
-                    | crate::heredoc::HeredocType::TabStripped
-            )
+            Some(crate::heredoc::HeredocType::Standard | crate::heredoc::HeredocType::TabStripped)
         )
         && content.additional_execution_target.is_none()
-        && crate::heredoc::is_proven_configured_data_heredoc(
-            command,
-            content.byte_range.start,
-        );
+        && crate::heredoc::is_proven_configured_data_heredoc(command, content.byte_range.start);
     if non_executing_target || structured_stdin_sink || configured_stdin_sink {
         tracing::trace!(
             target_command = ?content.execution_target(),
@@ -59365,7 +59359,11 @@ mod tests {
             let result = evaluate(unparsable, &default_allowlists(), dialect);
             assert!(result.is_denied(), "{dialect:?}: {result:?}");
             let info = result.pattern_info.expect("the denial names its rule");
-            assert_eq!(info.pack_id.as_deref(), Some("heredoc.posix"), "{dialect:?}");
+            assert_eq!(
+                info.pack_id.as_deref(),
+                Some("heredoc.posix"),
+                "{dialect:?}"
+            );
             assert_eq!(
                 info.pattern_name.as_deref(),
                 Some("substitution-unverified"),
@@ -59373,7 +59371,10 @@ mod tests {
             );
 
             let result = evaluate(unparsable, &unrelated, dialect);
-            assert!(result.is_denied(), "another rule's entry: {dialect:?}: {result:?}");
+            assert!(
+                result.is_denied(),
+                "another rule's entry: {dialect:?}: {result:?}"
+            );
 
             let result = evaluate(unparsable, &waived, dialect);
             assert!(result.is_allowed(), "{dialect:?}: {result:?}");

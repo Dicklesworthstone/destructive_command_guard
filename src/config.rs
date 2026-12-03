@@ -4964,8 +4964,7 @@ impl Config {
         // existing receiver's subcommand scope.
         for receiver in heredoc.data_receivers {
             if !self.heredoc.data_receivers.iter().any(|existing| {
-                existing.program == receiver.program
-                    && existing.subcommands == receiver.subcommands
+                existing.program == receiver.program && existing.subcommands == receiver.subcommands
             }) {
                 self.heredoc.data_receivers.push(receiver);
             }
@@ -6437,7 +6436,10 @@ reason = "text"
         config.merge_layer(first);
         config.merge_layer(second);
         assert_eq!(config.heredoc.data_receivers.len(), 2);
-        assert_eq!(config.heredoc.data_receivers[0].subcommands, vec![vec!["search"]]);
+        assert_eq!(
+            config.heredoc.data_receivers[0].subcommands,
+            vec![vec!["search"]]
+        );
         assert_eq!(
             config.heredoc.data_receivers[1].subcommands,
             vec![vec!["task", "comment"]]

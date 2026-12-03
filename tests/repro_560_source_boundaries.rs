@@ -388,7 +388,10 @@ fn shell_script_bodies_that_pipe_into_python_are_judged_as_shell_issue_687() {
     ] {
         for receiver in ["./run.sh", "./run.sh --root", "ssh host 'bash -s'"] {
             assert_decision(&format!("{receiver} <<'EOF'\n{stage}\nEOF"), "allow");
-            assert_decision(&format!("{receiver} <<'EOF'\n{stage}\nEOF\necho done"), "allow");
+            assert_decision(
+                &format!("{receiver} <<'EOF'\n{stage}\nEOF\necho done"),
+                "allow",
+            );
         }
     }
 }

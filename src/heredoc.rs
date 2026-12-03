@@ -8758,21 +8758,6 @@ fn extract_heredoc_target_command(command: &str, heredoc_start: usize) -> Option
     })
 }
 
-/// The language of the program that receives the heredoc at `heredoc_start`,
-/// read from that program's own command word.
-///
-/// Only a word that starts its simple command (after environment assignments)
-/// counts: the backward walk of [`extract_heredoc_target_resolution`] skips
-/// path-like operands, and one of those is not the receiver. A shell keeps
-/// its answer whatever its name may be rebound to, since judging the body as
-/// shell is the strict reading. A non-shell interpreter counts only when no
-/// wrapper, function, alias or untrusted path can stand in for it
-/// ([`stdin_data_sink_may_be_overridden`]). `None` leaves the caller's
-/// whole-command detection in place.
-///
-/// This runs inside extraction, and that override check can extract the same
-/// command again through [`quoted_heredoc_bodies_blanked`].
-/// [`StructuralExtractionScope`] allows one nested extraction (#628).
 /// The command with one heredoc's body and terminator line cut out, for
 /// naming the program that consumes that body (#687). The text before the
 /// body (the header line with any `| python3` on it) and the text after the
@@ -8792,6 +8777,21 @@ fn command_without_heredoc_body(command: &str, body_start: usize, body_end: usiz
     }
 }
 
+/// The language of the program that receives the heredoc at `heredoc_start`,
+/// read from that program's own command word.
+///
+/// Only a word that starts its simple command (after environment assignments)
+/// counts: the backward walk of [`extract_heredoc_target_resolution`] skips
+/// path-like operands, and one of those is not the receiver. A shell keeps
+/// its answer whatever its name may be rebound to, since judging the body as
+/// shell is the strict reading. A non-shell interpreter counts only when no
+/// wrapper, function, alias or untrusted path can stand in for it
+/// ([`stdin_data_sink_may_be_overridden`]). `None` leaves the caller's
+/// whole-command detection in place.
+///
+/// This runs inside extraction, and that override check can extract the same
+/// command again through [`quoted_heredoc_bodies_blanked`].
+/// [`StructuralExtractionScope`] allows one nested extraction (#628).
 fn heredoc_receiver_language(command: &str, heredoc_start: usize) -> Option<ScriptLanguage> {
     let (token, wrapped) = extract_heredoc_target_resolution(command, heredoc_start)?;
     if wrapped {
@@ -10469,9 +10469,8 @@ pub(crate) struct DataReceiverScope {
 
 impl DataReceiverScope {
     pub(crate) fn enter(receivers: &[crate::config::HeredocDataReceiver]) -> Self {
-        let previous = CONFIGURED_DATA_RECEIVERS.with(|policy| {
-            std::mem::replace(&mut *policy.borrow_mut(), receivers.to_vec())
-        });
+        let previous = CONFIGURED_DATA_RECEIVERS
+            .with(|policy| std::mem::replace(&mut *policy.borrow_mut(), receivers.to_vec()));
         Self { previous }
     }
 }
@@ -10490,9 +10489,9 @@ impl Drop for DataReceiverScope {
 fn literal_receiver_word(word: &str) -> bool {
     let bytes = word.as_bytes();
     bytes.first().is_some_and(u8::is_ascii_alphanumeric)
-        && bytes.iter().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'-' | b'.')
-        })
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(*byte, b'_' | b'-' | b'.'))
 }
 
 /// Match the owning simple command, not a raw prefix of the submitted shell
@@ -10503,14 +10502,14 @@ fn configured_data_receiver_matches(command: &str, heredoc_start: usize) -> bool
         return false;
     }
     // A numbered descriptor (3<<'EOF') is not the program's standard input.
-    if heredoc_start.checked_sub(1).and_then(|i| command.as_bytes().get(i))
+    if heredoc_start
+        .checked_sub(1)
+        .and_then(|i| command.as_bytes().get(i))
         .is_some_and(u8::is_ascii_digit)
     {
         return false;
     }
-    let Some((lexical, wrapped)) =
-        extract_heredoc_target_resolution(command, heredoc_start)
-    else {
+    let Some((lexical, wrapped)) = extract_heredoc_target_resolution(command, heredoc_start) else {
         return false;
     };
     if wrapped || lexical.contains('\\') {
@@ -10523,9 +10522,20 @@ fn configured_data_receiver_matches(command: &str, heredoc_start: usize) -> bool
         || SHELL_WRAPPER_COMMANDS.contains(&basename)
         || matches!(
             basename,
-            "ssh" | "mosh" | "su" | "doas" | "docker" | "podman"
-                | "kubectl" | "nsenter" | "chroot" | "time" | "nice"
-                | "timeout" | "stdbuf" | "setsid"
+            "ssh"
+                | "mosh"
+                | "su"
+                | "doas"
+                | "docker"
+                | "podman"
+                | "kubectl"
+                | "nsenter"
+                | "chroot"
+                | "time"
+                | "nice"
+                | "timeout"
+                | "stdbuf"
+                | "setsid"
         )
     {
         return false;
@@ -10552,9 +10562,10 @@ fn configured_data_receiver_matches(command: &str, heredoc_start: usize) -> bool
                         !path.is_empty()
                             && path.iter().all(|word| literal_receiver_word(word))
                             && words.len() > path.len()
-                            && words[1..].iter().zip(path).all(|(actual, expected)| {
-                                *actual == expected.as_str()
-                            })
+                            && words[1..]
+                                .iter()
+                                .zip(path)
+                                .all(|(actual, expected)| *actual == expected.as_str())
                     }))
         })
     });
@@ -24648,10 +24659,16 @@ fi"#;
         let cases = [
             (format!("./run.sh <<'EOF'\n{stage}\nEOF"), false),
             (format!("ssh h 'bash -s' <<'EOF'\n{stage}\nEOF"), false),
-            (format!("./run.sh --root <<'EOF'\n{stage}\nEOF\necho done"), false),
+            (
+                format!("./run.sh --root <<'EOF'\n{stage}\nEOF\necho done"),
+                false,
+            ),
             ("cat <<'EOF' | python3\nprint(1)\nEOF".to_string(), true),
             ("cat <<'EOF' |\nprint(1)\nEOF\npython3".to_string(), true),
-            ("cat <<'EOF' |\nprint(1)\nEOF\n  /usr/bin/env python3 -".to_string(), true),
+            (
+                "cat <<'EOF' |\nprint(1)\nEOF\n  /usr/bin/env python3 -".to_string(),
+                true,
+            ),
         ];
         for (command, python) in cases {
             let ExtractionResult::Extracted(contents) =

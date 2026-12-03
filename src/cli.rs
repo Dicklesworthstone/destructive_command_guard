@@ -14080,15 +14080,20 @@ fn is_antigravity_guard_command(command: &str) -> bool {
         // unquoted Windows path with spaces. Accept only the complete command.
         return command == format!("& '{}'", program.replace('\'', "''"))
             || cmd_quote_hook_program(&program).is_ok_and(|quoted| quoted == command)
-            || (command == program && program.contains(' ') && program.chars().all(|c| {
-                c.is_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '-' | '_' | ' ')
-            }));
+            || (command == program
+                && program.contains(' ')
+                && program.chars().all(|c| {
+                    c.is_alphanumeric() || matches!(c, '\\' | '/' | ':' | '.' | '-' | '_' | ' ')
+                }));
     }
     let quoted = posix_quote_hook_program(&program);
     command == quoted
         || (double_quoted == Some(program.as_str()) && quoted == program)
         || (!program.contains('\'')
-            && command.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) == Some(program.as_str()))
+            && command
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                == Some(program.as_str()))
 }
 
 /// Detect a hook executable path that is well-formed for the *other*
@@ -14618,9 +14623,11 @@ fn install_antigravity_hook_into_settings(
         }) && group["PreToolUse"].as_array().is_none_or(|entries| {
             entries.iter().all(|entry| {
                 entry["hooks"].as_array().is_some_and(|hooks| {
-                    hooks
-                        .iter()
-                        .all(|hook| hook["command"].as_str().is_some_and(is_antigravity_guard_command))
+                    hooks.iter().all(|hook| {
+                        hook["command"]
+                            .as_str()
+                            .is_some_and(is_antigravity_guard_command)
+                    })
                 })
             })
         });
@@ -33873,11 +33880,26 @@ console.log(JSON.stringify({
             (serde_json::json!({}), "command"),
             (serde_json::json!({"command": ""}), "command"),
             (serde_json::json!({"command": 7}), "command"),
-            (serde_json::json!({"command": "audit", "type": false}), "type"),
-            (serde_json::json!({"command": "audit", "type": "prompt"}), "type"),
-            (serde_json::json!({"command": "audit", "timeout": "30"}), "timeout"),
-            (serde_json::json!({"command": "audit", "timeout": 0.5}), "timeout"),
-            (serde_json::json!({"command": "audit", "timeout": u64::MAX}), "timeout"),
+            (
+                serde_json::json!({"command": "audit", "type": false}),
+                "type",
+            ),
+            (
+                serde_json::json!({"command": "audit", "type": "prompt"}),
+                "type",
+            ),
+            (
+                serde_json::json!({"command": "audit", "timeout": "30"}),
+                "timeout",
+            ),
+            (
+                serde_json::json!({"command": "audit", "timeout": 0.5}),
+                "timeout",
+            ),
+            (
+                serde_json::json!({"command": "audit", "timeout": u64::MAX}),
+                "timeout",
+            ),
         ];
         for event in ["PreToolUse", "PostToolUse", "PreInvocation"] {
             for (invalid, field) in &invalid_handlers {
@@ -33910,7 +33932,10 @@ console.log(JSON.stringify({
             (serde_json::json!([{}]), "hooks"),
             (serde_json::json!([{"hooks": {}}]), "hooks"),
             (serde_json::json!([{"matcher": 7, "hooks": []}]), "matcher"),
-            (serde_json::json!([{"matcher": "[", "hooks": []}]), "matcher"),
+            (
+                serde_json::json!([{"matcher": "[", "hooks": []}]),
+                "matcher",
+            ),
         ] {
             let group = serde_json::json!({
                 "PreToolUse": [{"matcher": "run_command", "hooks": [desired]}],
@@ -34262,12 +34287,16 @@ console.log(JSON.stringify({
             "audit": audit_group
         });
         let mut settings = original.clone();
-        settings["team"]["PreToolUse"][0]["hooks"].as_array_mut().unwrap()
+        settings["team"]["PreToolUse"][0]["hooks"]
+            .as_array_mut()
+            .unwrap()
             .push(serde_json::json!({"type": "command", "command": "/old/dcg", "timeout": 9}));
         assert!(install_antigravity_hook_into_settings(&mut settings, false).unwrap());
         assert!(settings.get("dcg").is_none());
         assert_eq!(settings["audit"], audit_group);
-        let handlers = settings["team"]["PreToolUse"][0]["hooks"].as_array().unwrap();
+        let handlers = settings["team"]["PreToolUse"][0]["hooks"]
+            .as_array()
+            .unwrap();
         let guard = antigravity_dcg_hook().unwrap();
         assert!(hook_has_dcg_identity(&handlers[0], &guard));
         assert_eq!(handlers[0]["timeout"], 9);
