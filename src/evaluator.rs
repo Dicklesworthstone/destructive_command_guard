@@ -35440,7 +35440,7 @@ fn parent_shell_binding_scopes_from_ast<D: Doc>(
             range.end = node
                 .field_children("value")
                 .last()
-                .map_or(variable.range().end, |value| value.range().end);
+                .map_or_else(|| variable.range().end, |value| value.range().end);
             scopes.for_headers.insert((range.start, range.end));
         }
         if let Some(scope) = ast_parent_shell_binding_scope(node) {
@@ -59393,7 +59393,7 @@ mod tests {
                 format!("{unparsable}; git reset --hard"),
                 format!("git reset --hard && {unparsable}"),
                 format!("{unparsable}; rm -rf ~/"),
-                format!("echo \"$(git reset --hard)\" | python3 -c 'print(\"`\")'"),
+                "echo \"$(git reset --hard)\" | python3 -c 'print(\"`\")'".to_string(),
             ] {
                 let result = evaluate(&command, &waived, dialect);
                 assert!(result.is_denied(), "{command:?} / {dialect:?}: {result:?}");
