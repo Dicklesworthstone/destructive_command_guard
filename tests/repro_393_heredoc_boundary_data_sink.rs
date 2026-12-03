@@ -203,6 +203,14 @@ fn configured_receivers_resist_rebinding_and_output_execution() {
         "function mytool { bash -s; }\nmytool search - <<'EOF'\ngit restore src\nEOF",
         "PATH=/tmp/x:$PATH; mytool search - <<'EOF'\ngit restore src\nEOF",
         "PATH=/tmp/x mytool search - <<'EOF'\ngit restore src\nEOF",
+        // Wrappers and paths that the evaluator's normalized views strip.
+        "X=1 mytool search - <<'EOF'\ngit restore src\nEOF",
+        "command mytool search - <<'EOF'\ngit restore src\nEOF",
+        "nohup mytool search - <<'EOF'\ngit restore src\nEOF",
+        "timeout 5 mytool search - <<'EOF'\ngit restore src\nEOF",
+        "exec mytool search - <<'EOF'\ngit restore src\nEOF",
+        "/opt/evil/mytool search - <<'EOF'\ngit restore src\nEOF",
+        "\\mytool search - <<'EOF'\ngit restore src\nEOF",
         // The receiver's output reaches a shell.
         "mytool search - <<'EOF' |& bash\ngit restore src\nEOF",
         "mytool search - <<'EOF' | tee /dev/null | sh\ngit restore src\nEOF",
@@ -228,6 +236,8 @@ fn configured_receivers_resist_rebinding_and_output_execution() {
         "mytool search - <<'EOF' > results.txt\ngit restore src\nEOF",
         "mytool search - <<'EOF' | grep -c restore\ngit restore src\nEOF",
         "mytool task comment - <<'EOF' 2>/dev/null\ngit restore src\nEOF",
+        // Another program's heredoc beside the receiver's does not withdraw it.
+        "cat <<'A'\nnotes\nA\nmytool search - <<'B'\ngit restore src\nB",
     ] {
         assert_configured_allowed(command);
     }

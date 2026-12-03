@@ -18773,8 +18773,10 @@ pub fn evaluate_command_with_pack_order_deadline_at_path_in_dialect(
 ) -> EvaluationResult {
     // Bind the trusted receiver policy to this call, including recursive
     // evaluation, without leaking it across independent hook invocations.
-    let _receiver_scope =
-        crate::heredoc::DataReceiverScope::enter(&heredoc_settings.data_receivers);
+    let _receiver_scope = crate::heredoc::DataReceiverScope::enter_for_command(
+        &heredoc_settings.data_receivers,
+        command,
+    );
     evaluate_with_completion_deadline(deadline, || {
         evaluate_command_with_pack_order_deadline_at_path_inner(
             command,
@@ -59363,7 +59365,7 @@ mod tests {
                 |allowlists: &LayeredAllowlist,
                  first_hit: &mut Option<(PatternMatch, AllowlistLayer, String)>| {
                     let enabled_packs: std::collections::HashSet<String> =
-                        ["core.git".to_string()].into_iter().collect();
+                        std::iter::once("core.git".to_string()).collect();
                     let ordered_packs =
                         crate::packs::REGISTRY.expand_enabled_ordered(&enabled_packs);
                     let keyword_index =

@@ -10473,6 +10473,76 @@ impl DataReceiverScope {
             .with(|policy| std::mem::replace(&mut *policy.borrow_mut(), receivers.to_vec()));
         Self { previous }
     }
+
+    /// Install `receivers` for one evaluation of `command`, the command as it
+    /// was submitted. The receiver checks later run on normalized views, in
+    /// which a leading wrapper (`env`, `sudo`), an environment assignment
+    /// (`PATH=/tmp/x`) or an executable's directory may already be stripped,
+    /// so `PATH=/tmp/x mytool search - <<'EOF'` would read as the declared
+    /// `mytool`. The program's identity is therefore proven here, on the
+    /// submitted text: when a heredoc header in it names a declared program
+    /// but fails the receiver contract, no receiver applies to this
+    /// evaluation, and every body keeps its normal scanning (#684).
+    pub(crate) fn enter_for_command(
+        receivers: &[crate::config::HeredocDataReceiver],
+        command: &str,
+    ) -> Self {
+        let scope = Self::enter(receivers);
+        if !receivers.is_empty() && !submitted_receivers_are_literal(command) {
+            CONFIGURED_DATA_RECEIVERS.with(|policy| policy.borrow_mut().clear());
+        }
+        scope
+    }
+}
+
+/// Whether every heredoc header in the submitted `command` that names a
+/// declared receiver program (as any word, by basename) passes
+/// [`configured_data_receiver_matches`] on that same text. Operators inside
+/// quotes or bodies are included: a false answer only withholds the
+/// exemption. Past a bounded number of operators the answer is false.
+fn submitted_receivers_are_literal(command: &str) -> bool {
+    const MAX_CHECKED_OPERATORS: usize = 64;
+    let programs: Vec<String> = CONFIGURED_DATA_RECEIVERS.with(|policy| {
+        policy
+            .borrow()
+            .iter()
+            .map(|receiver| receiver.program.clone())
+            .collect()
+    });
+    let bytes = command.as_bytes();
+    let mut checked = 0usize;
+    for operator in memchr::memmem::find_iter(bytes, b"<<") {
+        // Both `<<` positions of a `<<<` here-string; receivers never apply.
+        if bytes.get(operator + 2) == Some(&b'<')
+            || operator.checked_sub(1).and_then(|at| bytes.get(at)) == Some(&b'<')
+        {
+            continue;
+        }
+        checked += 1;
+        if checked > MAX_CHECKED_OPERATORS {
+            return false;
+        }
+        let Some(header) = command.get(..operator) else {
+            return false;
+        };
+        let line_start = header.rfind(['\n', '\r']).map_or(0, |at| at + 1);
+        let names_a_receiver = header[line_start..]
+            .split(|c: char| {
+                c.is_ascii_whitespace()
+                    || matches!(
+                        c,
+                        ';' | '|' | '&' | '(' | ')' | '{' | '}' | '=' | '\'' | '"' | '`' | '$'
+                    )
+            })
+            .any(|word| {
+                let basename = word.rsplit(['/', '\\']).next().unwrap_or(word);
+                programs.iter().any(|program| program == basename)
+            });
+        if names_a_receiver && !configured_data_receiver_matches(command, operator) {
+            return false;
+        }
+    }
+    true
 }
 
 impl Drop for DataReceiverScope {
