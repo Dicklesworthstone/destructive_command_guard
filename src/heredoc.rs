@@ -25082,7 +25082,10 @@ fi"#;
         );
         // Headers past the bound are reported, not dropped.
         let many: String = (0..17)
-            .map(|n| format!("cat <<'E{n}' |\nx\nE{n}\nwc -l\n"))
+            .map(|n| {
+                let n = n.to_string();
+                ["cat <<'E", &n, "' |\nx\nE", &n, "\nwc -l\n"].concat()
+            })
             .collect();
         let found = heredoc_pipeline_continuation_views(&many);
         assert_eq!(found.views.len(), 16);
