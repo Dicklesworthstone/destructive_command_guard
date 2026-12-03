@@ -15946,10 +15946,21 @@ fn evaluate_command_substitutions(
                     })
                     .collect(),
                 Err(_) => {
-                    return Some(EvaluationResult::denied_by_embedded_sink(
+                    // #661: these denials name a rule and tell the operator to
+                    // allowlist it, so an allowlist entry for the rule must
+                    // work, as it does for the other unverified sinks. A
+                    // waived parse failure yields no substitution bodies; the
+                    // rest of the command is still evaluated.
+                    if let Some(denial) = launcher_unverified_denial(
                         POSIX_SUBSTITUTION_UNVERIFIED_RULE,
                         "POSIX command substitution could not be parsed without shell-grammar recovery",
-                    ));
+                        allowlists,
+                        project_path,
+                        first_allowlist_hit,
+                    ) {
+                        return Some(denial);
+                    }
+                    Vec::new()
                 }
             }
         }
@@ -15957,20 +15968,32 @@ fn evaluate_command_substitutions(
             let executable_bodies = match collect_powershell_substitution_bodies(command) {
                 Ok(bodies) => bodies,
                 Err(()) => {
-                    return Some(EvaluationResult::denied_by_embedded_sink(
+                    if let Some(denial) = launcher_unverified_denial(
                         POWERSHELL_SUBSTITUTION_UNVERIFIED_RULE,
                         "PowerShell substitution contains comment syntax that dcg cannot statically disambiguate",
-                    ));
+                        allowlists,
+                        project_path,
+                        first_allowlist_hit,
+                    ) {
+                        return Some(denial);
+                    }
+                    Vec::new()
                 }
             };
             let verbatim_value_bodies =
                 match collect_powershell_verbatim_here_string_substitution_bodies(command) {
                     Ok(bodies) => bodies,
                     Err(()) => {
-                        return Some(EvaluationResult::denied_by_embedded_sink(
+                        if let Some(denial) = launcher_unverified_denial(
                             POWERSHELL_SUBSTITUTION_UNVERIFIED_RULE,
                             "PowerShell verbatim here-string contains syntax that dcg cannot statically disambiguate",
-                        ));
+                            allowlists,
+                            project_path,
+                            first_allowlist_hit,
+                        ) {
+                            return Some(denial);
+                        }
+                        Vec::new()
                     }
                 };
             executable_bodies
@@ -15995,10 +16018,16 @@ fn evaluate_command_substitutions(
             ) {
                 Ok(substitutions) => substitutions,
                 Err(_) => {
-                    return Some(EvaluationResult::denied_by_embedded_sink(
+                    if let Some(denial) = launcher_unverified_denial(
                         POSIX_SUBSTITUTION_UNVERIFIED_RULE,
                         "ambiguous command substitution could not be parsed as POSIX shell syntax",
-                    ));
+                        allowlists,
+                        project_path,
+                        first_allowlist_hit,
+                    ) {
+                        return Some(denial);
+                    }
+                    Vec::new()
                 }
             };
             // #649: the secondary PowerShell `$()` view of a POSIX `$((...))`
@@ -16014,10 +16043,16 @@ fn evaluate_command_substitutions(
             ) {
                 Ok(bodies) => bodies,
                 Err(()) => {
-                    return Some(EvaluationResult::denied_by_embedded_sink(
+                    if let Some(denial) = launcher_unverified_denial(
                         POWERSHELL_SUBSTITUTION_UNVERIFIED_RULE,
                         "PowerShell substitution contains comment syntax that dcg cannot statically disambiguate",
-                    ));
+                        allowlists,
+                        project_path,
+                        first_allowlist_hit,
+                    ) {
+                        return Some(denial);
+                    }
+                    Vec::new()
                 }
             };
             let mut substitutions: Vec<_> = posix_substitutions
@@ -59284,6 +59319,84 @@ mod tests {
                 "near-miss source idiom must stay denied: {command:?}: {:?}",
                 result.pattern_info
             );
+        }
+    }
+
+    /// #661: `heredoc.posix:substitution-unverified` denials say "allow this
+    /// rule with `dcg allowlist add …`", so that allowlist entry must work.
+    /// Waiving the parse failure must not waive anything else in the command.
+    #[test]
+    fn substitution_unverified_honors_its_rule_allowlist_issue_661() {
+        fn evaluate(
+            command: &str,
+            allowlists: &LayeredAllowlist,
+            dialect: ShellDialect,
+        ) -> EvaluationResult {
+            let pack_ids = ["core.git", "core.filesystem"];
+            let enabled_packs: std::collections::HashSet<String> =
+                pack_ids.iter().map(|id| (*id).to_string()).collect();
+            let ordered_packs = crate::packs::REGISTRY.expand_enabled_ordered(&enabled_packs);
+            let keyword_index = crate::packs::REGISTRY.build_enabled_keyword_index(&ordered_packs);
+            let enabled_keywords = crate::packs::REGISTRY.collect_enabled_keywords(&enabled_packs);
+            let compiled = default_compiled_overrides();
+            let mut config = default_config();
+            config.heredoc.timeout_ms = Some(5_000);
+            let heredoc_settings = config.heredoc_settings();
+            evaluate_command_with_pack_order_deadline_at_path_in_dialect(
+                command,
+                enabled_keywords.as_slice(),
+                ordered_packs.as_slice(),
+                keyword_index.as_ref(),
+                &compiled,
+                allowlists,
+                &heredoc_settings,
+                None,
+                None,
+                None,
+                dialect,
+            )
+        }
+
+        let unparsable = "printf x | python3 -c 'print(\"`\")'";
+        let waived =
+            project_allowlists_for_rule("heredoc.posix:substitution-unverified", "reviewed");
+        let unrelated = project_allowlists_for_rule("heredoc.posix:eval-dynamic", "reviewed");
+        for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+            let result = evaluate(unparsable, &default_allowlists(), dialect);
+            assert!(result.is_denied(), "{dialect:?}: {result:?}");
+            let info = result.pattern_info.expect("the denial names its rule");
+            assert_eq!(info.pack_id.as_deref(), Some("heredoc.posix"), "{dialect:?}");
+            assert_eq!(
+                info.pattern_name.as_deref(),
+                Some("substitution-unverified"),
+                "{dialect:?}"
+            );
+
+            let result = evaluate(unparsable, &unrelated, dialect);
+            assert!(result.is_denied(), "another rule's entry: {dialect:?}: {result:?}");
+
+            let result = evaluate(unparsable, &waived, dialect);
+            assert!(result.is_allowed(), "{dialect:?}: {result:?}");
+            let allowed_by = result
+                .allowlist_override
+                .as_ref()
+                .expect("the allow is attributed to the allowlist entry");
+            assert_eq!(
+                allowed_by.matched.pattern_name.as_deref(),
+                Some("substitution-unverified"),
+                "{dialect:?}"
+            );
+
+            // The waiver covers the unparsable substitution only.
+            for command in [
+                format!("{unparsable}; git reset --hard"),
+                format!("git reset --hard && {unparsable}"),
+                format!("{unparsable}; rm -rf ~/"),
+                format!("echo \"$(git reset --hard)\" | python3 -c 'print(\"`\")'"),
+            ] {
+                let result = evaluate(&command, &waived, dialect);
+                assert!(result.is_denied(), "{command:?} / {dialect:?}: {result:?}");
+            }
         }
     }
 
