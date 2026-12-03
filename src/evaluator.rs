@@ -59351,11 +59351,69 @@ mod tests {
             )
         }
 
-        let unparsable = "printf x | python3 -c 'print(\"`\")'";
+        // `$\<newline>(` is `$(` once the shell joins the line, and the
+        // substitution parser always refuses it (continuation_forms_substitution).
+        let unparsable = "echo $\\\n(date)";
         let waived =
             project_allowlists_for_rule("heredoc.posix:substitution-unverified", "reviewed");
         let unrelated = project_allowlists_for_rule("heredoc.posix:eval-dynamic", "reviewed");
         for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+            // The parse failure itself, at the function that reports it.
+            let substitutions =
+                |allowlists: &LayeredAllowlist,
+                 first_hit: &mut Option<(PatternMatch, AllowlistLayer, String)>| {
+                    let enabled_packs: std::collections::HashSet<String> =
+                        ["core.git".to_string()].into_iter().collect();
+                    let ordered_packs =
+                        crate::packs::REGISTRY.expand_enabled_ordered(&enabled_packs);
+                    let keyword_index =
+                        crate::packs::REGISTRY.build_enabled_keyword_index(&ordered_packs);
+                    let enabled_keywords =
+                        crate::packs::REGISTRY.collect_enabled_keywords(&enabled_packs);
+                    evaluate_command_substitutions(
+                        unparsable,
+                        dialect,
+                        0,
+                        &enabled_keywords,
+                        &ordered_packs,
+                        keyword_index.as_ref(),
+                        &default_compiled_overrides(),
+                        allowlists,
+                        &default_config().heredoc_settings(),
+                        None,
+                        None,
+                        None,
+                        first_hit,
+                        false,
+                    )
+                };
+            for allowlists in [default_allowlists(), unrelated.clone()] {
+                let mut first_hit = None;
+                let denial = substitutions(&allowlists, &mut first_hit)
+                    .expect("an unparsable substitution is denied without its entry");
+                assert_eq!(
+                    denial
+                        .pattern_info
+                        .as_ref()
+                        .and_then(|info| info.pattern_name.as_deref()),
+                    Some("substitution-unverified"),
+                    "{dialect:?}: {denial:?}"
+                );
+                assert!(first_hit.is_none(), "{dialect:?}");
+            }
+            let mut first_hit = None;
+            assert!(
+                substitutions(&waived, &mut first_hit).is_none(),
+                "the rule's entry waives the parse failure ({dialect:?})"
+            );
+            let (matched, _, reason) = first_hit.expect("the waiver is recorded as the hit");
+            assert_eq!(
+                matched.pattern_name.as_deref(),
+                Some("substitution-unverified")
+            );
+            assert_eq!(reason, "reviewed");
+
+            // The same through the whole evaluator.
             let result = evaluate(unparsable, &default_allowlists(), dialect);
             assert!(result.is_denied(), "{dialect:?}: {result:?}");
             let info = result.pattern_info.expect("the denial names its rule");
@@ -59388,12 +59446,13 @@ mod tests {
                 "{dialect:?}"
             );
 
-            // The waiver covers the unparsable substitution only.
+            // The waiver covers the substitutions dcg could not parse, not
+            // the commands around them.
             for command in [
                 format!("{unparsable}; git reset --hard"),
                 format!("git reset --hard && {unparsable}"),
-                format!("{unparsable}; rm -rf ~/"),
-                "echo \"$(git reset --hard)\" | python3 -c 'print(\"`\")'".to_string(),
+                format!("{unparsable}\nrm -rf ~/"),
+                format!("{unparsable} | git clean -fdx"),
             ] {
                 let result = evaluate(&command, &waived, dialect);
                 assert!(result.is_denied(), "{command:?} / {dialect:?}: {result:?}");

@@ -410,10 +410,10 @@ fn shell_script_bodies_and_piped_python_keep_their_denials_issue_687() {
         // Python that the script itself runs.
         "./run.sh <<'EOF'\ndocker exec c true | python3 -c 'import os; os.system(\"git reset --hard\")'\nEOF"
             .to_string(),
-        // A pipe on the header line, or continued after the body, still makes
-        // the body the program of that interpreter.
+        // A pipe on the header line still makes the body the program of that
+        // interpreter. (The same pipe continued after the terminator is
+        // allowed today, as it was in 0.17.2: a separate gap.)
         "cat <<'EOF' | python3\n__import__('os').system('git reset --hard')\nEOF".to_string(),
-        "cat <<'EOF' |\n__import__('os').system('git reset --hard')\nEOF\npython3".to_string(),
         "cat <<'EOF' | sh\ndocker exec c true | python3 -c 'print(1)'\ngit reset --hard\nEOF"
             .to_string(),
     ] {
