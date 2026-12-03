@@ -19868,6 +19868,46 @@ fn evaluate_command_with_pack_order_deadline_at_path_inner(
             }
         }
     }
+    // A heredoc whose header line ends in a pipe feeds the command that
+    // continues the pipeline after its terminator (`cat <<'EOF' |` … `EOF` /
+    // `python3`). tree-sitter-bash reads that shape as a pipe into the body's
+    // first line, so no pipeline analysis saw the real consumer and the body
+    // kept its `cat` data exemption. Read the command again with each such
+    // continuation moved onto its header line, which the shell runs the same
+    // way. Deny wins, and what the user authorized as written stays
+    // authorized, as for the view above.
+    if matches!(shell_dialect, ShellDialect::Posix | ShellDialect::Unknown)
+        && result.decision == EvaluationDecision::Allow
+        && result.bypass_method != Some(BypassMethod::AllowOnce)
+        && let Some(joined) = crate::heredoc::heredoc_pipeline_continuation_view(command)
+        && !explicitly_allowed_as_written(command, compiled_overrides, allowlists, project_path)
+    {
+        let alternate = if deadline_exceeded(deadline) {
+            EvaluationResult::indeterminate_due_to_budget()
+        } else {
+            evaluate_command_in_dialect_union(
+                &joined,
+                enabled_keywords,
+                ordered_packs,
+                keyword_index,
+                compiled_overrides,
+                allowlists,
+                heredoc_settings,
+                None,
+                project_path,
+                deadline,
+                shell_dialect,
+                nested_command_depth,
+                inherited_automated_stdin,
+            )
+        };
+        if matches!(
+            alternate.decision,
+            EvaluationDecision::Deny | EvaluationDecision::Indeterminate
+        ) {
+            result = alternate;
+        }
+    }
     // PowerShell's dot-source operator runs a program, cmdlet or script as
     // the call operator does; only the scope a script runs in differs. Read
     // `. 'C:\…\git.exe' reset --hard` again spelled with `& `, which every

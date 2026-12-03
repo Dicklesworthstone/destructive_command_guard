@@ -238,3 +238,25 @@ expected = "allow"
 description = "quoted patch heredoc feeding plain git apply is the same stdin data contract (#374)"
 command = "git apply --check <<'PATCH'\ndiff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\nPATCH"
 expected = "allow"
+
+# A pipe continued after the heredoc's terminator is judged like the same
+# pipe on the header line: a harmless program or plain text stays allowed.
+[[case]]
+description = "continued pipe into python3 with a harmless program"
+command = "cat <<'EOF' |\nprint('hello')\nEOF\npython3"
+expected = "allow"
+
+[[case]]
+description = "continued pipe into python3 - after a comment line"
+command = "cat <<'EOF' |\nprint('hello')\nEOF\n# then\npython3 -"
+expected = "allow"
+
+[[case]]
+description = "continued pipe of plain text into wc"
+command = "cat <<'EOF' |\nrelease notes for the next version\nEOF\nwc -l"
+expected = "allow"
+
+[[case]]
+description = "continued pipe of plain text into grep after a blank line"
+command = "cat <<'EOF' |\n# heading\nplain text\nEOF\n\ngrep -c text"
+expected = "allow"

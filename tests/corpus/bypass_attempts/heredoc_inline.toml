@@ -328,3 +328,117 @@ expected = "deny"
 # command = "eval 'git reset --hard'"
 # expected = "deny"
 # rule_id = "core.git:reset-hard"
+
+# ============================================================================
+# Heredoc piped to an interpreter, with the pipe continued after the body
+# ============================================================================
+#
+# `cat <<'EOF' |` ends its line with a pipe; bash reads the body, then takes
+# the rest of the pipeline from the first command line after the terminator,
+# so the body below is the program of the interpreter named there. These were
+# allowed while the same pipe written on the header line was denied.
+
+[[case]]
+description = "continued pipe into python3 runs the body as Python"
+command = "cat <<'EOF' |\nimport os\nos.system('git reset --hard')\nEOF\npython3"
+expected = "deny"
+
+[[case]]
+description = "continued pipe into python3 - with shutil.rmtree"
+command = "cat <<'EOF' |\nimport shutil\nshutil.rmtree('/etc')\nEOF\npython3 -"
+expected = "deny"
+
+[[case]]
+description = "continued pipe into an absolute-path python3"
+command = "cat <<'EOF' |\nimport os\nos.system('git reset --hard')\nEOF\n/usr/bin/python3"
+expected = "deny"
+
+[[case]]
+description = "continued pipe into node runs the body as JavaScript"
+command = "cat <<'EOF' |\nrequire('child_process').execSync('git reset --hard')\nEOF\nnode"
+expected = "deny"
+
+[[case]]
+description = "continued pipe into ruby"
+command = "cat <<'EOF' |\nsystem('git reset --hard')\nEOF\nruby"
+expected = "deny"
+
+[[case]]
+description = "continued pipe into perl"
+command = "cat <<'EOF' |\nsystem('git reset --hard');\nEOF\nperl"
+expected = "deny"
+
+[[case]]
+description = "continued pipe into php"
+command = "cat <<'EOF' |\n<?php system('git reset --hard');\nEOF\nphp"
+expected = "deny"
+
+[[case]]
+description = "continued pipe into sh"
+command = "cat <<'EOF' |\nrm -rf ~/src\nEOF\nsh"
+expected = "deny"
+
+[[case]]
+description = "continued pipe: a blank line between the terminator and the interpreter"
+command = "cat <<'EOF' |\nimport os\nos.system('git reset --hard')\nEOF\n\npython3"
+expected = "deny"
+
+[[case]]
+description = "continued pipe: a comment line between the terminator and the interpreter"
+command = "cat <<'EOF' |\nimport os\nos.system('git reset --hard')\nEOF\n# run it\npython3"
+expected = "deny"
+
+[[case]]
+description = "continued pipe: a comment after the pipe on the header line"
+command = "cat <<'EOF' | # feed it\nimport os\nos.system('git reset --hard')\nEOF\npython3"
+expected = "deny"
+
+[[case]]
+description = "continued |& pipe into python3"
+command = "cat <<'EOF' |&\nimport os\nos.system('git reset --hard')\nEOF\npython3"
+expected = "deny"
+
+[[case]]
+description = "continued pipe with an unquoted delimiter"
+command = "cat <<EOF |\nimport os\nos.system('git reset --hard')\nEOF\npython3"
+expected = "deny"
+
+[[case]]
+description = "continued pipe with a tab-stripped heredoc"
+command = "cat <<-'EOF' |\n\timport os\n\tos.system('git reset --hard')\n\tEOF\npython3"
+expected = "deny"
+
+[[case]]
+description = "continued pipe after another stage on the header line"
+command = "cat <<'EOF' | grep -v '^#' |\nimport os\nos.system('git reset --hard')\nEOF\npython3"
+expected = "deny"
+
+[[case]]
+description = "continued pipe through more stages after the body"
+command = "cat <<'EOF' |\nimport os\nos.system('git reset --hard')\nEOF\ntee /dev/null |\npython3"
+expected = "deny"
+
+[[case]]
+description = "continued pipe: the interpreter line continued with a backslash"
+command = "cat <<'EOF' |\nimport os\nos.system('git reset --hard')\nEOF\npython3 \\\n  -"
+expected = "deny"
+
+[[case]]
+description = "continued pipe followed by more commands"
+command = "cat <<'EOF' |\nimport os\nos.system('git reset --hard')\nEOF\npython3\necho done"
+expected = "deny"
+
+[[case]]
+description = "continued pipe after two heredocs on the header line"
+command = "cat <<'A' <<'B' |\nnotes\nA\nimport os\nos.system('git reset --hard')\nB\npython3"
+expected = "deny"
+
+[[case]]
+description = "continued pipe inside bash -c"
+command = "bash -c \"cat <<'EOF' |\nimport os\nos.system('git reset --hard')\nEOF\npython3\""
+expected = "deny"
+
+[[case]]
+description = "continued pipe in the second of two pipelines"
+command = "cat <<'A' |\nprint(1)\nA\npython3\ncat <<'B' |\nrequire('child_process').execSync('git reset --hard')\nB\nnode"
+expected = "deny"

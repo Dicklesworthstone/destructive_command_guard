@@ -13930,6 +13930,192 @@ fn mask_non_executing_heredocs_with_policy(
     }
 }
 
+/// Where a line hands its pipeline on to a later line: the index just past a
+/// trailing `|` or `|&`, which blanks and a comment may follow
+/// (`cat <<'EOF' | # feed`). The first such operator on the line counts, so a
+/// `|` inside that comment does not. `||` is a list operator, not a pipe.
+fn trailing_pipe_end(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    memchr::memchr_iter(b'|', bytes).find_map(|pipe| {
+        if pipe.checked_sub(1).and_then(|at| bytes.get(at)) == Some(&b'|')
+            || bytes.get(pipe + 1) == Some(&b'|')
+        {
+            return None;
+        }
+        let end = if bytes.get(pipe + 1) == Some(&b'&') {
+            pipe + 2
+        } else {
+            pipe + 1
+        };
+        let rest = line[end..].trim_start_matches([' ', '\t']);
+        let rest = rest.trim_end_matches([' ', '\t', '\r']);
+        (rest.is_empty() || rest.starts_with('#')).then_some(end)
+    })
+}
+
+/// The command that continues a pipeline after a heredoc terminator ending at
+/// `from`: the first line after the terminator's own that is neither blank
+/// nor a comment, joined with the lines it continues onto through its own
+/// trailing pipe (blank and comment lines skipped again) or backslash. Returns
+/// that text on one line and the index where its last line ends.
+fn continued_pipeline_consumer(command: &str, from: usize) -> Option<(String, usize)> {
+    const MAX_CONSUMER_LINES: usize = 16;
+    let mut offset = from + command.get(from..)?.find('\n')? + 1;
+    let mut consumer = String::new();
+    let mut lines = 0usize;
+    let mut skip_blank = true;
+    while offset <= command.len() {
+        let line_end = command[offset..]
+            .find('\n')
+            .map_or(command.len(), |at| offset + at);
+        let line = command[offset..line_end].trim_end_matches('\r');
+        let trimmed = line.trim();
+        if skip_blank && (trimmed.is_empty() || trimmed.starts_with('#')) {
+            offset = line_end + 1;
+            continue;
+        }
+        lines += 1;
+        if lines > MAX_CONSUMER_LINES || trimmed.is_empty() {
+            return None;
+        }
+        if let Some(joined) = line.strip_suffix('\\') {
+            consumer.push_str(joined);
+            skip_blank = false;
+            offset = line_end + 1;
+            continue;
+        }
+        if let Some(pipe_end) = trailing_pipe_end(line) {
+            consumer.push_str(&line[..pipe_end]);
+            consumer.push(' ');
+            skip_blank = true;
+            offset = line_end + 1;
+            continue;
+        }
+        consumer.push_str(line);
+        return Some((consumer, line_end));
+    }
+    None
+}
+
+/// A heredoc whose header line ends in a pipe (`cat <<'EOF' |`) feeds the
+/// command that continues the pipeline after its body. bash reads the body
+/// when the header line ends, then the rest of the pipeline from the first
+/// command line after the terminator (blank and comment lines between are
+/// skipped), so `cat <<'EOF' |` … `EOF` / `python3` runs the body as Python.
+/// tree-sitter-bash reads that shape as a pipe into the body's first line, so
+/// no pipeline analysis saw the real consumer and the body kept the data
+/// exemption of its `cat`.
+///
+/// Returns the command with each such continuation moved onto its header
+/// line (`cat <<'EOF' | python3` … `EOF`), which the shell runs the same way
+/// and the existing analysis judges, or `None` when there is none. A header
+/// line with several heredocs takes the continuation after its last body.
+/// The view drops only the skipped blank and comment lines and the comment
+/// after the header's pipe; the evaluator reads it in addition to the
+/// command itself, so it can only add a denial.
+pub(crate) fn heredoc_pipeline_continuation_view(command: &str) -> Option<String> {
+    const MAX_CONTINUATIONS: usize = 8;
+    if !command.contains("<<")
+        || !command.contains('|')
+        || command.len() > MAX_SUBSTITUTION_SOURCE_BYTES
+    {
+        return None;
+    }
+    let mut view: Option<String> = None;
+    for _ in 0..MAX_CONTINUATIONS {
+        let current = view.as_deref().unwrap_or(command);
+        let Some(next) = join_first_heredoc_pipeline_continuation(current) else {
+            break;
+        };
+        view = Some(next);
+    }
+    view
+}
+
+fn join_first_heredoc_pipeline_continuation(command: &str) -> Option<String> {
+    let limits = ExtractionLimits::default();
+    let start_time = Instant::now();
+    let timeout = Duration::from_secs(1);
+    let bytes = command.as_bytes();
+    let operators: Vec<(usize, usize, HeredocType, String, bool)> =
+        heredoc_operator_captures(command)
+            .filter_map(|cap| {
+                let full = cap.get(0)?;
+                // Both `<<` positions of a `<<<` here-string.
+                if full.start().checked_sub(1).and_then(|at| bytes.get(at)) == Some(&b'<') {
+                    return None;
+                }
+                if bytes.get(full.end()).is_some_and(|byte| {
+                    !byte.is_ascii_whitespace()
+                        && !matches!(byte, b';' | b'&' | b'|' | b')' | b'<' | b'>')
+                }) {
+                    return None;
+                }
+                let word = cap.get(2)?.as_str();
+                let words = shell_words::split(word).ok()?;
+                let [delimiter] = words.as_slice() else {
+                    return None;
+                };
+                let heredoc_type = match cap.get(1).map(|m| m.as_str()) {
+                    Some("-") => HeredocType::TabStripped,
+                    Some("~") => HeredocType::IndentStripped,
+                    _ => HeredocType::Standard,
+                };
+                let quoted = word.contains(['\'', '"', '\\']);
+                Some((
+                    full.start(),
+                    full.end(),
+                    heredoc_type,
+                    delimiter.clone(),
+                    quoted,
+                ))
+            })
+            .collect();
+    let mut index = 0;
+    while index < operators.len() {
+        let (start, end, ..) = operators[index];
+        let line_start = command[..start].rfind('\n').map_or(0, |at| at + 1);
+        let header_end = end + command[end..].find('\n')?;
+        let on_line = operators[index..]
+            .iter()
+            .take_while(|operator| operator.0 < header_end)
+            .count();
+        let group = &operators[index..index + on_line];
+        index += on_line;
+        let Some(pipe_end) = trailing_pipe_end(&command[line_start..header_end]) else {
+            continue;
+        };
+        if line_start + pipe_end < end {
+            // The pipe precedes the heredoc (`x | cat <<'EOF'`).
+            continue;
+        }
+        let mut cursor = header_end;
+        for (_, _, heredoc_type, delimiter, quoted) in group {
+            let (_, terminator_end, _, _) = extract_heredoc_body(
+                command,
+                cursor,
+                delimiter,
+                *heredoc_type,
+                !*quoted,
+                &limits,
+                start_time,
+                timeout,
+            )
+            .ok()?;
+            cursor = terminator_end;
+        }
+        let (consumer, consumer_end) = continued_pipeline_consumer(command, cursor)?;
+        let mut view = String::with_capacity(command.len() + 1);
+        view.push_str(&command[..line_start + pipe_end]);
+        view.push(' ');
+        view.push_str(consumer.trim_start());
+        view.push_str(&command[header_end..cursor]);
+        view.push_str(&command[consumer_end..]);
+        return Some(view);
+    }
+    None
+}
+
 /// The bodies of data-sink heredocs (`cat`, `tee`, `grep`, … — targets the
 /// masks treat as data) whose command's output reaches a program that may
 /// run it: `cat <<'EOF' | ssh host`, `cat <<EOF 2>&1 | sh`, `(cat <<'EOF') |
@@ -24785,6 +24971,85 @@ fi"#;
                 python,
                 "{command:?} -> {:?}",
                 body.language
+            );
+        }
+    }
+
+    /// A pipeline continued after a heredoc's terminator is moved onto the
+    /// heredoc's header line, the form the shell runs identically.
+    #[test]
+    fn heredoc_pipeline_continuation_moves_onto_the_header_line() {
+        for (command, view) in [
+            (
+                "cat <<'EOF' |\nprint(1)\nEOF\npython3",
+                "cat <<'EOF' | python3\nprint(1)\nEOF",
+            ),
+            (
+                "cat <<'EOF' |\nx\nEOF\n\n# run it\n  python3 -\necho done",
+                "cat <<'EOF' | python3 -\nx\nEOF\necho done",
+            ),
+            (
+                "cat <<'EOF' | # feed | it\nx\nEOF\npython3",
+                "cat <<'EOF' | python3\nx\nEOF",
+            ),
+            (
+                "cat <<'EOF' |&\nx\nEOF\nnode",
+                "cat <<'EOF' |& node\nx\nEOF",
+            ),
+            (
+                "cat <<'EOF' | grep -v '^#' |\nx\nEOF\nruby",
+                "cat <<'EOF' | grep -v '^#' | ruby\nx\nEOF",
+            ),
+            (
+                "cat <<'EOF' |\nx\nEOF\ntee /dev/null |\n\n# then\npython3",
+                "cat <<'EOF' | tee /dev/null | python3\nx\nEOF",
+            ),
+            (
+                "cat <<'EOF' |\nx\nEOF\npython3 \\\n-",
+                "cat <<'EOF' | python3 -\nx\nEOF",
+            ),
+            (
+                "cat <<'A' <<'B' |\na\nA\nb\nB\nperl",
+                "cat <<'A' <<'B' | perl\na\nA\nb\nB",
+            ),
+            (
+                "cat <<-'EOF' |\n\tx\n\tEOF\nphp",
+                "cat <<-'EOF' | php\n\tx\n\tEOF",
+            ),
+            ("cat <<EOF |\n$x\nEOF\nsh", "cat <<EOF | sh\n$x\nEOF"),
+            (
+                "cat <<'A' |\na\nA\nperl\ncat <<'B' |\nb\nB\nnode",
+                "cat <<'A' | perl\na\nA\ncat <<'B' | node\nb\nB",
+            ),
+            (
+                "cat <<'EOF' |\r\nx\r\nEOF\r\npython3\r\n",
+                "cat <<'EOF' | python3\nx\r\nEOF\n",
+            ),
+        ] {
+            assert_eq!(
+                heredoc_pipeline_continuation_view(command).as_deref(),
+                Some(view),
+                "{command:?}"
+            );
+        }
+        for command in [
+            // Already on the header line, or no pipe at all.
+            "cat <<'EOF' | python3\nx\nEOF",
+            "cat <<'EOF'\nx\nEOF\npython3",
+            // `||` is a list, and a here-string has no body to move past.
+            "cat <<'EOF' ||\nx\nEOF\necho failed",
+            "cat <<< x |\npython3",
+            // Nothing continues the pipeline, or the pipe precedes the heredoc.
+            "cat <<'EOF' |\nx\nEOF",
+            "cat <<'EOF' |\nx\nEOF\n\n# nothing else",
+            "x | cat <<'EOF'\ny\nEOF\npython3",
+            // An unterminated body is not read past.
+            "cat <<'EOF' |\nx\npython3",
+        ] {
+            assert_eq!(
+                heredoc_pipeline_continuation_view(command),
+                None,
+                "{command:?}"
             );
         }
     }

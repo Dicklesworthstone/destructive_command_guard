@@ -411,12 +411,33 @@ fn shell_script_bodies_and_piped_python_keep_their_denials_issue_687() {
         "./run.sh <<'EOF'\ndocker exec c true | python3 -c 'import os; os.system(\"git reset --hard\")'\nEOF"
             .to_string(),
         // A pipe on the header line still makes the body the program of that
-        // interpreter. (The same pipe continued after the terminator is
-        // allowed today, as it was in 0.17.2: a separate gap.)
+        // interpreter.
         "cat <<'EOF' | python3\n__import__('os').system('git reset --hard')\nEOF".to_string(),
         "cat <<'EOF' | sh\ndocker exec c true | python3 -c 'print(1)'\ngit reset --hard\nEOF"
             .to_string(),
     ] {
         assert_decision(&source, "deny");
+    }
+}
+
+/// A heredoc header ending in a pipe hands the body to the command that
+/// continues the pipeline after the terminator. Through the hook and
+/// `dcg test`, that body is the interpreter's program, as when the same pipe
+/// is written on the header line. (Allowed in 0.17.2.)
+#[test]
+fn a_pipeline_continued_after_the_terminator_feeds_the_named_interpreter() {
+    for source in [
+        "cat <<'EOF' |\n__import__('os').system('git reset --hard')\nEOF\npython3",
+        "cat <<'EOF' |\nimport os\nos.system('git reset --hard')\nEOF\n\n# run it\npython3 -",
+        "cat <<'EOF' |\nrequire('child_process').execSync('git reset --hard')\nEOF\nnode",
+        "cat <<'EOF' |\nsystem('git reset --hard')\nEOF\nruby",
+    ] {
+        assert_decision(source, "deny");
+    }
+    for source in [
+        "cat <<'EOF' |\nprint('hello')\nEOF\npython3",
+        "cat <<'EOF' |\nrelease notes\nEOF\nwc -l",
+    ] {
+        assert_decision(source, "allow");
     }
 }
