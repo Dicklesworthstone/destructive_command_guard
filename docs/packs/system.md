@@ -320,7 +320,7 @@ risk_acknowledged = true
 
 **Pack ID:** `system.processes`
 
-Protects shared machines against kills that pick their targets by pattern, parent-tree walk or broadcast: pkill, killall, kill -1, pgrep/lsof/ps-fed kill loops, xargs/find kills, remote pattern kills over ssh, interpreter broadcast kills and launchctl domain bootouts (opt-in)
+Protects shared machines against kills that pick their targets by pattern, parent-tree walk or broadcast: pkill, killall, kill -1, pgrep/lsof/ps-fed kill loops, xargs/find kills, remote pattern kills over ssh, interpreter broadcast kills, launchctl domain bootouts and tmux kill-server/kill-session (opt-in)
 
 ### Keywords
 
@@ -333,6 +333,7 @@ Commands containing these keywords are checked against this pack:
 - `launchctl`
 - `ssh`
 - `psutil`
+- `tmux`
 
 ### Destructive Patterns (Blocked)
 
@@ -350,6 +351,8 @@ These patterns match potentially destructive commands:
 | `ssh-remote-pattern-kill` | The remote command kills processes by pattern on another host. | high |
 | `interpreter-signals-everything` | An inline script signals every process (-1, process group 0 or 1) or kills processes found by a psutil scan. | high |
 | `launchctl-bootout-domain` | Booting out a whole launchd domain stops every app and agent in the user session. | critical |
+| `tmux-kill-server` | tmux kill-server ends every session on the tmux server, with every process in its panes. | critical |
+| `tmux-kill-session` | tmux kill-session ends a whole session (with -a, every other session), with every process in its panes. | high |
 
 ### Allowlist Guidance
 

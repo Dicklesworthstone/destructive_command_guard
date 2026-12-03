@@ -80,6 +80,36 @@ deny	timeout 60 ssh build-4 'for g in $(ps -eo pgid,args | grep k310 | awk "{pri
 deny	launchctl bootout gui/501
 deny	launchctl bootout gui/$UID
 deny	launchctl bootout user/$(id -u)
+# tmux servers and sessions shared by several agents (#686)
+deny	tmux kill-server
+deny	tmux -L work kill-server
+deny	tmux -S /tmp/tmux-test/sock kill-server
+deny	TMUX_TMPDIR=/tmp/private tmux kill-server
+deny	env -u TMUX tmux kill-server
+deny	TMUX= tmux kill-server
+deny	/usr/bin/tmux kill-server
+deny	sudo tmux kill-server
+deny	command tmux kill-server
+deny	tmux kill-ser
+deny	tmux ls \; kill-server
+deny	tmux kill-session -t agents
+deny	tmux kill-session -a
+deny	tmux kill-session
+deny	tmux -L work kill-ses -t scratch
+deny	bash -c 'tmux kill-server'
+deny	ssh build-1 'tmux kill-server'
+deny	cd /tmp && tmux kill-server
+allow	tmux ls
+allow	tmux list-sessions -F '#{session_name}'
+allow	tmux has-session -t agents 2>/dev/null
+allow	tmux new-session -d -s scratch
+allow	tmux kill-pane -t %12
+allow	tmux kill-window -t scratch:1
+allow	tmux capture-pane -p -t %3 | tail -20
+allow	tmux display-message -p '#{pane_id}'
+allow	echo "never run tmux kill-server"
+allow	rg -n 'kill-server|kill-session' docs/
+allow	tmux list-keys | grep kill-server
 # Recorded PIDs and process groups
 allow	kill 12345
 allow	kill -TERM 12345

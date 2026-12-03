@@ -15,6 +15,11 @@
 //!   launchd (PID 1). It walked down from PID 1 and SIGTERMed about 220 user
 //!   processes until the tool call timed out.
 //!
+//! `tmux kill-server` and `tmux kill-session` (#686) are the same hazard one
+//! level up: agents often share one tmux server, several to a session, and
+//! these end every process in every pane they reach. `kill-pane` and
+//! `kill-window` of a target the agent created stay allowed.
+//!
 //! Deliberately not blocked: `kill <literal pid>`, `kill -TERM -- -$PGID` of a
 //! recorded job (agents stop their own process groups this way many times a
 //! day), `kill -0`, `kill -l`, `kill %1`, `kill $!` and `kill "$(cat <pidfile>)"`.
@@ -70,6 +75,7 @@ pub const KEYWORDS: &[&str] = &[
     "launchctl",
     "ssh",
     "psutil",
+    "tmux",
 ];
 
 const RECORDED_PID_SUGGESTIONS: &[PatternSuggestion] = &[
@@ -113,6 +119,17 @@ const LAUNCHCTL_SUGGESTIONS: &[PatternSuggestion] = &[PatternSuggestion::new(
     "Boot out one named service instead of the whole domain",
 )];
 
+const TMUX_SUGGESTIONS: &[PatternSuggestion] = &[
+    PatternSuggestion::new(
+        "tmux kill-pane -t {pane_id}",
+        "Close only a pane you created; print its id with `tmux display -p '#{pane_id}'` when you create it",
+    ),
+    PatternSuggestion::new(
+        "tmux list-sessions",
+        "See which sessions the server hosts, and ask the user before ending one",
+    ),
+];
+
 /// Create the Processes pack.
 #[must_use]
 pub fn create_pack() -> Pack {
@@ -122,8 +139,8 @@ pub fn create_pack() -> Pack {
         description: "Protects shared machines against kills that pick their targets by \
                       pattern, parent-tree walk or broadcast: pkill, killall, kill -1, \
                       pgrep/lsof/ps-fed kill loops, xargs/find kills, remote pattern kills \
-                      over ssh, interpreter broadcast kills and launchctl domain bootouts \
-                      (opt-in)",
+                      over ssh, interpreter broadcast kills, launchctl domain bootouts and \
+                      tmux kill-server/kill-session (opt-in)",
         keywords: KEYWORDS,
         // No regex safe patterns: the recorded-PID exemption is the semantic
         // proof `kill_signals_only_recorded_pids`, which
@@ -294,6 +311,41 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              launchctl bootout gui/$(id -u)/<label>",
             LAUNCHCTL_SUGGESTIONS,
             executables = ["launchctl"]
+        ),
+        // #686. Agents on a shared host often run inside panes of one tmux
+        // server, several to a session. Before the command name, a tmux
+        // invocation may hold options, other commands and tmux's own `\;`,
+        // `';'` or `";"` separators, but no shell separator. The name may
+        // follow an opening quote (`if-shell true 'kill-server'`), and tmux
+        // accepts any unambiguous prefix (`kill-ser`, `kill-ses`).
+        destructive_pattern!(
+            "tmux-kill-server",
+            r#"\btmux\b(?:[^\n;&|\\]|\\.|';'|";")*?\s['"]?kill-ser(?:v(?:er?)?)?\b"#,
+            "tmux kill-server ends every session on the tmux server, with every process in its panes.",
+            Critical,
+            "On a shared host one tmux server often hosts the panes of several agents \
+             and the user's own terminals; kill-server ends all of them. A command run \
+             inside a pane reaches the server named by the inherited TMUX variable, so \
+             setting TMUX_TMPDIR does not make it private, and a socket chosen with -L \
+             or -S may be one that other agents use too.\n\n\
+             Close only the pane you created:\n  \
+             tmux kill-pane -t <pane id>",
+            TMUX_SUGGESTIONS,
+            executables = ["tmux"]
+        ),
+        destructive_pattern!(
+            "tmux-kill-session",
+            r#"\btmux\b(?:[^\n;&|\\]|\\.|';'|";")*?\s['"]?kill-ses(?:s(?:i(?:on?)?)?)?\b"#,
+            "tmux kill-session ends a whole session (with -a, every other session), with every process in its panes.",
+            High,
+            "A tmux session on a shared host can hold the panes of several agents, and \
+             with no -t the session is chosen for you; -a ends every session but one. \
+             A session name or socket name does not show that only your work is \
+             inside.\n\n\
+             Close only the pane you created, or ask the user before ending a session:\n  \
+             tmux kill-pane -t <pane id>",
+            TMUX_SUGGESTIONS,
+            executables = ["tmux"]
         ),
     ]
 }
@@ -466,6 +518,65 @@ mod tests {
             "python3 -c 'import os; os.kill(12345, 15)'",
             "python3 -c 'import psutil; print(len(list(psutil.process_iter())))'",
             "grep -rn os.kill src/",
+        ] {
+            assert_allows(&pack, command);
+        }
+    }
+
+    /// #686: ending a whole tmux server or session is denied, whatever socket
+    /// or prefix spelling selects it.
+    #[test]
+    fn tmux_server_and_session_kills_are_denied_issue_686() {
+        let pack = create_pack();
+        for command in [
+            "tmux kill-server",
+            "tmux -L work kill-server",
+            "tmux -S /tmp/tmux-test/sock kill-server",
+            "tmux -f /dev/null -L private-123 kill-server",
+            "tmux kill-ser",
+            "tmux kill-serv",
+            "tmux ls \\; kill-server",
+            "tmux new -d -s x\\; kill-server",
+            "tmux new -d -s x ';' kill-server",
+            "tmux if-shell true kill-server",
+            "tmux set-hook -g client-detached kill-server",
+        ] {
+            assert_blocks_with_pattern(&pack, command, "tmux-kill-server");
+            assert_blocks_with_severity(&pack, command, Severity::Critical);
+        }
+        for command in [
+            "tmux kill-session",
+            "tmux kill-session -t agents",
+            "tmux kill-session -a",
+            "tmux kill-session -a -t mine",
+            "tmux -L work kill-ses -t x",
+            "tmux kill-sess -t x",
+            "tmux has-session -t x \\; kill-session -t x",
+        ] {
+            assert_blocks_with_pattern(&pack, command, "tmux-kill-session");
+        }
+    }
+
+    /// #686: ordinary tmux use, including closing a pane or window the agent
+    /// created, stays allowed, as do other commands that only mention tmux.
+    #[test]
+    fn ordinary_tmux_use_is_allowed_issue_686() {
+        let pack = create_pack();
+        for command in [
+            "tmux ls",
+            "tmux list-sessions -F '#{session_name}'",
+            "tmux has-session -t agents",
+            "tmux new-session -d -s scratch",
+            "tmux kill-pane -t %12",
+            "tmux kill-window -t scratch:1",
+            "tmux capture-pane -p -t %3",
+            "tmux display-message -p '#{pane_id}'",
+            "tmux send-keys -t %3 'echo done' Enter",
+            "tmux list-keys | grep kill-server",
+            "tmux ls; echo kill-server",
+            "tmux kill-s",
+            "tmux kill-serverless",
+            "man tmux",
         ] {
             assert_allows(&pack, command);
         }

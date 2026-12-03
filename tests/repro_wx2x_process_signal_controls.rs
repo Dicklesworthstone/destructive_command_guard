@@ -127,6 +127,8 @@ fn the_pack_is_not_enabled_by_default() {
         "kill -9 -1",
         "kill $(pgrep -f verify_loop)",
         "pgrep -f foo | xargs kill",
+        "tmux kill-server",
+        "tmux kill-session -t agents",
     ] {
         let verdict = verdict(command, "", true);
         assert_eq!(
