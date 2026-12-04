@@ -10553,9 +10553,9 @@ fn submitted_receivers_are_literal(command: &str) -> bool {
             continue;
         }
         let parsed = parsed_operators.get_or_insert_with(|| parsed_heredoc_operators(command));
-        if !parsed
+        if parsed
             .as_ref()
-            .is_some_and(|operators| operators.binary_search(&operator).is_ok())
+            .is_none_or(|operators| operators.binary_search(&operator).is_err())
         {
             return false;
         }
