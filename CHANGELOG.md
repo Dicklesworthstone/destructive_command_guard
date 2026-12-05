@@ -11,6 +11,29 @@ Repository: <https://github.com/Dicklesworthstone/destructive_command_guard>
 
 ---
 
+## [v0.18.1](https://github.com/Dicklesworthstone/destructive_command_guard/releases/tag/v0.18.1) -- 2026-12-06 [Release]
+
+This patch release fixes `dcg update` so it finds the latest release again,
+however large the project's release history grows.
+
+**`dcg update` asks GitHub for the latest release directly.** `dcg update`
+without `--version`, `dcg update --check` and the background "new version
+available" notice found the newest version by reading GitHub's full release
+listing. The update library refuses a listing page larger than 4 MiB, and this
+repository's listing passed that size when v0.18.0 was published. From then on
+those commands failed on every installed version with "listing page body
+exceeded the 4194304-byte cap", and the notice stopped appearing. They now ask
+GitHub's `/releases/latest` endpoint, which returns a single release, so the
+answer no longer depends on the size of the listing. The listing is read only
+if that request fails, and if both fail the error names both attempts.
+`dcg update --version vX.Y.Z` is unchanged.
+
+**Versions up to 0.18.0 still read the listing.** The notes of older GitHub
+releases were shortened to a summary and a link to this file, which brought
+the listing back under the limit, so `dcg update` works on those versions
+again. If an older version still reports the 4194304-byte cap, run
+`dcg update --version v0.18.1` or the installer. Neither reads the listing.
+
 ## [v0.18.0](https://github.com/Dicklesworthstone/destructive_command_guard/releases/tag/v0.18.0) -- 2026-12-05 [Release]
 
 This release lets operators declare local CLIs that read a heredoc as data
