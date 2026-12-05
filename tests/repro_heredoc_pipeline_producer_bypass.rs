@@ -62,7 +62,14 @@ impl Lab {
             .env("USERPROFILE", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("xdg"))
             .env("DCG_ALLOWLIST_SYSTEM_PATH", "")
+            // Semantic tests, so the same test-only envelope as repro_560:
+            // production budgets are unchanged. Under load the AST and the
+            // 50 ms heredoc extraction clocks ran out, and the bounded
+            // fallback (`ask`, or a deny labelled incomplete-analysis)
+            // answered instead of the semantic verdict these tests check.
             .env("DCG_HOOK_TIMEOUT_MS", "5000")
+            .env("DCG_AST_TIMEOUT_MS", "5000")
+            .env("DCG_HEREDOC_TIMEOUT_MS", "5000")
             .env("DCG_PACKS", self.packs)
             .current_dir(self.root.join("work"))
             .stdin(Stdio::piped())
