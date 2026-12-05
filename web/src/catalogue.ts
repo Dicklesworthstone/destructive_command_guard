@@ -45,6 +45,20 @@ export const byCategory: { id: string; name: string; packs: Pack[] }[] = CATEGOR
 
 export const packUrl = (id: string) => `/packs/${id}/`;
 
+/** Every pack in the order the index lists them, for the previous and next links on each pack's page. */
+export const packOrder = byCategory.flatMap((c) => c.packs);
+/** The packs a fresh install turns on, as the recording found them. */
+export const defaultPacks = packOrder.filter((p) => p.enabled).map((p) => p.id);
+export { andList } from "./packConfig";
+
+/** An HTML id for a rule name. Some names are phrases ("removes AWS resources"), and an id cannot hold a space. */
+export const ruleAnchor = (name: string) =>
+  "r-" +
+  name
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+
 /** Rules shown first: the most severe, then by name. */
 const RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 export const topRules = (p: Pack, n: number) =>

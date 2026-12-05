@@ -1,11 +1,13 @@
 /**
- * Checks the built site: one title per page, unique ids, every internal link and anchor resolves, every page has a
- * real share card, the install recipe is the README's byte for byte, and every number the home page states agrees
- * with the recording it came from.
+ * Checks the built site: one h1 per page, unique ids, every internal link and anchor resolves, every page has a real
+ * share card whose numbers match the data, the install recipe (shown and copied) is the README's byte for byte, and
+ * the headline counts on the home page match the recording.
  */
 import assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { agents } from "./agents";
+import { cardFacts } from "./card";
 import { examples } from "./corpus";
 import { recipe, release, totals } from "./data";
 import { host, origin } from "./layout";
@@ -73,11 +75,33 @@ for (const [from, { links }] of pages) {
 
 /* The page says what the recording says. */
 const home = pages.get("/")!.text;
-const unescape = (s: string) => s.replaceAll("&amp;", "&").replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"');
-assert(unescape(home).includes(recipe.text.trimEnd()), "The install recipe on the page differs from the README's.");
-for (const n of [totals.packs, totals.destructive].map((v) => v.toLocaleString("en-US"))) assert(home.includes(`<b>${n}</b>`), `The home page does not show ${n}.`);
+// One pass, so "&amp;lt;" becomes "&lt;" and not "<".
+const ENTITIES: Record<string, string> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'" };
+const unescape = (s: string) => s.replace(/&(?:amp|lt|gt|quot|#39);/g, (m) => ENTITIES[m]!);
+// The recipe as a reader sees it (the code block's text) and as the copy button copies it, each byte for byte.
+const blocks = [...home.matchAll(/<pre class="code-pre[^"]*"[^>]*><code>([\s\S]*?)<\/code><\/pre>/g)].map((m) => unescape(m[1]!));
+const copies = [...home.matchAll(/data-copy="([^"]*)"/g)].map((m) => unescape(m[1]!));
+assert(blocks.includes(recipe.text), "The install recipe shown on the page differs from the README's.");
+assert(copies.includes(recipe.text), "The install recipe's copy button copies something other than the README's recipe.");
+// Each headline stat is a number followed by its label, so a stray <b>17</b> elsewhere cannot satisfy the check.
+const shownNumbers: [number, string][] = [
+  [totals.packs, "packs"],
+  [totals.destructive, "blocking rules"],
+  [agents.length, "coding agents"],
+];
+for (const [n, label] of shownNumbers)
+  assert(home.includes(`<b>${n.toLocaleString("en-US")}</b><strong>${label}</strong>`), `The home page's stats do not show ${n} ${label}.`);
 assert(home.includes(`Release ${release.version}`), "The home page does not name the recorded release.");
-for (const x of examples.filter((e) => e.tags.includes("disguised"))) assert(unescape(home).includes(x.cmd.split("\n")[0]!), `The duel lost "${x.cmd}".`);
+// The duel's own rows, without the <mark> around the matched span; the console lists the same commands elsewhere.
+const duelRows = home.match(/<tbody data-rows>([\s\S]*?)<\/tbody>/)?.[1] ?? "";
+const duelText = unescape(duelRows.replace(/<[^>]+>/g, ""));
+// The same selection precision.ts makes for the duel.
+for (const x of examples.filter((e) => e.tags.includes("disguised") && !e.packs && !e.shell))
+  assert(duelText.includes(x.cmd.split("\n")[0]!), `The duel lost "${x.cmd}".`);
+
+/* The share card was drawn from the same data. */
+const card = JSON.parse(readFileSync(join(root, "media/share/home.card.json"), "utf8"));
+assert.deepEqual(card, cardFacts, "The share card shows other numbers than the data. Run `bun run stills`.");
 assert.equal(pages.size, 3 + totals.packs, "Expected the home page, the pack index, the 404 page and one page per pack.");
 const search = JSON.parse(readFileSync(join(out, "pagefind/pagefind-entry.json"), "utf8")) as { languages: Record<string, { page_count: number }> };
 assert.equal(search.languages.en?.page_count, totals.packs, "The rule search should index exactly one page per pack.");

@@ -56,6 +56,10 @@
 *::after {
   box-sizing: border-box;
 }
+/* The hidden attribute wins over any display a component sets. */
+[hidden] {
+  display: none !important;
+}
 html {
   background: var(--ink);
   scroll-padding-top: calc(var(--head) + 1.5rem);
@@ -454,6 +458,16 @@ a.txt:hover {
   .hide-sm {
     display: none !important;
   }
+}
+/* Wide screens have room for the pack index beside the chapters; narrower ones reach it from the menu. */
+@media (max-width: 1359px) {
+  .show-xl {
+    display: none !important;
+  }
+}
+/* Controls that do nothing without scripts are not shown without them. */
+html:not(.js) .needs-js {
+  display: none !important;
 }
 .progress {
   position: absolute;
@@ -957,5 +971,16 @@ tbody th {
   .js .reveal.seen {
     opacity: 1;
     transform: none;
+  }
+}
+/* A printout has no scrolling to trigger an entrance. */
+@media print {
+  .js .reveal {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+  .top,
+  .needs-js {
+    display: none !important;
   }
 }

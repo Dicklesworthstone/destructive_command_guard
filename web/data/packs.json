@@ -1,9 +1,9 @@
 {
  "dcg": {
-  "version": "0.17.2",
-  "tag": "v0.17.2",
-  "sha": "208ce822b171be5924555e0725df1a5933a49a0b",
-  "tagDate": "2026-11-25",
+  "version": "0.18.0",
+  "tag": "v0.18.0",
+  "sha": "e232f3aa6444112235ba64fc9a7053c592523973",
+  "tagDate": "2026-12-05",
   "recorded": "2026-12-05"
  },
  "packs": [
@@ -3059,11 +3059,15 @@
    "description": "Protects against recursive rm commands and equivalent filesystem destruction outside literal temp subdirectories",
    "enabled": true,
    "safe": 39,
-   "destructive": 39,
+   "destructive": 41,
    "keywords": [
     "rm",
     "find",
     "unlink",
+    "trash",
+    "trash-put",
+    "rimraf",
+    "gio",
     "truncate",
     "shred",
     "tar",
@@ -3306,6 +3310,18 @@
      "severity": "high",
      "reason": "mv with a shell-expanded or escaped path cannot be verified before execution.",
      "explanation": "Shell variables and command substitutions are controlled by the calling environment and may resolve to `/`, `/etc`, a home directory, or another persistent tree. Backslash escapes can also hide traversal from lexical path checks, so dcg cannot safely classify this move.\n\nSafer alternatives:\n- Resolve and inspect every path before moving it.\n- Use an explicit literal `/tmp/<subdir>` or `/var/tmp/<subdir>` path.\n- Use `dcg allow-once` only after verifying the resolved source and destination."
+    },
+    {
+     "name": "trash-unsafe-target",
+     "severity": "high",
+     "reason": "This disposal command could remove a worktree or a protected directory. Name a specific literal path, e.g. `trash /tmp/my-task/out`.",
+     "explanation": "An unset variable or empty argument can select the working directory. A broad operand can move an entire worktree or home to the Trash, or permanently delete it with rimraf. Verify the exact paths and list them explicitly."
+    },
+    {
+     "name": "rimraf-general",
+     "severity": "high",
+     "reason": "rimraf deletes recursively and permanently, like rm -rf, and requires human approval outside a temp directory.",
+     "explanation": "rimraf (including `npx rimraf`, `pnpm dlx rimraf` and `yarn rimraf`) removes its targets and everything under them with no confirmation and no way back, the same operation as `rm -rf`. Outside a literal temp directory such as /tmp/<task>/out it gets the same review as `rm -rf`.\n\nMove the directory to the Trash instead, which keeps it recoverable, or ask the user to run the rimraf command."
     },
     {
      "name": "credential-file-write",
@@ -10087,10 +10103,10 @@
    "id": "system.processes",
    "name": "Processes",
    "category": "system",
-   "description": "Protects shared machines against kills that pick their targets by pattern, parent-tree walk or broadcast: pkill, killall, kill -1, pgrep/lsof/ps-fed kill loops, xargs/find kills, remote pattern kills over ssh, interpreter broadcast kills and launchctl domain bootouts (opt-in)",
+   "description": "Protects shared machines against kills that pick their targets by pattern, parent-tree walk or broadcast: pkill, killall, kill -1, pgrep/lsof/ps-fed kill loops, xargs/find kills, remote pattern kills over ssh, interpreter broadcast kills, launchctl domain bootouts and tmux kill-server/kill-session (opt-in)",
    "enabled": false,
    "safe": 0,
-   "destructive": 10,
+   "destructive": 12,
    "keywords": [
     "kill",
     "pkill",
@@ -10098,7 +10114,8 @@
     "killall5",
     "launchctl",
     "ssh",
-    "psutil"
+    "psutil",
+    "tmux"
    ],
    "rules": [
     {
@@ -10116,8 +10133,8 @@
     {
      "name": "kill-every-process",
      "severity": "critical",
-     "reason": "kill -1 signals every process the user owns (every app, terminal and agent).",
-     "explanation": "A target of -1 means \"every process I am allowed to signal\": as root that is the whole machine, as a user it is every app, terminal, agent and daemon they own. `kill -1 <pid>` in particular is often meant as SIGHUP but reads -1 as a target.\n\nWrite the signal by name and give one PID:\n  kill -HUP <pid>"
+     "reason": "A kill target of -1 signals every process the user owns (every app, terminal and agent).",
+     "explanation": "A target of -1 means \"every process I am allowed to signal\": as root that is the whole machine, as a user it is every app, terminal, agent and daemon they own. kill reads only its first -N argument as the signal, so `kill -1 <pid>` sends SIGHUP to that one PID and is allowed. A later -1 is a target: after the signal or `--` (`kill -9 -1`, `kill -s HUP -1`, `kill -- -1`) or after a PID (`kill <pid> -1`). A bare `kill -1` with no PID is blocked too.\n\nWrite the signal by name and give one PID:\n  kill -HUP <pid>"
     },
     {
      "name": "kill-computed-pids",
@@ -10160,6 +10177,18 @@
      "severity": "critical",
      "reason": "Booting out a whole launchd domain stops every app and agent in the user session.",
      "explanation": "`launchctl bootout gui/<uid>` with no service name tears down the user's entire GUI domain: every app, login item, terminal and agent in the session.\n\nName the one service:\n  launchctl bootout gui/$(id -u)/<label>"
+    },
+    {
+     "name": "tmux-kill-server",
+     "severity": "critical",
+     "reason": "tmux kill-server ends every session on the tmux server, with every process in its panes.",
+     "explanation": "On a shared host one tmux server often hosts the panes of several agents and the user's own terminals; kill-server ends all of them. A command run inside a pane reaches the server named by the inherited TMUX variable, so setting TMUX_TMPDIR does not make it private, and a socket chosen with -L or -S may be one that other agents use too.\n\nClose only the pane you created:\n  tmux kill-pane -t <pane id>"
+    },
+    {
+     "name": "tmux-kill-session",
+     "severity": "high",
+     "reason": "tmux kill-session ends a whole session (with -a, every other session), with every process in its panes.",
+     "explanation": "A tmux session on a shared host can hold the panes of several agents, and with no -t the session is chosen for you; -a ends every session but one. A session name or socket name does not show that only your work is inside.\n\nClose only the pane you created, or ask the user before ending a session:\n  tmux kill-pane -t <pane id>"
     }
    ],
    "safeNames": []

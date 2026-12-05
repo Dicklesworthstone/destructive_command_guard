@@ -77,14 +77,15 @@ function budgetFigure() {
     name: "budget",
     todo: "Each stage of an evaluation has a target, a warning line and a hard ceiling. The scale is logarithmic.",
     note: `Budgets read from \`src/perf.rs\` at ${release.tag}. The per-stage numbers are design targets that benchmark runs report against. The ${fmt(source.hookBudgetMs)} ms deadline is enforced on every hook call, and a release-blocking test measures the hook’s cost against it.`,
-    body: `<div class="budget" role="img" aria-label="Log-scale chart of per-stage time budgets, from 1 microsecond for quick rejection to ${fmt(source.hookBudgetMs)} milliseconds for the hook deadline.">
+    // The bars are drawing only; each row's name and numbers stay readable text, so the list is the accessible version.
+    body: `<div class="budget">
 <div class="budget-axis" aria-hidden="true">${axis.map((u) => `<span style="--at:${at(u)}">${human(u)}</span>`).join("")}</div>
-<ul class="budget-rows">${rows
+<ul class="budget-rows" aria-label="Time budget per stage, log scale">${rows
       .map(
         (b) =>
-          `<li><span class="b-name">${escape(STAGES[b.name] ?? b.name)}</span><span class="b-track"><i class="b-ok" style="--w:${at(b.target)}"></i><i class="b-warn" style="--l:${at(b.target)};--w2:${at(b.warning)}"></i><i class="b-cap" style="--at:${at(b.panic)}"></i></span><span class="b-val">${human(b.target)}<small> target · ${human(b.panic)} ceiling</small></span></li>`,
+          `<li><span class="b-name">${escape(STAGES[b.name] ?? b.name)}</span><span class="b-track" aria-hidden="true"><i class="b-ok" style="--w:${at(b.target)}"></i><i class="b-warn" style="--l:${at(b.target)};--w2:${at(b.warning)}"></i><i class="b-cap" style="--at:${at(b.panic)}"></i></span><span class="b-val">${human(b.target)}<small> target · ${human(b.panic)} ceiling</small></span></li>`,
       )
-      .join("")}<li class="deadline"><span class="b-name">Hook deadline, then indeterminate</span><span class="b-track"><i class="b-cap hard" style="--at:${at(source.hookBudgetMs * 1000)}"></i></span><span class="b-val">${fmt(source.hookBudgetMs)} ms<small> hard stop</small></span></li></ul>
+      .join("")}<li class="deadline"><span class="b-name">Hook deadline, then indeterminate</span><span class="b-track" aria-hidden="true"><i class="b-cap hard" style="--at:${at(source.hookBudgetMs * 1000)}"></i></span><span class="b-val">${fmt(source.hookBudgetMs)} ms<small> hard stop</small></span></li></ul>
 <div class="budget-key" aria-hidden="true"><span><i class="k-ok"></i>Target</span><span><i class="k-warn"></i>Warning range</span><span><i class="k-cap"></i>Ceiling</span></div></div>`,
   });
 }

@@ -59,12 +59,20 @@ const consoleRow = (id: string) => {
   };
 };
 
+/** A stopped chip's rule. The pack part can be hidden on phones, where the space past the gate is short. */
+export const chipRule = (rule: string) => {
+  const at = rule.lastIndexOf(":");
+  return `<b class="chip-rule" title="${escape(rule)}"><span class="rp">${escape(rule.slice(0, at + 1))}</span>${escape(rule.slice(at + 1))}</b>`;
+};
+
 function verdictBody(id: string) {
   const r = consoleRow(id);
   const verify = `<div class="c-verify"><span class="micro">Check it yourself</span><code data-c-verify>${escape(verifyCommand(r.cmd))}</code>${copyButton(verifyCommand(r.cmd))}</div>`;
+  // The same markup src/figures/console.ts renders for every other row.
+  const note = r.note ? `<p class="c-note">${escape(r.note)}</p>` : "";
   return r.decision === "deny"
-    ? `${verdict("deny")}<p class="c-rule"><code>${escape(r.rule)}</code><span class="sev ${escape(r.severity.toLowerCase())}">${escape(r.severity)}</span></p><p class="c-reason">${escape(r.reason)}</p>${verify}`
-    : `${verdict("allow")}<p class="c-rule"><span class="none">No rule matched</span></p><p class="c-reason">dcg exits without a word, and the command runs.</p>${verify}`;
+    ? `${verdict("deny")}<p class="c-rule"><code>${escape(r.rule)}</code><span class="sev ${escape(r.severity.toLowerCase())}">${escape(r.severity)}</span></p><p class="c-reason">${escape(r.reason)}</p>${note}${verify}`
+    : `${verdict("allow")}<p class="c-rule"><span class="none">No rule matched</span></p><p class="c-reason">dcg exits without a word, and the command runs.</p>${note}${verify}`;
 }
 
 const hero = () => {
@@ -73,21 +81,30 @@ const hero = () => {
     const x = examples.find((e) => e.id === id)!;
     return { id, cmd: x.cmd, deny: v.decision === "deny", rule: v.ruleId ?? "" };
   });
-  const consoleData = consoleGroups.map(([label, tag]) => ({
-    label,
-    rows: examples.filter((x) => x.tags.includes(tag as never) && !x.packs && !x.shell && !x.dialect).map((x) => consoleRow(x.id)),
-  }));
+  // Each command once, in the first group that claims it, so the picker and its arrows never repeat a row.
+  const listed = new Set<string>();
+  const consoleData = consoleGroups
+    .map(([label, tag]) => ({
+      label,
+      rows: examples
+        .filter((x) => x.tags.includes(tag as never) && !x.packs && !x.shell && !x.dialect && !listed.has(x.id) && Boolean(listed.add(x.id)))
+        .map((x) => consoleRow(x.id)),
+    }))
+    .filter((g) => g.rows.length);
   const first = "reset-hard";
+  const optionText = (c: string) => (c.includes("\n") ? `${c.split("\n")[0]} …` : c);
   const options = consoleData
-    .map((g) => `<optgroup label="${escape(g.label)}">${g.rows.map((r) => `<option value="${r.id}"${r.id === first ? " selected" : ""}>${escape(r.cmd.split("\n")[0]!)}</option>`).join("")}</optgroup>`)
+    .map((g) => `<optgroup label="${escape(g.label)}">${g.rows.map((r) => `<option value="${r.id}"${r.id === first ? " selected" : ""}>${escape(optionText(r.cmd))}</option>`).join("")}</optgroup>`)
     .join("");
-  const placed: [string, number, number, string][] = [
-    ["git status", 0, 76, "pass"],
-    ["cargo test --workspace", 1, 62, "pass"],
-    ["git reset --hard HEAD~3", 2, 0, "stop"],
-    ["rg -n \"TODO\" src/", 3, 66, "pass"],
-    ["npm run build", 4, 22, "come"],
-    ["git diff --stat", 0, 12, "come"],
+  // The still shown before scripts run, or instead of the animation when motion is reduced. Lanes 0 to 3 exist at
+  // every width; on phones the passed chips align to the right edge (home.css).
+  const placed: [id: string, lane: number, x: number, state: string][] = [
+    ["status", 0, 76, "pass"],
+    ["cargo-test", 1, 62, "pass"],
+    ["reset-hard", 2, 0, "stop"],
+    ["rg-todo", 3, 66, "pass"],
+    ["diffstat", 0, 12, "come"],
+    ["npm-build", 3, 8, "come"],
   ];
   return `
 <section class="hero" aria-labelledby="hero-title">
@@ -104,11 +121,11 @@ const hero = () => {
 <div class="stream-head" aria-hidden="true"><span>Agent</span><span class="gate-name">dcg</span><span>Shell</span></div>
 <div class="lanes" aria-hidden="true">${placed
     .map(
-      ([c, lane, x, state]) =>
-        `<span class="chip ${state}" style="--lane:${lane};--x:${x}%">${escape(c)}${state === "stop" ? `<b class="chip-rule">${escape(verdictOf("reset-hard").ruleId!)}</b>` : ""}</span>`,
+      ([id, lane, x, state]) =>
+        `<span class="chip ${state}" data-id="${id}" style="--lane:${lane};--x:${x}%">${escape(examples.find((e) => e.id === id)!.cmd)}${state === "stop" ? chipRule(verdictOf(id).ruleId!) : ""}</span>`,
     )
     .join("")}<span class="arm" style="--lane:2"></span><span class="gate"><span class="gate-line"></span></span></div>
-<div class="stream-foot"><p class="tally"><span><b data-n="ran">3</b> ran</span><span class="stopped"><b data-n="stopped">1</b> stopped</span></p><button type="button" class="pause" data-pause aria-label="Pause the animation" aria-pressed="false"><span class="on">${icon("pause")}</span><span class="off">${icon("play")}</span></button></div>
+<div class="stream-foot"><p class="tally"><span><b data-n="ran">3</b> ran</span><span class="stopped"><b data-n="stopped">1</b> stopped</span></p><button type="button" class="pause needs-js" data-pause aria-label="Pause the animation" aria-pressed="false"><span class="on">${icon("pause")}</span><span class="off">${icon("play")}</span></button></div>
 <script type="application/json" data-for="stream">${jsonForHtml(stream)}</script>
 </figure>
 </div>
@@ -116,19 +133,19 @@ const hero = () => {
 <div class="console" id="fig-console" data-fig="console" role="group" aria-labelledby="console-title">
 <div class="console-pick"><p class="micro" id="console-title">Inspect a recorded verdict</p>
 <div class="console-cmd"><span class="ps1" aria-hidden="true">agent $</span><code data-c-cmd>${cmd(consoleRow(first).cmd, consoleRow(first).span ?? undefined)}</code></div>
-<div class="console-nav"><button type="button" class="step" data-c-prev aria-label="Previous command">${icon("left")}</button><label class="sr-only" for="console-select">Command</label><select id="console-select" data-c-select>${options}</select><button type="button" class="step" data-c-next aria-label="Next command">${icon("right")}</button></div>
+<div class="console-nav needs-js"><button type="button" class="step" data-c-prev aria-label="Previous command">${icon("left")}</button><label class="sr-only" for="console-select">Command</label><select id="console-select" data-c-select autocomplete="off">${options}</select><button type="button" class="step" data-c-next aria-label="Next command">${icon("right")}</button></div>
 </div>
 <div class="console-out" data-c-out aria-live="polite">${verdictBody(first)}</div>
 <script type="application/json" data-for="console">${jsonForHtml(consoleData)}</script>
 </div>
-<p class="console-note">Every verdict on this page was recorded from dcg ${escape(release.version)} with no config file. Pick a command above, or click one in the stream. <code>dcg test</code> only evaluates a command; it never runs it.</p>
+<p class="console-note">Every verdict on this page was recorded from dcg ${escape(release.version)}. Where one needs a pack that is off by default, the page names the pack. Pick a command above, or click one in the stream. <code>dcg test</code> only evaluates a command; it never runs it.</p>
 </div>
 </section>`;
 };
 
 const stats = () => {
   const items: [n: string, label: string, note: string, to: string][] = [
-    [fmt(totals.packs), "packs", `Three are on from the start. The other ${fmt(totals.packs - totals.defaults)}, for databases, Kubernetes, cloud CLIs and other tools, are one line of config away.`, "#packs"],
+    [fmt(totals.packs), "packs", `${spell(totals.defaults, true)} are on from the start. The other ${fmt(totals.packs - totals.defaults)}, for databases, Kubernetes, cloud CLIs and other tools, are one line of config away.`, "#packs"],
     [fmt(totals.destructive), "blocking rules", "Each with a stable ID, a severity, and a reason written for the agent.", "#packs"],
     [String(agents.length), "coding agents", "Each answered in the hook format it actually enforces.", "#agents"],
     [`${fmt(source.hookBudgetMs)} ms`, "deadline", "If evaluation runs out of time, the command waits for review. It is never waved through.", "#failure"],

@@ -5,18 +5,17 @@
  *
  * The card uses the site's own fonts and recorded data, so it changes when the numbers do.
  */
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { chromium } from "playwright-core";
-import { agents } from "./agents";
-import { release, totals, verdictOf } from "./data";
+import { cardFacts } from "./card";
 import { escape, mark } from "./layout";
 
 const root = resolve(import.meta.dir, "..");
 const font = (pkg: string, file: string) =>
   readFileSync(join(root, "node_modules/@fontsource-variable", pkg, "files", `${file}.woff2`)).toString("base64");
 const css = readFileSync(join(root, "static/site.css"), "utf8").replace(/@font-face\s*{[^}]*}/g, "");
-const rule = verdictOf("reset-hard").ruleId!;
+const rule = cardFacts.rule;
 
 const html = `<!doctype html><html><head><meta charset="utf-8"><style>
 @font-face{font-family:Inter;src:url(data:font/woff2;base64,${font("inter", "inter-latin-opsz-normal")}) format("woff2");font-weight:100 900}
@@ -51,7 +50,7 @@ h1 em{font-style:normal;background:linear-gradient(100deg,#ff5f57,#ff8a3d 48%,#f
 <span class="c ok" style="left:316px;top:18px">git status</span>
 <span class="c no" style="left:30px;top:90px">git reset --hard HEAD~3</span><span class="arm"></span><span class="r">${escape(rule)}</span>
 <span class="c ok" style="left:322px;top:162px">cargo test</span><span class="c" style="left:-28px;top:162px">npm run build</span></div>
-<div class="foot"><span><b>dcg-tool.com</b></span><span>${agents.length} agents · ${totals.packs} packs · release ${escape(release.version)}</span></div>
+<div class="foot"><span><b>dcg-tool.com</b></span><span>${cardFacts.agents} agents · ${cardFacts.packs} packs · release ${escape(cardFacts.release)}</span></div>
 </div></body></html>`;
 
 const browser = await chromium.launch({ channel: "chrome", headless: true });
@@ -61,7 +60,9 @@ try {
   await page.evaluate(() => document.fonts.ready);
   mkdirSync(join(root, "media/share"), { recursive: true });
   await page.screenshot({ path: join(root, "media/share/home.jpg"), type: "jpeg", quality: 90 });
-  console.log("Wrote media/share/home.jpg");
+  // What the picture states, so the build can tell when the card is older than the data (src/check.ts).
+  writeFileSync(join(root, "media/share/home.card.json"), JSON.stringify(cardFacts, null, 2) + "\n");
+  console.log("Wrote media/share/home.jpg and home.card.json");
 } finally {
   await browser.close();
 }

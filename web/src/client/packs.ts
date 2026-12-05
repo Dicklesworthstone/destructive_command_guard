@@ -18,6 +18,7 @@ interface Pagefind {
   debouncedSearch?: unknown;
 }
 
+document.documentElement.classList.add("js", "ready");
 const input = document.querySelector<HTMLInputElement>("[data-pack-filter]");
 const count = document.querySelector<HTMLElement>("[data-pack-count]");
 const none = document.querySelector<HTMLElement>("[data-no-match]");
@@ -25,6 +26,14 @@ const hits = document.querySelector<HTMLElement>("[data-rule-hits]");
 const hitList = document.querySelector<HTMLElement>("[data-rule-list]");
 const cards = [...document.querySelectorAll<HTMLElement>(".pack-cards > li")];
 const cats = [...document.querySelectorAll<HTMLElement>("[data-cat]")];
+const catLinks = new Map(cats.map((s) => [s, document.querySelector<HTMLElement>(`.cat-nav a[href="#${s.id}"]`)]));
+/** The count line is the one live region: the pack count at once, and the rule count when the search returns. */
+let packLine = "";
+const say = (rules?: number) => {
+  if (!count) return;
+  // The rule list is capped, so it names how many are shown, not how many exist.
+  count.textContent = packLine && rules ? `${packLine}. ${rules === 1 ? "One matching rule" : `${rules} matching rules`} shown below.` : packLine;
+};
 const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
 let pagefind: Promise<Pagefind> | undefined;
@@ -41,6 +50,7 @@ async function searchRules(q: string) {
   if (!hits || !hitList) return;
   if (q.length < 2) {
     hits.hidden = true;
+    say();
     return;
   }
   try {
@@ -63,8 +73,10 @@ async function searchRules(q: string) {
       .join("");
     hits.hidden = rows.length === 0;
     if (none && rows.length) none.hidden = true;
+    say(Math.min(rows.length, 14));
   } catch {
     hits.hidden = true;
+    say();
   }
 }
 
@@ -78,8 +90,13 @@ if (input && count) {
       c.hidden = !hit;
       if (hit) n++;
     }
-    for (const s of cats) s.hidden = !s.querySelector(".pack-cards > li:not([hidden])");
-    count.textContent = words.length ? `${n} of ${cards.length} packs match by name or tool` : "";
+    for (const s of cats) {
+      s.hidden = !s.querySelector(".pack-cards > li:not([hidden])");
+      const link = catLinks.get(s);
+      if (link) link.hidden = s.hidden;
+    }
+    packLine = words.length ? `${n} of ${cards.length} packs match` : "";
+    say();
     if (none) none.hidden = n > 0 || words.length === 0;
     const url = new URL(location.href);
     if (words.length) url.searchParams.set("q", input.value.trim());

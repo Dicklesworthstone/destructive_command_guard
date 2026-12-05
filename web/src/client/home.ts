@@ -1,5 +1,9 @@
 /** The home page's behaviour: entrances, the chapter marker, and figures that load as they come near. */
 
+// Tells the watchdog in the page head (src/build.ts) that this module runs, so content hidden for its entrance will
+// be shown by it.
+document.documentElement.classList.add("js", "ready");
+
 const figures: Record<string, () => Promise<{ default: (root: HTMLElement) => void }>> = {
   stream: () => import("../figures/stream"),
   console: () => import("../figures/console"),

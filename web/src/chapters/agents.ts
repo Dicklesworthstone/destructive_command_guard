@@ -1,4 +1,4 @@
-import { agents } from "../agents";
+import { agents, INSTALLER } from "../agents";
 import { agentCommands, agentRuns, release, source } from "../data";
 import { escape } from "../layout";
 import { chapterClose, chapterOpen, copy, figure, icon, section, seg, spell, type Chapter } from "../parts";
@@ -49,21 +49,24 @@ function wireFigure() {
     )
     .join("");
   const first = agents[0]!;
+  // A command to run is shown as code; an agent the installer sets up on its own gets a plain sentence instead.
+  const setup = (install: string) =>
+    install === INSTALLER ? `${icon("down")}<span>${escape(install)}</span>` : `${icon("terminal")}<code>${escape(install)}</code>`;
   const views: Record<string, { deny: string; allow: string; quirk: string; install: string; where: string; name: string }> = {};
   for (const a of agents)
-    views[a.id] = { deny: agentView(a.id, "deny"), allow: agentView(a.id, "allow"), quirk: a.quirk, install: a.install, where: a.where, name: a.name };
+    views[a.id] = { deny: agentView(a.id, "deny"), allow: agentView(a.id, "allow"), quirk: a.quirk, install: setup(a.install), where: a.where, name: a.name };
   return figure({
     name: "wire",
     todo: "Pick an agent. See the request it sends and the exact answer dcg gives it.",
     kind: "live",
-    note: `Requests follow each agent’s documented hook format, as dcg’s own end-to-end suite sends them. Answers are what release ${release.version} printed for the blocked command \`${agentCommands.deny}\` and the allowed command \`${agentCommands.allow}\`, unedited. Long answers scroll inside their box.`,
+    note: `Requests follow each agent’s documented hook format, the format dcg’s end-to-end suite uses for the ${spell(source.harnessAgents.length)} agents it covers. Answers are what release ${release.version} printed for the blocked command \`${agentCommands.deny}\` and the allowed command \`${agentCommands.allow}\`, unedited. Long answers scroll inside their box.`,
     data: views,
     body: `<div class="wire">
 <ul class="agent-list" aria-label="Agents">${list}</ul>
 <div class="wire-panel">
 <div class="wire-head"><div><h4 data-w="name">${escape(first.name)}</h4><p class="wire-quirk" data-w="quirk">${escape(first.quirk)}</p></div>${seg("which", "Command", [["deny", "Blocked command"], ["allow", "Allowed command"]], "deny")}</div>
-<p class="wire-setup"><span>${icon("terminal")}<code data-w="install">${escape(first.install)}</code></span><span>${icon("file")}<code data-w="where">${escape(first.where)}</code></span></p>
-<div class="wire-cols" data-w="view" aria-live="polite">${views[first.id]!.deny}</div>
+<p class="wire-setup"><span data-w="install">${views[first.id]!.install}</span><span>${icon("file")}<code data-w="where">${escape(first.where)}</code></span></p>
+<div class="wire-cols" data-w="view">${views[first.id]!.deny}</div><p class="sr-only" data-w="said" aria-live="polite"></p>
 </div></div>`,
   });
 }

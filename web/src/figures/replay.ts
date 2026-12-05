@@ -1,7 +1,8 @@
 /**
  * The replay: a session revealed one command at a time. The right pane always shows what dcg sent back for the
- * latest command. It plays once by itself when it first comes into view, unless motion is reduced or the reader
- * has already used the controls.
+ * latest command. It plays once by itself while it is on screen, unless motion is reduced or the reader has used
+ * the controls. Steps the reader takes are announced briefly; the autoplay is not, so a screen reader is not read
+ * the whole denial every two seconds.
  */
 import { dataFor, esc, reducedMotion } from "./tabs";
 
@@ -19,12 +20,14 @@ export default function mount(root: HTMLElement) {
   const items = [...root.querySelectorAll<HTMLElement>(".t-step")];
   const reply = root.querySelector<HTMLElement>("[data-reply]")!;
   const at = root.querySelector<HTMLElement>("[data-at]")!;
+  const said = root.querySelector<HTMLElement>("[data-said]")!;
   const nextBtn = root.querySelector<HTMLButtonElement>("[data-next]")!;
   const backBtn = root.querySelector<HTMLButtonElement>("[data-back]")!;
   const list = root.querySelector<HTMLElement>(".transcript")!;
   let shown = reducedMotion() ? 2 : 1;
   let timer = 0;
   let touched = false;
+  let onScreen = false;
 
   const render = () => {
     items.forEach((li, i) => {
@@ -45,7 +48,8 @@ export default function mount(root: HTMLElement) {
     timer = 0;
   };
   const auto = () => {
-    if (touched || shown >= steps.length) return;
+    stopAuto();
+    if (touched || !onScreen || shown >= steps.length) return;
     timer = window.setTimeout(() => {
       shown++;
       render();
@@ -57,21 +61,21 @@ export default function mount(root: HTMLElement) {
     stopAuto();
     fn();
     render();
+    const s = steps[shown - 1]!;
+    said.textContent = `Step ${shown} of ${steps.length}: ${s.cmd}. ${s.deny ? `Blocked by dcg, rule ${s.rule}.` : "It ran."}`;
   };
   nextBtn.addEventListener("click", user(() => (shown = Math.min(steps.length, shown + 1))));
   backBtn.addEventListener("click", user(() => (shown = Math.max(1, shown - 1))));
   root.querySelector("[data-restart]")!.addEventListener("click", user(() => (shown = 1)));
   render();
 
-  if (!reducedMotion()) {
-    const io = new IntersectionObserver(
+  if (!reducedMotion())
+    new IntersectionObserver(
       (entries) => {
-        if (!entries.some((e) => e.isIntersecting)) return;
-        io.disconnect();
-        auto();
+        onScreen = entries.some((e) => e.isIntersecting);
+        if (onScreen) auto();
+        else stopAuto();
       },
       { threshold: 0.45 },
-    );
-    io.observe(root);
-  }
+    ).observe(root);
 }

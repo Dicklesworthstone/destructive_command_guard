@@ -1,8 +1,9 @@
-import { byCategory, categoryName, packUrl, topRules } from "../catalogue";
+import { andList, byCategory, categoryName, defaultPacks, packUrl, topRules } from "../catalogue";
+import { configToml } from "../packConfig";
 import { customPack, tagged } from "../corpus";
 import { packs, release, samples, shown, totals } from "../data";
 import { escape } from "../layout";
-import { chapterClose, chapterOpen, code, copyButton, fmt, figure, icon, section, verdict, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, code, copyButton, fmt, figure, icon, section, spell, verdict, type Chapter } from "../parts";
 
 const meta: Chapter = {
   id: "packs",
@@ -11,7 +12,7 @@ const meta: Chapter = {
   short: "Packs",
   colour: "#3ddc97",
   title: "Start with git and files. *Add your stack.*",
-  thesis: `A fresh install turns on three packs: core.git, core.filesystem and system.disk. The other ${fmt(totals.packs - totals.defaults)} cover databases, Kubernetes, cloud CLIs, Terraform, secrets managers, CI systems and more than a dozen other kinds of tool. Each stays off until you list it in config.toml, so dcg only judges the tools you actually use.`,
+  thesis: `A fresh install turns on ${spell(defaultPacks.length)} packs: ${andList(defaultPacks)}. The other ${fmt(totals.packs - totals.defaults)} cover databases, Kubernetes, cloud CLIs, Terraform, secrets managers, CI systems and more than a dozen other kinds of tool. Each stays off until you list it in config.toml, so dcg only judges the tools you actually use.`,
   sections: [
     ["builder", "Build a config"],
     ["pack-verdicts", "Packs at work"],
@@ -19,17 +20,8 @@ const meta: Chapter = {
   ],
 };
 
-/** The config a set of checked packs produces. Shared with the figure's script through the same rules. */
-export function configToml(enabled: string[], diskOff: boolean) {
-  const lines = ["# ~/.config/dcg/config.toml", "[packs]"];
-  if (enabled.length) lines.push("enabled = [", ...enabled.map((id) => `    "${id}",`), "]");
-  else lines.push("enabled = []  # core.git, core.filesystem and system.disk are on already");
-  if (diskOff) lines.push('disabled = ["system.disk"]');
-  return lines.join("\n");
-}
-
 function builderFigure() {
-  const data = packs.map((p) => ({
+  const list = packs.map((p) => ({
     id: p.id,
     name: p.name,
     category: categoryName(p.category),
@@ -40,6 +32,8 @@ function builderFigure() {
     safe: p.safe,
     rules: topRules(p, 4).map((r) => [r.name, r.severity, r.reason] as const),
   }));
+  const data = { packs: list, defaults: defaultPacks };
+  const startConfig = configToml({ enabled: [], disabled: [], defaults: defaultPacks });
   const groups = byCategory
     .map(
       (c) => `<li class="pk-group" data-cat="${c.id}"><p class="pk-cat">${escape(c.name)}<span>${c.packs.length}</span></p><ul>${c.packs
@@ -51,7 +45,7 @@ function builderFigure() {
     )
     .join("");
   const first = packs.find((p) => p.id === "database.postgresql")!;
-  const detail = `<p class="pk-d-cat">${escape(categoryName(first.category))}</p><h4>${escape(first.name)}</h4><p class="pk-d-id"><code>${escape(first.id)}</code></p><p class="pk-d-desc">${escape(first.description)}</p><p class="pk-d-counts"><span><b>${first.destructive}</b> blocking rules</span><span><b>${first.safe}</b> safe patterns</span></p><ul class="pk-rules">${topRules(first, 4)
+  const detail = `<p class="pk-d-cat">${escape(categoryName(first.category))}</p><h4>${escape(first.name)}</h4><p class="pk-d-id"><code>${escape(first.id)}</code></p><p class="pk-d-desc">${escape(first.description.split("\n")[0]!)}</p><p class="pk-d-counts"><span><b>${first.destructive}</b> blocking rules</span><span><b>${first.safe}</b> safe patterns</span></p><ul class="pk-rules">${topRules(first, 4)
     .map((r) => `<li><code>${escape(r.name)}</code><span class="sev ${r.severity}">${escape(r.severity)}</span><p>${escape(r.reason)}</p></li>`)
     .join("")}</ul><a class="more" href="${packUrl(first.id)}">All rules in ${escape(first.id)}${icon("right")}</a>`;
   return figure({
@@ -62,8 +56,8 @@ function builderFigure() {
     data: data,
     body: `<div class="builder">
 <div class="pk-pick-col"><label class="pk-filter">${icon("search")}<span class="sr-only">Filter packs</span><input type="search" placeholder="Filter: kubectl, terraform, redis…" data-filter autocomplete="off" spellcheck="false"></label><p class="pk-count" data-count aria-live="polite">${fmt(totals.packs)} packs</p><ul class="pk-groups" data-groups>${groups}</ul></div>
-<div class="pk-side"><div class="pk-detail" data-detail aria-live="polite">${detail}</div>
-<div class="pk-config"><div class="code-bar"><span>config.toml</span>${copyButton(configToml([], false))}</div><pre class="code-pre"><code data-config>${escape(configToml([], false))}</code></pre></div></div>
+<div class="pk-side"><div class="pk-detail" data-detail>${detail}</div><p class="sr-only" data-said aria-live="polite"></p>
+<div class="pk-config"><div class="code-bar"><span>config.toml</span>${copyButton(startConfig)}</div><pre class="code-pre"><code data-config>${escape(startConfig)}</code></pre></div></div>
 </div>`,
   });
 }

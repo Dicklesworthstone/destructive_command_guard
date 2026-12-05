@@ -46,6 +46,11 @@ export default function mount(root: HTMLElement) {
   root.querySelector("[data-c-next]")!.addEventListener("click", () => show(at + 1, "step"));
   document.addEventListener("dcg:inspect", (e) => {
     const i = rows.findIndex((r) => r.id === (e as CustomEvent<string>).detail);
-    if (i >= 0) show(i, "stream");
+    if (i < 0) return;
+    show(i, "stream");
+    // On a phone the console is usually below the screen when a chip is tapped; bring the answer into view.
+    const box = root.getBoundingClientRect();
+    if (box.top > innerHeight - 80 || box.bottom < 80)
+      root.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
   });
 }

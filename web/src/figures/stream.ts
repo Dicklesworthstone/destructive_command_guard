@@ -3,7 +3,8 @@
  * the barrier arm drops across their lane, and the rule they hit is shown. Every verdict is a recording.
  *
  * One animation frame loop moves every chip on the stream's own clock. It stops when the figure is off screen, when
- * the tab is hidden, or when the reader presses pause. With reduced motion the server-drawn still stays.
+ * the tab is hidden, or when the reader presses pause. With reduced motion the server-drawn still stays, and its
+ * chips can still be clicked to inspect them.
  */
 import { dataFor, esc, reducedMotion } from "./tabs";
 
@@ -31,11 +32,23 @@ const shorten = (s: string, n: number) => {
   const line = s.split("\n")[0]!;
   return line.length > n ? line.slice(0, n - 1) + "…" : line;
 };
+/** The same markup as chipRule in src/home.ts: the pack part can hide on phones. */
+const ruleLabel = (rule: string) => {
+  const at = rule.lastIndexOf(":");
+  return `<b class="chip-rule" title="${esc(rule)}"><span class="rp">${esc(rule.slice(0, at + 1))}</span>${esc(rule.slice(at + 1))}</b>`;
+};
+const inspect = (id: string) => document.dispatchEvent(new CustomEvent("dcg:inspect", { detail: id }));
 
 export default function mount(root: HTMLElement) {
-  if (reducedMotion()) return;
-  const items = dataFor<Item[]>(root, "stream");
   const field = root.querySelector<HTMLElement>(".lanes")!;
+  if (reducedMotion()) {
+    // The still stays, and nothing moves, so there is nothing to pause.
+    for (const chip of field.querySelectorAll<HTMLElement>(".chip[data-id]")) chip.addEventListener("click", () => inspect(chip.dataset.id!));
+    root.querySelector("[data-pause]")?.setAttribute("hidden", "");
+    root.classList.add("clickable");
+    return;
+  }
+  const items = dataFor<Item[]>(root, "stream");
   const pause = root.querySelector<HTMLButtonElement>("[data-pause]")!;
   const count = { ran: root.querySelector<HTMLElement>('[data-n="ran"]')!, stopped: root.querySelector<HTMLElement>('[data-n="stopped"]')! };
   const brand = document.querySelector<HTMLElement>(".top .brand");
@@ -70,23 +83,12 @@ export default function mount(root: HTMLElement) {
   let last = 0;
   let sinceSpawn = 1e9;
   let frame = 0;
+  let flash = 0;
   let userPaused = false;
   let visible = false;
   let warming = true;
   const speed = () => Math.max(70, Math.min(120, width / 6.2));
   const maxChars = () => (width < 420 ? 22 : width < 560 ? 26 : 32);
-
-  new ResizeObserver(() => {
-    width = field.clientWidth;
-    const r = read();
-    gate = width * r.gate;
-    if (r.lanes !== lanes) {
-      lanes = r.lanes;
-      for (const c of chips) c.el.remove();
-      chips = [];
-      buildArms();
-    }
-  }).observe(field);
 
   function spawn() {
     // The lane with the most room at its start, if any has room.
@@ -106,7 +108,7 @@ export default function mount(root: HTMLElement) {
     el.style.setProperty("--lane", String(best));
     el.innerHTML = esc(shorten(item.cmd, maxChars()));
     el.title = item.cmd;
-    el.addEventListener("click", () => document.dispatchEvent(new CustomEvent("dcg:inspect", { detail: item.id })));
+    el.addEventListener("click", () => inspect(item.id));
     field.append(el);
     const w = el.offsetWidth;
     const chip: Chip = { item, el, lane: best, x: -w - 8, w, state: "come", since: clock, counted: false };
@@ -140,13 +142,15 @@ export default function mount(root: HTMLElement) {
             c.state = "stop";
             c.since = clock;
             c.el.classList.add("stop");
-            c.el.insertAdjacentHTML("beforeend", `<b class="chip-rule">${esc(c.item.rule)}</b>`);
+            c.el.insertAdjacentHTML("beforeend", ruleLabel(c.item.rule));
             stopped++;
             count.stopped.textContent = String(stopped);
             if (!warming) {
+              // One timer for every flash, so a second block extends the first instead of cutting it short.
+              clearTimeout(flash);
               brand?.classList.add("blocking");
               root.classList.add("blocking");
-              setTimeout(() => {
+              flash = window.setTimeout(() => {
                 brand?.classList.remove("blocking");
                 root.classList.remove("blocking");
               }, 700);
@@ -191,14 +195,36 @@ export default function mount(root: HTMLElement) {
     if (frame) cancelAnimationFrame(frame);
     frame = 0;
   };
+  /** Runs the stream ahead on a synthetic clock, so the field is busy at once. Nothing flashes meanwhile. */
+  const warm = (steps: number) => {
+    const wasRunning = frame !== 0;
+    halt();
+    warming = true;
+    last = 0;
+    for (let t = 0; t <= steps; t++) step(t * 45);
+    warming = false;
+    last = 0;
+    if (wasRunning) kick();
+  };
 
-  // Run a few seconds ahead before the first paint, so the field is already busy.
+  new ResizeObserver(() => {
+    width = field.clientWidth;
+    const r = read();
+    gate = width * r.gate;
+    if (r.lanes !== lanes) {
+      // A different lane count (crossing the phone breakpoint) starts the field over, busy again even if paused.
+      lanes = r.lanes;
+      for (const c of chips) c.el.remove();
+      chips = [];
+      buildArms();
+      warm(120);
+    }
+  }).observe(field);
+
   count.ran.textContent = "0";
   count.stopped.textContent = "0";
-  root.classList.add("live");
-  for (let t = 0; t <= 160; t++) step(t * 45);
-  warming = false;
-  last = 0;
+  root.classList.add("live", "clickable");
+  warm(160);
 
   new IntersectionObserver((entries) => {
     visible = entries.some((e) => e.isIntersecting);
@@ -208,8 +234,8 @@ export default function mount(root: HTMLElement) {
   document.addEventListener("visibilitychange", () => (document.hidden ? halt() : kick()));
   pause.addEventListener("click", () => {
     userPaused = !userPaused;
+    // The label names the control; the pressed state says whether it is on.
     pause.setAttribute("aria-pressed", String(userPaused));
-    pause.setAttribute("aria-label", userPaused ? "Play the animation" : "Pause the animation");
     root.classList.toggle("paused", userPaused);
     if (userPaused) halt();
     else kick();

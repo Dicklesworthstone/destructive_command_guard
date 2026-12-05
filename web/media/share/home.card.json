@@ -1,0 +1,6 @@
+{
+  "release": "0.18.0",
+  "agents": 17,
+  "packs": 104,
+  "rule": "core.git:reset-hard"
+}

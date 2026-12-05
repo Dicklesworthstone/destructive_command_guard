@@ -1,8 +1,8 @@
-import { byCategory, categoryName, packUrl, watches } from "./catalogue";
+import { andList, byCategory, categoryName, defaultPacks, packOrder, packUrl, ruleAnchor, watches } from "./catalogue";
 import { examples } from "./corpus";
-import { packs, release, shown, totals, type Pack } from "./data";
+import { release, shown, totals, type Pack } from "./data";
 import { escape } from "./layout";
-import { code, copyButton, fmt, icon, SEVERITY, verdict } from "./parts";
+import { code, copyButton, fmt, icon, SEVERITY, spell, verdict } from "./parts";
 
 const RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 const paras = (s: string) =>
@@ -25,17 +25,26 @@ export function packsIndex() {
     .join("");
   return `<div class="page-head"><div class="wrap"><p class="kick"><span class="lamp-dot on" aria-hidden="true"></span>Release ${escape(release.version)} · ${fmt(totals.packs)} packs · ${fmt(totals.destructive)} blocking rules</p>
 <h1 class="d2">Every pack, <em class="g">every rule</em>.</h1>
-<p class="lede">A pack is a set of rules for one tool or area. Three are on in a fresh install: <code>core.git</code>, <code>core.filesystem</code> and <code>system.disk</code>. Turn on any other by adding its ID, or a whole category, to <code>[packs] enabled</code> in <code>~/.config/dcg/config.toml</code>.</p>
-<label class="pk-filter big">${icon("search")}<span class="sr-only">Filter packs and search rules</span><input type="search" placeholder="A tool or a command: psql, kubectl, FLUSHALL, --force…" data-pack-filter autocomplete="off" spellcheck="false"></label><p class="pk-count" data-pack-count aria-live="polite"></p>
-<section class="rule-hits" data-rule-hits aria-live="polite" hidden><h2 class="d4">Matching rules</h2><ol data-rule-list></ol></section>
+<p class="lede">A pack is a set of rules for one tool or area. ${spell(defaultPacks.length, true)} are on in a fresh install: ${andList(defaultPacks.map((id) => `<code>${escape(id)}</code>`))}. Turn on any other by adding its ID, or a whole category, to <code>[packs] enabled</code> in <code>~/.config/dcg/config.toml</code>.</p>
+<label class="pk-filter big needs-js">${icon("search")}<span class="sr-only">Filter packs and search rules</span><input type="search" placeholder="A tool or a command: psql, kubectl, FLUSHALL, --force…" data-pack-filter autocomplete="off" spellcheck="false"></label><p class="pk-count" data-pack-count aria-live="polite"></p>
+<section class="rule-hits" data-rule-hits hidden><h2 class="d4">Matching rules</h2><ol data-rule-list></ol></section>
 <nav class="cat-nav" aria-label="Categories">${byCategory.map((c) => `<a href="#cat-${c.id}">${escape(c.name)}</a>`).join("")}</nav></div></div>
 <div class="wrap packs-list">${groups}<p class="no-match" data-no-match hidden>No pack matches that. dcg may still cover the tool under another name; <a class="txt" href="https://github.com/Dicklesworthstone/destructive_command_guard/issues">ask for a pack</a> or <a class="txt" href="/#custom">write your own</a>.</p></div>`;
 }
 
-export function packPage(p: Pack, i: number) {
+export function packPage(p: Pack) {
   const rules = [...p.rules].sort((a, b) => (RANK[a.severity] ?? 9) - (RANK[b.severity] ?? 9) || a.name.localeCompare(b.name));
   const counts: Record<string, number> = {};
   for (const r of rules) counts[r.severity] = (counts[r.severity] ?? 0) + 1;
+  // One id per rule, kept unique even if two names reduce to the same anchor.
+  const anchors = new Map<(typeof rules)[number], string>();
+  const used = new Set<string>();
+  for (const r of rules) {
+    let id = ruleAnchor(r.name);
+    for (let n = 2; used.has(id); n++) id = `${ruleAnchor(r.name)}-${n}`;
+    used.add(id);
+    anchors.set(r, id);
+  }
   const recorded = examples
     .filter((x) => !x.tags.includes("claim") && (x.packs?.includes(p.id) || shown(x).packId === p.id))
     .map(shown)
@@ -46,8 +55,9 @@ export function packPage(p: Pack, i: number) {
       : p.enabled
         ? `<p class="pp-note">${icon("check")}On by default. To turn it off:</p>${code(`[packs]\ndisabled = ["${p.id}"]`, { label: "~/.config/dcg/config.toml" })}`
         : code(`[packs]\nenabled = ["${p.id}"]`, { label: "~/.config/dcg/config.toml" });
-  const prev = packs[i - 1];
-  const next = packs[i + 1];
+  const at = packOrder.indexOf(p);
+  const prev = packOrder[at - 1];
+  const next = packOrder[at + 1];
   const words = watches(p);
   return `<div class="page-head pp"><div class="wrap"><nav class="crumbs" aria-label="Breadcrumb"><a href="/packs/">Packs</a><span aria-hidden="true">/</span><a href="/packs/#cat-${p.category}">${escape(categoryName(p.category))}</a></nav>
 <h1 class="d2">${escape(p.name)}</h1><p class="pp-id"><code>${escape(p.id)}</code>${copyButton(p.id)}</p><div class="pp-desc">${paras(p.description)}</div>
@@ -62,7 +72,7 @@ ${recorded.length ? `<section class="pp-sec" aria-labelledby="pp-rec"><h2 id="pp
 <ol class="rule-list">${rules
     .map(
       (r) =>
-        `<li><div class="rl-head"><h3 class="rl-name" id="r-${escape(r.name)}"><code>${escape(r.name)}</code></h3><span class="sev ${r.severity}">${SEVERITY[r.severity] ?? r.severity}</span></div><p class="rl-reason">${escape(r.reason || "Matched by dcg’s structural analysis rather than a single pattern.")}</p>${r.explanation ? `<details><summary>Explanation</summary><div class="rl-expl">${escape(r.explanation)}</div></details>` : ""}</li>`,
+        `<li><div class="rl-head"><h3 class="rl-name" id="${escape(anchors.get(r)!)}"><code>${escape(r.name)}</code></h3><span class="sev ${r.severity}">${SEVERITY[r.severity] ?? r.severity}</span></div><p class="rl-reason">${escape(r.reason || "Matched by dcg’s structural analysis rather than a single pattern.")}</p>${r.explanation ? `<details><summary>Explanation</summary><div class="rl-expl">${escape(r.explanation)}</div></details>` : ""}</li>`,
     )
     .join("")}</ol></section>
 ${p.safeNames.length ? `<section class="pp-sec" aria-labelledby="pp-safe"><h2 id="pp-safe" class="d4">Safe patterns</h2><p class="pp-sub">Checked first. A command that matches one is never blocked by this pack.</p><ul class="safe-list">${p.safeNames.map((s) => `<li><code>${escape(s)}</code></li>`).join("")}</ul></section>` : ""}

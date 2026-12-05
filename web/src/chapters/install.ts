@@ -18,7 +18,7 @@ const step = (n: number, title: string, body: string) =>
   `<li class="istep"><span class="istep-n" aria-hidden="true">${n}</span><div class="istep-body"><h3>${title}</h3>${body}</div></li>`;
 
 function panels() {
-  const script = `<ol class="isteps">${step(1, "Install minisign", `<p>${copy("The recipe uses it to check the installer’s signature. Get it from your package manager.")}</p>${code("brew install minisign      # macOS\nsudo apt install minisign  # Debian, Ubuntu")}`)}${step(
+  const script = `<ol class="isteps">${step(1, "Install minisign", `<p>${copy("The recipe uses it to check the installer’s signature. Get it from your package manager.")}</p>${code("brew install minisign", { label: "macOS", prompt: true })}${code("sudo apt install minisign", { label: "Debian, Ubuntu", prompt: true })}`)}${step(
     2,
     "Define the verified installer",
     `<p>${copy(
@@ -67,8 +67,8 @@ function render() {
 <li><p>${copy("Turn on packs for your stack, then start your agent as usual.")}</p>${code("dcg packs --verbose", { prompt: true })}</li></ul>
 <p class="after-note">${copy(
     recipe.tag === release.tag
-      ? `Every channel above installs release ${release.version}, the release every verdict on this site comes from. Release signing key ID: \`${keyId}\`.`
-      : `The verified recipe pins ${recipe.tag}, the release the README currently verifies. Homebrew installs ${release.version}, the release every verdict on this site comes from. Release signing key ID: \`${keyId}\`.`,
+      ? `The verified script installs release ${release.version}, the release every verdict on this site was recorded from. Release signing key ID: \`${keyId}\`.`
+      : `The verified script pins ${recipe.tag}, the release the README currently verifies. The verdicts on this site were recorded from ${release.version}. Release signing key ID: \`${keyId}\`.`,
   )}</p></div>`;
   return `${chapterOpen(meta)}<section class="sec install-sec" aria-label="Install options"><div class="wrap"><div class="install" data-fig="install" id="fig-install"><div class="itabs" role="tablist" aria-label="Install method">${tabs}</div><div class="ipanels">${bodies}</div></div>${after}</div></section>${chapterClose}`;
 }

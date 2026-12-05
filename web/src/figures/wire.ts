@@ -19,9 +19,11 @@ export default function mount(root: HTMLElement) {
     const v = views[agent]!;
     field("name").textContent = v.name;
     field("quirk").textContent = v.quirk;
-    field("install").textContent = v.install;
+    field("install").innerHTML = v.install;
     field("where").textContent = v.where;
     field("view").innerHTML = v[which];
+    // A short status instead of a live region over the whole request and answer.
+    field("said").textContent = `${v.name}, ${which === "deny" ? "blocked" : "allowed"} command: request and answer shown.`;
   };
   for (const b of root.querySelectorAll<HTMLButtonElement>("[data-agent]"))
     b.addEventListener("click", () => {

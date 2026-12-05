@@ -52,9 +52,14 @@ function share(): Shell["share"] {
   };
 }
 const rel = { version: release.version, date: release.tagDate };
+/** A pack's one-line description as a sentence, for a meta description that goes on after it. */
+const sentence = (s: string) => (/[.!?]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`);
 const page = (o: Omit<Shell, "version" | "share" | "release">) => emit(`${o.path}index.html`.replace(/^\//, ""), shell({ ...o, share: share(), version: asset, release: rel }));
-// The class is set before the first paint, so content waits for its entrance only where scripts run.
-const js = `<script>document.documentElement.classList.add("js")</script>`;
+// The class is set before the first paint, so content waits for its entrance only where scripts run. Module scripts
+// run before DOMContentLoaded, so if the page's module has not marked the page "ready" by then (it failed, was
+// blocked, or the browser has no modules) the class comes off and everything is shown as plain HTML. A slow network
+// only delays that moment; it never strips the class and puts it back.
+const js = `<script>(function(d){d.classList.add("js");document.addEventListener("DOMContentLoaded",function(){if(!d.classList.contains("ready"))d.classList.remove("js")})})(document.documentElement)</script>`;
 const script = (name: string) => `<link rel="modulepreload" href="${entry[name]}"><script type="module" src="${entry[name]}" onerror="document.documentElement.classList.remove('js')"></script>`;
 
 page({
@@ -71,12 +76,12 @@ page({
   body: packsIndex(),
   head: `${js}<link rel="stylesheet" href="${asset("/packs.css")}">${script("packs")}`,
 });
-packs.forEach((p, i) =>
+packs.forEach((p) =>
   page({
     path: packUrl(p.id),
     title: `${p.name} pack (${p.id})`,
-    description: `${p.description.split("\n")[0]} ${p.destructive} blocking rules and ${p.safe} safe patterns in dcg’s ${p.id} pack.`,
-    body: packPage(p, i),
+    description: `${sentence(p.description.split("\n")[0]!)} ${p.destructive} blocking rules and ${p.safe} safe patterns in dcg’s ${p.id} pack.`,
+    body: packPage(p),
     head: `<link rel="stylesheet" href="${asset("/packs.css")}">`,
   }),
 );
@@ -88,14 +93,18 @@ emit(
     share: share(),
     version: asset,
     release: rel,
+    noindex: true,
     head: `<link rel="stylesheet" href="${asset("/packs.css")}">`,
     body: `<div class="page-head missing"><div class="wrap"><p class="kick"><span class="lamp-dot on" aria-hidden="true"></span>404</p><h1 class="d2">Nothing at <em class="g">this path</em>.</h1><p class="lede">The page may have moved, or the link may have a typo. Nothing was deleted, we checked.</p><div class="cta"><a class="btn go" href="/">Go to the overview${icon("right")}</a><a class="btn" href="/packs/">Browse the packs</a></div></div></div>`,
   }),
 );
 
 /* ---------- Files ---------- */
-cpSync(join(root, "static"), out, { recursive: true });
-if (existsSync(join(root, "media"))) cpSync(join(root, "media"), join(out, "media"), { recursive: true, filter: (f) => !f.endsWith(".DS_Store") });
+const notFinderJunk = (f: string) => !/(^|\/)(\.DS_Store|\._[^/]*)$/.test(f);
+cpSync(join(root, "static"), out, { recursive: true, filter: notFinderJunk });
+// The share card's facts file is for src/check.ts, not for visitors.
+if (existsSync(join(root, "media")))
+  cpSync(join(root, "media"), join(out, "media"), { recursive: true, filter: (f) => notFinderJunk(f) && !f.endsWith(".card.json") });
 for (const [font, pkg, file] of [
   ["inter-latin", "inter", "inter-latin-opsz-normal"],
   ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],
@@ -110,6 +119,11 @@ emit(
   `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls.map((p) => `<url><loc>${escape(origin + p)}</loc></url>`).join("")}</urlset>`,
 );
 emit("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
-// Read by hosts that take a headers file; everything under these paths has a hash in its name.
-emit("_headers", "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n");
+// Read by hosts that take a headers file. Files under /assets/ have a content hash in their names, so they never
+// change. The fonts keep stable names (the stylesheet and the preload links point at them), so they are cached for a
+// week and then revalidated, which picks up a new version after a dependency update.
+emit(
+  "_headers",
+  "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/fonts/*\n  Cache-Control: public, max-age=604800\n",
+);
 console.log(`Built ${urls.length} pages from dcg ${release.version}: ${totals.packs} packs, ${totals.destructive} rules.`);

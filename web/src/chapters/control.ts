@@ -41,14 +41,17 @@ function anatomyFigure() {
     n++;
     return `<span class="ln hot" data-n="${k}"><i class="pin" aria-hidden="true">${k}</i>${escape(line)}</span>`;
   });
+  if (used.length !== NOTES.length)
+    throw new Error(`The recorded panel no longer has every annotated part (found ${used.length} of ${NOTES.length}). Update NOTES in control.ts.`);
   const legend = used
     .sort((a, b) => a[0] - b[0])
-    .map(([k, label]) => `<li data-n="${k}"><i class="pin" aria-hidden="true">${k}</i>${escape(label)}</li>`)
+    // Focusable, so a keyboard or a tap can light a note's line as a pointer does (home.css).
+    .map(([k, label]) => `<li data-n="${k}" tabindex="0"><i class="pin" aria-hidden="true">${k}</i>${escape(label)}</li>`)
     .join("");
   const explainLines = samples.explain.text.split("\n");
   return figure({
     name: "anatomy",
-    todo: "Hover a note to find it in the panel. This is what a person sees on the terminal when dcg blocks.",
+    todo: "Point at, tap or tab to a note to find it in the panel. This is what a person sees on the terminal when dcg blocks.",
     kind: "recorded",
     note: `Recorded from release ${release.version} for \`${samples.explain.cmd}\`. The agent receives the same facts as plain text, shown in [What the agent sees](#replay).`,
     body: `<div class="anatomy"><div class="anatomy-panel"><pre class="panel-pre"><code>${lines.join("\n")}</code></pre></div><ol class="anatomy-legend">${legend}</ol></div>
@@ -57,7 +60,10 @@ function anatomyFigure() {
 }
 
 function exceptionsFigure() {
-  const code6 = verdictOf("reset-hard").allowOnce ?? "123456";
+  const code6 = verdictOf("reset-hard").allowOnce;
+  if (!code6) throw new Error("The reset-hard recording has no allow-once code. Run `bun run record`.");
+  // An expiry that is still ahead of anyone reading about this release: the January after the year it was tagged.
+  const expires = `${Number(release.tagDate.slice(0, 4)) + 1}-01-31T00:00:00Z`;
   const cards: [string, string, string, string][] = [
     [
       "Once",
@@ -68,7 +74,7 @@ function exceptionsFigure() {
     [
       "Always, with a reason",
       "For a rule your workflow trips on purpose. Entries name the rule, carry a reason, and can be limited to a repository and given an expiry.",
-      `dcg allowlist add core.git:reset-hard \\\n  -r "CI resets its scratch clone" \\\n  --path "$PWD" --path "$PWD/**" \\\n  --expires 2027-01-31T00:00:00Z`,
+      `dcg allowlist add core.git:reset-hard \\\n  -r "CI resets its scratch clone" \\\n  --path "$PWD" --path "$PWD/**" \\\n  --expires ${expires}`,
       "Lists, validation and pruning of expired entries are built in.",
     ],
     [

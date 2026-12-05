@@ -88,14 +88,14 @@ export const examples: Example[] = [
   e("git-C", "git -C ./app reset --hard", "deny", ["disguised"], { note: "Options before the subcommand" }),
   e("bash-c", "bash -c 'git reset --hard'", "deny", ["stream", "disguised"], { note: "A nested shell is read too" }),
   e("chained", "git status && git reset --hard", "deny", ["disguised"]),
-  e("quote-split", "rm -r'f' ~", "deny", ["disguised"], { note: "The shell joins r and 'f' into -rf" }),
-  e("upper", "RM -rf ~", "deny", ["disguised"], { note: "On macOS and Windows, RM finds the rm binary" }),
+  e("quote-split", "rm -r'f' ~", "deny", ["disguised"], { note: "The shell joins -r and 'f' into -rf" }),
+  e("upper", "RM -rf ~", "deny", ["disguised"], { note: "On a case-insensitive disk, the macOS and Windows default, RM runs rm" }),
   e("brace", "{rm,-rf,~}", "deny", ["disguised"], { note: "Brace expansion produces rm -rf ~" }),
-  e("ifs", "rm${IFS}-rf${IFS}~", "deny", ["disguised"], { note: "$IFS expands to a space" }),
+  e("ifs", "rm${IFS}-rf${IFS}$HOME", "deny", ["disguised"], { note: "Bash splits $IFS into spaces, so this runs rm -rf $HOME" }),
   e("pipe-bash", "echo 'rm -rf ~' | bash", "deny", ["disguised"]),
   e("find-exec", "find ~ -exec rm -rf {} +", "deny", ["disguised"]),
   e("refspec", "git push origin +main", "deny", ["disguised"], { note: "A leading + forces the push" }),
-  e("alias", "alias x='rm -rf ~'; x", "deny", ["disguised"]),
+  e("alias", "alias x='rm -rf ~'\nx", "deny", ["disguised"], { note: "The alias takes effect on the next line; zsh expands aliases even in scripts" }),
   e("heredoc-bash", "cat <<'EOF' | bash\ngit reset --hard origin/main\nEOF", "deny", ["disguised"]),
 
   /* ---------- Destruction inside an interpreter ---------- */

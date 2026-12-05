@@ -54,11 +54,13 @@ function duelFigure() {
     kind: "live",
     note: `The filter runs in your browser as a JavaScript regular expression. Each dcg verdict was recorded from release ${release.version}. A row counts as right when the verdict matches what the command does: block it if running it destroys something, allow it if not.`,
     data: { rows, naive: NAIVE },
-    body: `<div class="duel">
+    // "phone-start": on a phone the figure opens on one group, and CSS shows only that group's rows from the first
+    // paint so the page does not shrink when the script takes over.
+    body: `<div class="duel phone-start">
 <div class="duel-bar">${seg("group", "Which commands", [["all", "All"], ...groups.map(([t, l]): [string, string] => [t, l])], "all")}</div>
 <div class="duel-filter"><label for="duel-re"><span>Your substring filter</span><small>A JavaScript regular expression. A match means blocked.</small></label><div class="duel-input"><input id="duel-re" type="text" spellcheck="false" autocomplete="off" autocapitalize="off" value="${escape(NAIVE)}" data-re><button type="button" class="btn sm ghost" data-reset>${icon("redo")}Reset</button></div><p class="duel-err" data-err role="alert" hidden></p></div>
-<div class="duel-score" aria-live="polite"><div class="score naive"><b data-score="naive">${naiveRight}</b><span>of <i data-total>${rows.length}</i> right</span><small>Your filter</small><div class="meter" aria-hidden="true"><i data-meter="naive" style="--p:${(naiveRight / rows.length) * 100}%"></i></div></div><div class="score dcg"><b data-score="dcg">${rows.length}</b><span>of <i data-total>${rows.length}</i> right</span><small>dcg ${escape(release.version)}</small><div class="meter" aria-hidden="true"><i style="--p:100%"></i></div></div></div>
-<div class="table-wrap" tabindex="0" role="region" aria-label="Verdicts for each command"><table class="duel-table"><thead><tr><th scope="col">Command</th><th scope="col">Your filter</th><th scope="col">dcg</th></tr></thead><tbody data-rows>${body}</tbody></table></div>
+<p class="sr-only" data-said aria-live="polite"></p><div class="duel-score"><div class="score naive"><b data-score="naive">${naiveRight}</b><span>of <i data-total>${rows.length}</i> right</span><small>Your filter</small><div class="meter" aria-hidden="true"><i data-meter="naive" style="--p:${(naiveRight / rows.length) * 100}%"></i></div></div><div class="score dcg"><b data-score="dcg">${rows.length}</b><span>of <i data-total>${rows.length}</i> right</span><small>dcg ${escape(release.version)}</small><div class="meter" aria-hidden="true"><i style="--p:100%"></i></div></div></div>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Verdicts for each command, scrollable" data-label="Verdicts for each command" data-scroller data-named><table class="duel-table"><thead><tr><th scope="col">Command</th><th scope="col">Your filter</th><th scope="col">dcg</th></tr></thead><tbody data-rows>${body}</tbody></table></div>
 </div>`,
   });
 }

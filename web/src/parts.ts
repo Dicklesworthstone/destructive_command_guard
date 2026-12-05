@@ -87,7 +87,7 @@ export function figure(o: {
   const mount = o.mount ?? o.data !== undefined;
   return `<figure class="fig reveal ${o.className ?? ""}" id="fig-${o.name}"${mount ? ` data-fig="${o.name}"` : ""}>
 <header class="fig-head"><p class="todo">${copy(o.todo)}</p>${o.kind ? `<span class="tagged ${o.kind}">${KIND[o.kind]}</span>` : ""}</header>
-<div class="fig-body">${o.body}</div>${o.note ? `<figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}${data}</figure>`;
+<div class="fig-body">${o.body}</div>${data}${o.note ? `<figcaption class="fig-foot">${copy(o.note)}</figcaption>` : ""}</figure>`;
 }
 
 /** JSON that is safe inside a `<script>` element. */

@@ -144,6 +144,18 @@
     --gate: 0.62;
   }
 }
+/* The narrowest phones: the gate moves right and chips get smaller, so a stopped `git reset --hard HEAD~3` fits
+   before the gate and its rule name after it. */
+@media (max-width: 379px) {
+  .stream {
+    --gate: 0.66;
+  }
+  .stream .chip {
+    font-size: 0.72rem;
+    padding: 0 0.6rem;
+    gap: 0.4rem;
+  }
+}
 .stream-head {
   position: relative;
   height: 1.6rem;
@@ -163,8 +175,6 @@
   padding: 0 0.5rem;
   background: rgb(255 138 61 / 0.1);
   border-radius: 6px;
-}
-.gate-name {
   transition: background 0.25s, color 0.25s, box-shadow 0.25s;
 }
 .stream.blocking .gate-name {
@@ -224,9 +234,12 @@
   font: 520 0.8rem/1 var(--mono);
   color: var(--soft);
   white-space: nowrap;
-  cursor: pointer;
   user-select: none;
   will-change: transform;
+}
+/* Only once a script listens: then a click opens the chip in the console below. */
+.stream.clickable .chip {
+  cursor: pointer;
 }
 .stream.live .chip {
   left: 0;
@@ -264,6 +277,28 @@
   color: var(--deny);
   white-space: nowrap;
   pointer-events: none;
+}
+@media (max-width: 639px) {
+  /* Past the gate there is room for about seventeen characters: show the rule's name, truncated if need be. */
+  .chip-rule {
+    left: calc(100% + 0.9rem);
+    max-width: calc((1 - var(--gate)) * (100vw - 2 * var(--gutter)) - 1.6rem);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-size: 0.64rem;
+  }
+  .chip-rule .rp {
+    display: none;
+  }
+  /* In the still, passed chips sit against the right edge so none is cut off, and the chips still on their way in
+     are left out: on the narrowest phones they would overlap the passed ones. */
+  .stream:not(.live) .chip.pass {
+    left: auto;
+    right: 0.6rem;
+  }
+  .stream:not(.live) .chip.come {
+    display: none;
+  }
 }
 .chip.drop {
   opacity: 0;
@@ -489,23 +524,22 @@
 /* Four items: one, two or four across, never three and an orphan. */
 .stats,
 .setup-steps {
-  grid-template-columns: minmax(0, 1fr) !important;
+  grid-template-columns: minmax(0, 1fr);
 }
 @media (min-width: 560px) {
   .stats,
   .setup-steps {
-    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 @media (min-width: 1000px) {
   .stats,
   .setup-steps {
-    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
 .stats {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
   gap: 1px;
   margin: clamp(2.5rem, 5vw, 4rem) 0 0;
   border-radius: 1.2rem;
@@ -736,7 +770,9 @@
   display: grid;
   gap: 1rem;
 }
-.tabbed .inc-panel:not(.on) {
+/* Tab panels collapse from the first paint wherever scripts run (the head sets .js), not when the figure mounts:
+   a figure that shrank on mounting would move the page under a reader who followed a #link further down. */
+.js .inc-panel:not(.on) {
   display: none;
 }
 .inc-panel {
@@ -833,15 +869,23 @@
 .term-bar span {
   margin-left: 0.5rem;
 }
+/* With scripts, fixed heights: stepping through the session never changes the figure's size, so nothing below it
+   moves. Without them, the whole session is printed at its natural height. */
 .transcript {
   display: grid;
   align-content: start;
   gap: 0.95rem;
   padding: 1rem 1.05rem;
-  min-height: 22rem;
-  max-height: 30rem;
-  overflow-y: auto;
   font-size: 0.86rem;
+}
+.js .transcript {
+  height: 26rem;
+  overflow-y: auto;
+}
+@media (max-width: 699px) {
+  .js .transcript {
+    height: 22rem;
+  }
 }
 .t-step[hidden] {
   display: none;
@@ -912,6 +956,7 @@
 }
 .replay-ctl {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
   padding: 0.7rem 0.9rem;
@@ -923,6 +968,7 @@
   margin-left: auto;
   font: 550 0.78rem/1 var(--mono);
   color: var(--faint);
+  white-space: nowrap;
 }
 .replay-reply {
   display: grid;
@@ -930,10 +976,20 @@
   gap: 0.6rem;
 }
 .reply-box {
+  display: flex;
+  flex-direction: column;
   border-radius: 14px;
   border: 1px solid var(--line);
   background: var(--raise);
   overflow: hidden;
+}
+.js .reply-box {
+  height: 30rem;
+}
+@media (max-width: 699px) {
+  .js .reply-box {
+    height: 24rem;
+  }
 }
 .reply-cmd {
   padding: 0.75rem 1rem;
@@ -950,8 +1006,9 @@
   box-shadow: inset 3px 0 0 var(--deny);
 }
 .reply-text {
+  flex: 1;
+  min-height: 0;
   padding: 0.9rem 1rem;
-  max-height: 25rem;
   overflow: auto;
   font-size: 0.79rem;
   line-height: 1.6;
@@ -1167,6 +1224,10 @@
     border-radius: 12px;
     border: 1px solid var(--line);
     background: var(--raise);
+  }
+  /* The group duel.ts opens with on a phone, shown before it runs (see precision.ts). */
+  .js .duel.phone-start .duel-table tr:not([data-group="disguised"]) {
+    display: none;
   }
   .duel-table td {
     padding: 0;
@@ -1490,7 +1551,6 @@
 .setup-steps {
   display: grid;
   gap: 1px;
-  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
   background: var(--line);
   border-radius: 14px;
   overflow: hidden;
@@ -1789,17 +1849,24 @@
   transform: none;
   flex: none;
 }
-.anatomy-legend li:hover {
+/* Pointing at a note, tapping it, or tabbing to it lights its line in the panel. */
+.anatomy-legend li:hover,
+.anatomy-legend li:focus {
   border-color: color-mix(in oklab, var(--chapter) 60%, transparent);
   background: var(--panel);
+  outline: none;
 }
-.anatomy:has(.anatomy-legend li[data-n="1"]:hover) .ln[data-n="1"],
-.anatomy:has(.anatomy-legend li[data-n="2"]:hover) .ln[data-n="2"],
-.anatomy:has(.anatomy-legend li[data-n="3"]:hover) .ln[data-n="3"],
-.anatomy:has(.anatomy-legend li[data-n="4"]:hover) .ln[data-n="4"],
-.anatomy:has(.anatomy-legend li[data-n="5"]:hover) .ln[data-n="5"],
-.anatomy:has(.anatomy-legend li[data-n="6"]:hover) .ln[data-n="6"],
-.anatomy:has(.anatomy-legend li[data-n="7"]:hover) .ln[data-n="7"] {
+.anatomy-legend li:focus-visible {
+  outline: 2px solid var(--chapter);
+  outline-offset: 2px;
+}
+.anatomy:has(.anatomy-legend li[data-n="1"]:is(:hover, :focus)) .ln[data-n="1"],
+.anatomy:has(.anatomy-legend li[data-n="2"]:is(:hover, :focus)) .ln[data-n="2"],
+.anatomy:has(.anatomy-legend li[data-n="3"]:is(:hover, :focus)) .ln[data-n="3"],
+.anatomy:has(.anatomy-legend li[data-n="4"]:is(:hover, :focus)) .ln[data-n="4"],
+.anatomy:has(.anatomy-legend li[data-n="5"]:is(:hover, :focus)) .ln[data-n="5"],
+.anatomy:has(.anatomy-legend li[data-n="6"]:is(:hover, :focus)) .ln[data-n="6"],
+.anatomy:has(.anatomy-legend li[data-n="7"]:is(:hover, :focus)) .ln[data-n="7"] {
   background: rgb(182 156 255 / 0.32);
 }
 details.explain {
@@ -1967,13 +2034,13 @@ details.explain .panel-pre {
 .scan-files {
   margin-top: 0.8rem;
 }
-.tabbed .scan-file:not(.on) {
+.js .scan-file:not(.on) {
   display: none;
 }
 .scan-file + .scan-file {
   margin-top: 0.8rem;
 }
-.tabbed .scan-file + .scan-file {
+.js .scan-file + .scan-file {
   margin-top: 0;
 }
 .scan-pre {
@@ -2027,6 +2094,14 @@ details.explain .panel-pre {
   border: 1px solid var(--line);
   font-size: 0.8rem;
   color: var(--soft);
+  overflow-x: auto;
+}
+@media (max-width: 399px) {
+  /* The summary lines are a little wider than the narrowest phones. Wrapping beats a sideways scroll here. */
+  .scan-sum {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
 }
 .elsewhere {
   display: grid;
@@ -2060,9 +2135,6 @@ details.explain .panel-pre {
   padding: 0.3rem 0.55rem;
   border-radius: 7px;
   border: 1px solid var(--line);
-}
-.elsewhere .el-cmd {
-  display: inline-block;
   margin-top: 0.55rem;
   font-size: 0.8rem;
   color: var(--soft);
@@ -2460,7 +2532,7 @@ details.explain .panel-pre {
     align-items: center;
   }
 }
-.tabbed .ipanel:not(.on) {
+.js .ipanel:not(.on) {
   display: none;
 }
 .ipanel {
@@ -2469,7 +2541,7 @@ details.explain .panel-pre {
 .ipanel + .ipanel {
   border-top: 1px solid var(--line);
 }
-.tabbed .ipanel + .ipanel {
+.js .ipanel + .ipanel {
   border-top: 0;
 }
 .isteps {

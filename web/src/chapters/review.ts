@@ -1,6 +1,6 @@
 import { release, samples } from "../data";
 import { escape } from "../layout";
-import { chapterClose, chapterOpen, copy, figure, icon, section, type Chapter, type IconName } from "../parts";
+import { chapterClose, chapterOpen, copy, figure, icon, section, spell, type Chapter, type IconName } from "../parts";
 
 const meta: Chapter = {
   id: "review",
@@ -29,7 +29,7 @@ function scanFigure() {
   const tabs = names
     .map((name, i) => {
       const n = byFile.get(name)?.size ?? 0;
-      return `<button type="button" role="tab" id="scan-tab-${i}" aria-controls="scan-file-${i}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}">${icon("file")}${escape(name)}<span class="${n ? "n bad" : "n"}">${n || "0"}</span></button>`;
+      return `<button type="button" role="tab" id="scan-tab-${i}" aria-controls="scan-file-${i}" aria-selected="${i === 0}" tabindex="${i === 0 ? 0 : -1}">${icon("file")}${escape(name)}<span class="${n ? "n bad" : "n"}">${n}<span class="sr-only"> ${n === 1 ? "finding" : "findings"}</span></span></button>`;
     })
     .join("");
   const panels = names
@@ -42,7 +42,9 @@ function scanFigure() {
           return `<span class="sl${hit ? " hit" : ""}"><i>${k + 1}</i>${escape(l) || " "}${hit ? `<b class="sl-rule">${escape(hit.rule_id)}</b>` : ""}</span>`;
         })
         .join("");
-      const empty = hits.size ? "" : `<p class="scan-clean">${icon("check")}No findings. The comment is skipped and the path under <code>/tmp</code> is allowed.</p>`;
+      // The one clean file is there to show what scan leaves alone; say what that is.
+      const why = name === "scripts/notes.sh" ? " The comment is skipped and the path under <code>/tmp</code> is allowed." : "";
+      const empty = hits.size ? "" : `<p class="scan-clean">${icon("check")}No findings.${why}</p>`;
       return `<div class="scan-file${i === 0 ? " on" : ""}" role="tabpanel" id="scan-file-${i}" aria-labelledby="scan-tab-${i}" tabindex="0"><pre class="scan-pre"><code>${body}</code></pre>${empty}</div>`;
     })
     .join("");
@@ -52,7 +54,7 @@ function scanFigure() {
     todo: "Open each file in a small repository. Highlighted lines are what `dcg scan` reported.",
     kind: "recorded",
     mount: true,
-    note: `Findings recorded from release ${release.version} running \`dcg scan --paths .\` over these five files, which exited ${samples.scan.exit} because it found blocking commands.`,
+    note: `Findings recorded from release ${release.version} running \`dcg scan --paths .\` over these ${spell(names.length)} files, which exited ${samples.scan.exit} because it found blocking commands.`,
     body: `<div class="scan"><div class="scan-tabs" role="tablist" aria-label="Files">${tabs}</div><div class="scan-files">${panels}</div><pre class="scan-sum"><code>${escape(summary.join("\n"))}</code></pre></div>`,
   });
 }
