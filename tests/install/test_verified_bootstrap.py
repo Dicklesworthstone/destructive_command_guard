@@ -4,14 +4,14 @@ Run with Python 3 and minisign on PATH:
     python3 -m unittest discover -s tests/install -p test_verified_bootstrap.py -v
 
 DCG_TEST_MINISIGN may name a verifier installed outside PATH. Optional
-DCG_TEST_RELEASE_ASSETS points at downloaded v0.17.2 assets for an additional
+DCG_TEST_RELEASE_ASSETS points at downloaded v0.18.0 assets for an additional
 real-release authentication check; the published script's execution boundary is
 intercepted in that check. DCG_TEST_POWERSHELL adds an engine outside PATH;
 available pwsh and Windows PowerShell are both exercised. DCG_TEST_WINDOWS_DOC
 selects another documentation snapshot for regression/mutation checks.
 
 Only DCG_TEST_NATIVE_WINDOWS_INSTALL=1 on native Windows enables a real public
-v0.17.2 install, into a retained scratch destination with -NoConfigure and no
+v0.18.0 install, into a retained scratch destination with -NoConfigure and no
 self-healing. This opt-in test leaves the documented trust root and download
 path intact, and adds only isolation arguments at the child-process boundary.
 
@@ -40,10 +40,10 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "v0.17.2"
+VERSION = "v0.18.0"
 PUBLIC_KEY = "RWSoYi6NXJWzaRs1mJmOwwXrZfPWcq6MXnQlNMLBYKzlIQTLwuVQG6uO"
-INSTALLER_SHA256 = "3c27d0126882cc72ff05937529b3e4a0a894edf922322287e43e60742bea611d"
-POWERSHELL_SHA256 = "cc519d53147d49f3fe4f309bdf4ba716f4f453ac791fc4c59d560d238f98ad98"
+INSTALLER_SHA256 = "e3d07c85e4db0c2fb29c97d92d0d711831c5724b4e4436510d45391b9c77fb12"
+POWERSHELL_SHA256 = "1b74f3e139f040b6505aad568dc3077bd1d12a7858b1da6fa116c51d8d5cd7c5"
 BASE_URL = (
     "https://github.com/Dicklesworthstone/destructive_command_guard"
     f"/releases/download/{VERSION}"
@@ -600,7 +600,7 @@ class DocumentedPowerShellTests(PowerShellBootstrapTestCase):
 
     @unittest.skipUnless(os.environ.get("DCG_TEST_NATIVE_WINDOWS_INSTALL") == "1",
                          "Opt-in native Windows installation: set DCG_TEST_NATIVE_WINDOWS_INSTALL=1")
-    def test_native_public_v0160_install_in_scratch_without_hook_changes(self):
+    def test_native_public_release_install_in_scratch_without_hook_changes(self):
         self.assertEqual(os.name, "nt", "Requested native installation must run on a Windows host")
         for shell in self.shells:
             with self.subTest(shell=shell):
