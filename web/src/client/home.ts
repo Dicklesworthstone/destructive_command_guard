@@ -1,7 +1,8 @@
-/** The home page's behaviour: entrances, the chapter marker, and figures that load as they come near. */
+/** The home page's behaviour: the chapter marker, and figures that load as they come near. Entrances are pure CSS
+ * (scroll-driven, in static/site.css). */
 
-// Tells the watchdog in the page head (src/build.ts) that this module runs, so content hidden for its entrance will
-// be shown by it.
+// Tells the watchdog in the page head (src/build.ts) that this module runs, so the page keeps its scripted form:
+// controls that need scripts, tab panels, and the scroll-driven entrances.
 document.documentElement.classList.add("js", "ready");
 
 const figures: Record<string, () => Promise<{ default: (root: HTMLElement) => void }>> = {
@@ -42,18 +43,6 @@ const near = new IntersectionObserver(
   { rootMargin: "700px 0px" },
 );
 for (const el of document.querySelectorAll<HTMLElement>("[data-fig]")) near.observe(el);
-
-const shown = new IntersectionObserver(
-  (entries) => {
-    for (const e of entries) {
-      if (!e.isIntersecting) continue;
-      shown.unobserve(e.target);
-      e.target.classList.add("seen");
-    }
-  },
-  { rootMargin: "0px 0px -6% 0px", threshold: 0.02 },
-);
-for (const el of document.querySelectorAll(".reveal")) shown.observe(el);
 
 // Marks the chapter being read in the header.
 const spies = [...document.querySelectorAll<HTMLElement>("[data-spy]")];

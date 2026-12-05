@@ -962,22 +962,47 @@ tbody th {
 }
 
 /* ---------- Entrances ---------- */
+/* A block fades in while its top edge travels the first 96px up from the bottom of the window, and a heading or a
+   chapter opener also rises 16px. The entrance follows the scroll position, not a clock, so no scroll is fast enough
+   to outrun it: a block is opaque before it reaches the part of the window being read (the top 80% of any window at
+   least 480px tall), and the compositor runs it. Reduced motion, print, browsers without scroll-driven animations,
+   and pages whose scripts did not run show every block as it is.
+   Two choices come from measuring Chrome during a fast scroll:
+   - The fill mode is none. Before its range a block lies wholly below the window, so it does not need to wait at the
+     first frame, and past its range the animation has no effect. Waiting at opacity 0 kept Chrome from rasterizing
+     the block until it entered, and about one frame in fifteen was dropped.
+   - Figures fade without the rise. While a layer's transform is animated, Chrome drops a frame rather than draw it
+     with a tile missing, and a large figure entering at speed often has one: the rise on figures dropped about one
+     frame in ninety. */
 @media (prefers-reduced-motion: no-preference) {
-  .js .reveal {
-    opacity: 0;
-    transform: translateY(16px);
-    transition: opacity 0.8s var(--ease), transform 0.8s var(--ease);
-  }
-  .js .reveal.seen {
-    opacity: 1;
-    transform: none;
+  @supports (animation-timeline: view()) {
+    .js .reveal {
+      animation-name: reveal;
+      animation-timing-function: var(--ease);
+      animation-fill-mode: none;
+      animation-timeline: view();
+      animation-range: entry 0% entry 96px;
+    }
+    .js .fig.reveal {
+      animation-name: reveal-fade;
+    }
   }
 }
-/* A printout has no scrolling to trigger an entrance. */
+@keyframes reveal {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+}
+@keyframes reveal-fade {
+  from {
+    opacity: 0;
+  }
+}
+/* A printout has no scrolling to drive an entrance. */
 @media print {
   .js .reveal {
-    opacity: 1 !important;
-    transform: none !important;
+    animation: none !important;
   }
   .top,
   .needs-js {
