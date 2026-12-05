@@ -44,25 +44,33 @@ const near = new IntersectionObserver(
 );
 for (const el of document.querySelectorAll<HTMLElement>("[data-fig]")) near.observe(el);
 
-// Marks the chapter being read in the header.
+// Marks the chapter being read in the header: the one that spans a line 38% of the way down the window. The observer's
+// root is shrunk to that line, so it speaks only when a chapter edge crosses it; scrolling within a chapter runs no
+// script and reads no layout. Percentages keep the line at 38% when the window is resized. Chrome rounds root margins
+// to whole pixels, so where 38% of the height has a fraction the line there is a pixel thick and the next chapter
+// lights a pixel of scroll sooner.
 const spies = [...document.querySelectorAll<HTMLElement>("[data-spy]")];
 const chapters = [...document.querySelectorAll<HTMLElement>("[data-chapter]")];
+const onLine = new Set<Element>();
 let current = "";
-let queued = 0;
-const spy = () => {
-  queued = 0;
-  const line = innerHeight * 0.38;
-  const hit = chapters.find((c) => {
-    const box = c.getBoundingClientRect();
-    return box.top <= line && box.bottom > line;
-  });
-  const id = hit?.dataset.chapter ?? "";
-  if (id === current) return;
-  current = id;
-  for (const a of spies) {
-    if (a.dataset.spy === id) a.setAttribute("aria-current", "true");
-    else a.removeAttribute("aria-current");
-  }
-};
-addEventListener("scroll", () => (queued ||= requestAnimationFrame(spy)), { passive: true });
-spy();
+const spy = new IntersectionObserver(
+  (entries) => {
+    for (const e of entries) {
+      if (e.isIntersecting) onLine.add(e.target);
+      else onLine.delete(e.target);
+    }
+    // A line has no height, so a chapter that ends exactly on it still touches it. Chapters follow one another
+    // without gaps, so at a boundary both touch the line, and the one that begins there is the one being read.
+    let hit: HTMLElement | undefined;
+    for (const c of chapters) if (onLine.has(c)) hit = c;
+    const id = hit?.dataset.chapter ?? "";
+    if (id === current) return;
+    current = id;
+    for (const a of spies) {
+      if (a.dataset.spy === id) a.setAttribute("aria-current", "true");
+      else a.removeAttribute("aria-current");
+    }
+  },
+  { rootMargin: "-38% 0px -62% 0px" },
+);
+for (const c of chapters) spy.observe(c);
