@@ -11,6 +11,129 @@ Repository: <https://github.com/Dicklesworthstone/destructive_command_guard>
 
 ---
 
+## [v0.18.0](https://github.com/Dicklesworthstone/destructive_command_guard/releases/tag/v0.18.0) -- 2026-12-05 [Release]
+
+This release lets operators declare local CLIs that read a heredoc as data
+(#684) and set the closing instruction of denial reasons (#679), reviews
+`rimraf` like `rm -rf` and checks the operands of the Trash utilities (#675),
+adds tmux server rules to the opt-in `system.processes` pack (#686), registers
+and checks Antigravity (`agy`) hooks on every platform (#677, #685), hardens
+heredoc pipeline evaluation, and removes several false blocks (#653, #664,
+#673, #674, #680, #681, #687).
+
+**Declared heredoc data receivers (#684).** A `[[heredoc.data_receivers]]`
+entry in the user, system or an explicit `DCG_CONFIG` file names a program,
+and optionally its subcommands, that reads stdin as data:
+
+```toml
+[[heredoc.data_receivers]]
+program = "mytool"
+subcommands = [["search"], ["task", "comment"]]
+reason = "These modes accept text on stdin and never execute it"
+```
+
+The quoted body of `mytool search - <<'EOF'` is then not judged as shell. The
+program word and the subcommand words must match in the command as it was
+submitted. No exemption applies through wrappers, a path-spoofed or rebound
+program (function, alias, `hash -p`, `PATH=`), a heredoc inside a nested
+shell's quoted script, an unquoted delimiter, a here-string, or a pipeline that
+runs the receiver's output. Commands after the terminator and other pipeline
+stages are still checked. A repository's automatically discovered `.dcg.toml`
+cannot add receivers. See [docs/configuration.md](docs/configuration.md).
+
+**Operator-set denial trailer (#679).** `[output] denial_trailer = "..."`
+replaces the closing instruction of every denial reason an agent reads, and
+`[rules."<pack_id>:<pattern_name>"] denial_trailer` sets it for one rule. An
+external pack's own `denial_trailer` still wins for its rules. This changes
+wording only; the command is still denied. A value must be 1 to 400
+characters with no control characters, otherwise the built-in text is used and
+`dcg config`/`dcg doctor` report it. A repository `.dcg.toml` cannot set it.
+For Codex, the stderr footer's "ask the user" sentence follows the configured
+text.
+
+**`rimraf` is reviewed like `rm -rf`, and Trash operands are checked (#675).**
+A new `core.filesystem:rimraf-general` rule (High) denies `rimraf` of anything
+outside a literal temp directory, also when a package runner starts it (`npx`,
+`pnpx`, `bunx`, `npm exec`/`npm x`, `pnpm`, `pnpm exec`/`dlx`, `yarn`,
+`yarn exec`/`dlx`/`run`, `bun x`/`bun run`). `trash`, `trash-put`,
+`gio trash` and moves into a platform Trash directory are denied as
+`core.filesystem:trash-unsafe-target` for an empty, dynamic, current-directory,
+home, root or broad operand; literal paths stay allowed. Installing the
+package and the word as data (`echo`, `grep`, a commit message) stay allowed.
+Projects whose agents run `rimraf dist` now get a denial; allowlist the command
+or the rule if that is intended.
+
+**tmux server protection (#686).** The opt-in `system.processes` pack now
+denies `tmux kill-server` (critical) and `tmux kill-session` (high), also
+through `sudo`, `command`, `TMUX_TMPDIR=`, `if-shell` and `set-hook`. Other tmux
+commands are unaffected. Machines that already enable `system.processes` get
+these rules on upgrade.
+
+**`kill -1` (#676).** The `kill-every-process` explanation now says that a
+leading `-1` is the signal (SIGHUP). A `-1` after a PID, as in
+`kill 12345 -1`, is a target for bash's `kill`, and is now denied.
+
+**Antigravity (`agy`) hooks (#677, #685).**
+- On Windows, `dcg install --agy` writes a handler that cmd.exe can run: the
+  absolute dcg path with no `shell` key. The PowerShell form failed every
+  shell call in agy.
+- `install.sh` registers a detected Antigravity on Linux and macOS (skipped
+  with `--no-configure`), and both installers check the registration before
+  reporting protection.
+- `dcg doctor` checks the effective `run_command` registration across user and
+  workspace hook files, validates every lifecycle handler, and repairs missing
+  or disabled dcg hooks without enabling or rewriting other handlers.
+  Uninstall clears registrations in both scopes.
+
+**`dcg doctor`** reports custom packs that fail to load (with the source path
+and loader error) in every output format, instead of marking pattern packs
+healthy, and reports an inherited `DCG_BYPASS` that turns hook mode off. Both
+stay errors under `--fix`.
+
+**Hardened heredoc pipeline evaluation.** Heredocs that feed a pipeline are
+judged in more of the forms that shells accept.
+
+**More precise analysis.**
+- Variable assignments are credited only where the shell applies them (not
+  from a pipeline stage, a background job, a skipped branch or a comment) when
+  dcg resolves `rm`, `mv` and redirect targets.
+- Embedded-code analysis that runs out of its structural bounds (parser size,
+  traversal or protected-write scan limits) is reported as incomplete and is
+  never treated as clean.
+
+**False blocks removed.**
+- A new file in the home directory created with `>` stays allowed when the
+  command also redirects stderr, before or after it (`2>/dev/null`, `2>&1`, a
+  temp or relative file) (#681).
+- A heredoc given to a script or `ssh 'bash -s'` is no longer labelled by
+  language-looking words in its own body; destructive bodies are still denied
+  (#687).
+- An executable bound to a literal (`T=/usr/bin/true; $T -d | cat`) keeps
+  that proof in a pipeline, so its `-d`/`-D`/`-f` operands are not read as
+  `git branch` flags (#680).
+- Literal Python in a read-only final pipeline filter (`... | python3 -c '...'`)
+  is recognized, including a backtick inside it (#653).
+- Python heredocs that write literal prose to documentation files with
+  `pathlib`, or append text with `+=`, are data (#664).
+- Python helpers that read a known file keep their identity, and a structural
+  analysis limit is reported as such rather than as a failure to analyse (#673).
+- A quoted heredoc fed to `node` with runtime options (`--input-type=module`
+  and others) is judged as JavaScript (#674).
+
+**Allowlists (#661).** A rule entry for `heredoc.posix:substitution-unverified`
+now takes effect. It waives only the substitutions dcg could not parse;
+parseable substitutions elsewhere in the command are still checked. Opaque
+long-option values are checked the same way whatever packs are enabled, and
+`dcg corpus --use-allowlist` runs a corpus against the active layered
+allowlist.
+
+**Installer.** `install.sh` recovers a lock whose pid file is empty or
+missing. Such a lock (left by a full disk or a run killed at the wrong moment)
+made every later run fail with "Another installer is running".
+
+**Dependencies.** toml 1.2.3, toml_edit 0.25.21, sha2 0.11.2, vergen-gix
+10.1.0.
+
 ## [v0.17.2](https://github.com/Dicklesworthstone/destructive_command_guard/releases/tag/v0.17.2) -- 2026-11-25 [Release]
 
 This patch release adds the opt-in `system.processes` pack, analyzes more
