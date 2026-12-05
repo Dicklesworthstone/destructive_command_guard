@@ -1,0 +1,28 @@
+{
+  "name": "dcg-tool-website",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "record": "bun src/record.ts",
+    "build": "bun src/build.ts && pagefind --site out --quiet && bun src/check.ts",
+    "test": "tsc && bun test src",
+    "dev": "bun run build && bun src/serve.ts",
+    "serve": "bun src/serve.ts",
+    "stills": "bun src/stills.ts",
+    "smoke": "bun src/smoke.ts",
+    "deploy": "bun run build && wrangler deploy"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "5.2.8",
+    "@fontsource-variable/jetbrains-mono": "5.2.8",
+    "markdown-it": "15.0.3"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "@types/markdown-it": "14.1.2",
+    "pagefind": "1.6.0",
+    "playwright-core": "1.65.1",
+    "typescript": "5.9.3",
+    "wrangler": "4.166.0"
+  }
+}

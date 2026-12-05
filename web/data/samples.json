@@ -1,0 +1,155 @@
+{
+ "dcg": {
+  "version": "0.17.2",
+  "tag": "v0.17.2",
+  "sha": "208ce822b171be5924555e0725df1a5933a49a0b",
+  "tagDate": "2026-11-25",
+  "recorded": "2026-12-05"
+ },
+ "source": {
+  "tests": 7936,
+  "corpusCases": 732,
+  "fuzzTargets": 11,
+  "commits": 3292,
+  "releases": 97,
+  "rustFiles": 206,
+  "forbidUnsafe": true,
+  "harnessAgents": [
+   "Claude Code / VS Code Copilot Chat",
+   "Factory Droid Execute",
+   "Codex CLI",
+   "Gemini CLI",
+   "GitHub Copilot CLI",
+   "Reasonix",
+   "Hermes Agent",
+   "Grok (xAI)",
+   "Antigravity CLI (agy)",
+   "Crush (Charm)",
+   "Oh My Pi (omp)"
+  ],
+  "budgets": [
+   {
+    "name": "QUICK_REJECT",
+    "target": 1,
+    "warning": 5,
+    "panic": 50
+   },
+   {
+    "name": "FAST_PATH",
+    "target": 75,
+    "warning": 150,
+    "panic": 500
+   },
+   {
+    "name": "PATTERN_MATCH",
+    "target": 100,
+    "warning": 250,
+    "panic": 1000
+   },
+   {
+    "name": "HEREDOC_TRIGGER",
+    "target": 5,
+    "warning": 10,
+    "panic": 100
+   },
+   {
+    "name": "HEREDOC_EXTRACT",
+    "target": 200,
+    "warning": 500,
+    "panic": 2000
+   },
+   {
+    "name": "LANGUAGE_DETECT",
+    "target": 20,
+    "warning": 50,
+    "panic": 200
+   },
+   {
+    "name": "FULL_HEREDOC_PIPELINE",
+    "target": 5000,
+    "warning": 15000,
+    "panic": 20000
+   }
+  ],
+  "hookBudgetMs": 1000,
+  "presetBudgetMs": 3000,
+  "minHookMs": 10
+ },
+ "explain": {
+  "cmd": "git reset --hard HEAD~3",
+  "text": "══════════════════════════════════════════════════════════════════\nDCG EXPLAIN\n══════════════════════════════════════════════════════════════════\n\nDecision: DENY\nLatency:  5.2ms\n\n─── Command ───────────────────────────────────────────────────────\nInput:      git reset --hard HEAD~3\n\n─── Match ─────────────────────────────────────────────────────────\nRule ID:    core.git:reset-hard\nPack:       core.git\nPattern:    reset-hard\nReason:     git reset --hard destroys uncommitted changes. Use 'git stash' first.\nExplanation: git reset --hard discards ALL uncommitted changes in your working directory AND staging area. This is one of the most dangerous git commands because changes that were never committed cannot be recovered by any means.\n             \n             What gets destroyed:\n             - All modified files revert to the target commit\n             - All staged changes are lost\n             - Untracked files remain (use git clean to remove those)\n             \n             Safer alternatives:\n             - git reset --soft <ref>: Move HEAD but keep all changes staged\n             - git reset --mixed <ref>: Move HEAD, unstage changes, keep working dir (default)\n             - git stash: Save changes before resetting\n             \n             Preview what would be lost:\n               git status && git diff\nSpan:       bytes 0..16\nMatched:    git reset --hard\n\n─── Pipeline Trace ────────────────────────────────────────────────\nfull_evaluation    (   5.0ms) matched keyword \"core.git\"\n\n─── Suggestions ───────────────────────────────────────────────────\n• Preview first: Run `git diff` and `git status` to see what would be lost\n  $ git diff && git status\n• Safer alternative: Use `git reset --soft` or `--mixed` to preserve changes\n  $ git reset --soft HEAD~1\n• Workflow fix: Consider using `git stash` to save changes temporarily\n  $ git stash\n• Documentation: See Git documentation for reset options\n  → https://git-scm.com/docs/git-reset\n\n══════════════════════════════════════════════════════════════════\n\nRegex: (?:(?:^|[^[:alnum:]_-])git\\s+(?:\\S+\\s+)*|(?:^|[;&|(\\n]\\s*)(?:[^\\s;&|<>()]*/)?git-)reset\\b(?:(?!\\s--(?:\\s|$))[^;&|\\n<>()])*?\\s--h(?:a(?:rd?)?)?\\b"
+ },
+ "customPack": {
+  "validate": "Pack Validation Report\n\nFile: acme-deploy.yaml\n\n✓ Pack ID: acme.deploy\n✓ Name: Acme deploy tool\n✓ Version: 1.0.0\n\nPatterns:\n  1 destructive patterns\n  1 safe patterns\n\nEngine Analysis:\n  2 linear (O(n)), 0 backtracking (100% linear)\n\n✓ Pack is valid and ready to use.\n\nAdd to your config:\n  [packs]\ncustom_paths = [\"path/to/acme.deploy.yaml\"]",
+  "deny": "acme.deploy:teardown-shared",
+  "allow": "allow"
+ },
+ "scan": {
+  "files": {
+   "Dockerfile": "FROM node:22-slim\nWORKDIR /app\nCOPY . .\nRUN npm ci && npm run build\nRUN rm -rf /app/src\n",
+   ".github/workflows/deploy.yml": "name: deploy\non: push\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n      - run: npm test\n      - run: git push --force origin HEAD:production\n",
+   "Makefile": "build:\n\tcargo build --release\n\nreset:\n\tgit reset --hard origin/main\n\tgit clean -fdx\n",
+   "package.json": "{\n  \"name\": \"api\",\n  \"scripts\": {\n    \"test\": \"vitest run\",\n    \"db:reset\": \"rm -rf ./data && node seed.js\"\n  }\n}\n",
+   "scripts/notes.sh": "#!/bin/sh\n# Never run rm -rf ~ here.\necho \"cleaning build output\"\nrm -rf /tmp/api-build\n"
+  },
+  "output": "5 finding(s):\n\n+--------------------+-----+-------+-------------------+-----------------------+\n| File               | Lin | Sever | Pattern           | Command               |\n|                    |   e |  ity  |                   |                       |\n|--------------------+-----+-------+-------------------+-----------------------|\n| ./.github/workflow |   9 | HIGH  | core.git:push-for | git push --force      |\n| s/deploy.yml       |     |       | ce-long           | origin                |\n|                    |     |       |                   | HEAD:production       |\n| ./Dockerfile       |   5 | HIGH  | core.filesystem:r | rm -rf /app/src       |\n|                    |     |       | m-rf-general      |                       |\n| ./Makefile         |   5 | HIGH  | core.git:reset-ha | git reset --hard      |\n|                    |     |       | rd                | origin/main           |\n| ./Makefile         |   6 | HIGH  | core.git:clean-fo | git clean -fdx        |\n|                    |     |       | rce               |                       |\n| ./package.json     |   5 | HIGH  | core.filesystem:r | rm -rf ./data && node |\n|                    |     |       | m-rf-general      | seed.js               |\n+--------------------+-----+-------+-------------------+-----------------------+\n\n---\nFiles: 5 considered, 5 scanned, 0 skipped\nCommands extracted: 6\nFindings: 5 (allow=0, warn=0, deny=5)\nSeverities: error=5, warning=0, info=0\nElapsed: 9 ms",
+  "exit": 1,
+  "findings": [
+   {
+    "file": "./.github/workflows/deploy.yml",
+    "line": 9,
+    "extractor_id": "github_actions.steps.run",
+    "extracted_command": "git push --force origin HEAD:production",
+    "decision": "deny",
+    "severity": "error",
+    "rule_id": "core.git:push-force-long",
+    "reason": "Force push can destroy remote history. Use --force-with-lease if necessary.",
+    "suggestion": "Use `git push --force-with-lease` to prevent overwriting others' work"
+   },
+   {
+    "file": "./Dockerfile",
+    "line": 5,
+    "extractor_id": "dockerfile.run",
+    "extracted_command": "rm -rf /app/src",
+    "decision": "deny",
+    "severity": "error",
+    "rule_id": "core.filesystem:rm-rf-general",
+    "reason": "rm -rf is destructive and requires human approval. Explain what you want to delete and why, then ask the user to run the command manually.",
+    "suggestion": "Use `rm -ri` only from an interactive terminal; with stdin closed (as under an agent hook), it deletes nothing and exits 0"
+   },
+   {
+    "file": "./Makefile",
+    "line": 5,
+    "extractor_id": "makefile.recipe",
+    "extracted_command": "git reset --hard origin/main",
+    "decision": "deny",
+    "severity": "error",
+    "rule_id": "core.git:reset-hard",
+    "reason": "git reset --hard destroys uncommitted changes. Use 'git stash' first.",
+    "suggestion": "Use `git reset --soft` or `--mixed` to preserve changes"
+   },
+   {
+    "file": "./Makefile",
+    "line": 6,
+    "extractor_id": "makefile.recipe",
+    "extracted_command": "git clean -fdx",
+    "decision": "deny",
+    "severity": "error",
+    "rule_id": "core.git:clean-force",
+    "reason": "git clean -f/--force removes untracked files permanently. Review with 'git clean -n' first.",
+    "suggestion": "Use `git clean -i` for interactive mode to select files"
+   },
+   {
+    "file": "./package.json",
+    "line": 5,
+    "extractor_id": "package_json.script",
+    "extracted_command": "rm -rf ./data && node seed.js",
+    "decision": "deny",
+    "severity": "error",
+    "rule_id": "core.filesystem:rm-rf-general",
+    "reason": "rm -rf is destructive and requires human approval. Explain what you want to delete and why, then ask the user to run the command manually.",
+    "suggestion": "Use `rm -ri` only from an interactive terminal; with stdin closed (as under an agent hook), it deletes nothing and exits 0"
+   }
+  ]
+ }
+}
