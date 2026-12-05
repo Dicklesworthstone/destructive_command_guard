@@ -4,14 +4,14 @@ Run with Python 3 and minisign on PATH:
     python3 -m unittest discover -s tests/install -p test_verified_bootstrap.py -v
 
 DCG_TEST_MINISIGN may name a verifier installed outside PATH. Optional
-DCG_TEST_RELEASE_ASSETS points at downloaded v0.16.0 assets for an additional
+DCG_TEST_RELEASE_ASSETS points at downloaded v0.17.2 assets for an additional
 real-release authentication check; the published script's execution boundary is
 intercepted in that check. DCG_TEST_POWERSHELL adds an engine outside PATH;
 available pwsh and Windows PowerShell are both exercised. DCG_TEST_WINDOWS_DOC
 selects another documentation snapshot for regression/mutation checks.
 
 Only DCG_TEST_NATIVE_WINDOWS_INSTALL=1 on native Windows enables a real public
-v0.16.0 install, into a retained scratch destination with -NoConfigure and no
+v0.17.2 install, into a retained scratch destination with -NoConfigure and no
 self-healing. This opt-in test leaves the documented trust root and download
 path intact, and adds only isolation arguments at the child-process boundary.
 
@@ -40,10 +40,10 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "v0.16.0"
+VERSION = "v0.17.2"
 PUBLIC_KEY = "RWSoYi6NXJWzaRs1mJmOwwXrZfPWcq6MXnQlNMLBYKzlIQTLwuVQG6uO"
-INSTALLER_SHA256 = "072462974ad790008e8a3aadb1a9eecf2d9b6bd0ef7b469f69f0fb0fa3b51c7c"
-POWERSHELL_SHA256 = "f662ac7d34d2b7545a0e3ad7d5c7baff561fb6ccf96e75ee31d7f8b37fce7696"
+INSTALLER_SHA256 = "3c27d0126882cc72ff05937529b3e4a0a894edf922322287e43e60742bea611d"
+POWERSHELL_SHA256 = "cc519d53147d49f3fe4f309bdf4ba716f4f453ac791fc4c59d560d238f98ad98"
 BASE_URL = (
     "https://github.com/Dicklesworthstone/destructive_command_guard"
     f"/releases/download/{VERSION}"
@@ -246,7 +246,7 @@ class FleetPowerShellExitTests(PowerShellBootstrapTestCase):
             "param([string]$Version, [string]$Dest, [switch]$RequireMinisign, "
             "[switch]$Verify, [switch]$NoConfigure)\n" +
             (installer_body if installer_body is not None else
-             "if ($Version -ne 'v0.16.0' -or -not $RequireMinisign -or "
+             f"if ($Version -ne '{VERSION}' -or -not $RequireMinisign -or "
              "-not $Verify -or -not $NoConfigure) { throw 'missing strict install arguments' }\n"
              "Set-Content -LiteralPath (Join-Path $PSScriptRoot 'installer-ran') -Value 'yes'\n"),
             encoding="utf-8",
@@ -588,7 +588,7 @@ class DocumentedPowerShellTests(PowerShellBootstrapTestCase):
                 self.assertTrue((directory / "installer-ran.json").exists())
 
     @unittest.skipUnless(os.environ.get("DCG_TEST_RELEASE_ASSETS"), "Optional published release assets not supplied")
-    def test_published_v0160_documented_authentication_without_executing_the_installer(self):
+    def test_published_release_documented_authentication_without_executing_the_installer(self):
         for shell in self.shells:
             with self.subTest(shell=shell):
                 result, directory = self.run_documented_recipe(shell, published=True, nested=True, stale_exit=37)
