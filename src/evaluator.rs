@@ -19874,9 +19874,12 @@ fn evaluate_command_with_pack_order_deadline_at_path_inner(
     // first line, so no pipeline analysis saw the real consumer and the body
     // kept its `cat` data exemption. Read the command again with each such
     // continuation moved onto its header line, one header at a time, which
-    // the shell runs the same way. Deny wins, and what the user authorized as
-    // written stays authorized, as for the view above. Headers past the bound
-    // are not read, so they cannot count as checked.
+    // the shell runs the same way. A subshell or command substitution closed
+    // on the header line (`(cat <<'EOF' | python3)`, then the body) loses its
+    // consumer the same way; it is read again closed after the terminator.
+    // Deny wins, and what the user authorized as written stays authorized, as
+    // for the view above. Headers past the bound are not read, so they cannot
+    // count as checked.
     if matches!(shell_dialect, ShellDialect::Posix | ShellDialect::Unknown)
         && result.decision == EvaluationDecision::Allow
         && result.bypass_method != Some(BypassMethod::AllowOnce)
@@ -19884,7 +19887,7 @@ fn evaluate_command_with_pack_order_deadline_at_path_inner(
         && command.contains('|')
         && !explicitly_allowed_as_written(command, compiled_overrides, allowlists, project_path)
     {
-        let continuation = crate::heredoc::heredoc_pipeline_continuation_views(command);
+        let continuation = crate::heredoc::heredoc_pipeline_views(command);
         if continuation.truncated {
             let (pack_id, pattern_name) = split_ast_rule_id(SINK_ANALYSIS_BOUNDS_RULE);
             if allowlists
@@ -42284,6 +42287,19 @@ fn evaluate_heredoc(
                 && (literal_shell_source
                     || literal_bash_source_range_with_flags(command, &content, &["-lc", "-cl"])
                         .is_some());
+            // A heredoc pipeline that the script continues after a terminator,
+            // or closes on its header line, is visible only in the whole
+            // script: split into commands, the heredoc and its consumer are
+            // judged apart. The whole script is read once more, as its text is
+            // at top level, where the evaluator reads those pipelines' views.
+            let pipeline_source_context = per_command_pass
+                && content.content.contains("<<")
+                && content.content.contains('|')
+                && {
+                    let views = crate::heredoc::heredoc_pipeline_views(&content.content);
+                    views.truncated || !views.views.is_empty()
+                };
+            let whole_source_first = destination_source_context || pipeline_source_context;
             let evaluate_source = |source: &str| {
                 evaluate_command_with_pack_order_deadline_at_path_inner(
                     source,
@@ -42329,7 +42345,7 @@ fn evaluate_heredoc(
                     line_number: 1,
                 }]
             };
-            if destination_source_context {
+            if whole_source_first {
                 // `f=/etc/sudoers; tee "$f"` requires both statements. Keep
                 // the existing per-command checks as well: they reach bodies
                 // of functions and other constructs the outer walk may not
@@ -42360,7 +42376,7 @@ fn evaluate_heredoc(
                 // takes the same route, so a denial in it is mapped and
                 // line-numbered from its span.
                 let needs_source_context = !per_command_pass
-                    || (destination_source_context && index == 0)
+                    || (whole_source_first && index == 0)
                     || first_unquoted_output_redirect(&inner.text, ShellDialect::Posix)
                         .is_some_and(|operator| {
                             contextual_redirects.contains(&(inner.start + operator))

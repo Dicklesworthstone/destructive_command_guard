@@ -14084,6 +14084,83 @@ pub(crate) struct ContinuationViews {
     pub(crate) truncated: bool,
 }
 
+/// A heredoc operator that can start a body: its start, the end of its
+/// delimiter word, its type, the delimiter, and whether it is quoted.
+type HeaderOperator = (usize, usize, HeredocType, String, bool);
+
+/// The heredoc operators of `command` that can start a body, in order.
+fn heredoc_header_operators(command: &str) -> Vec<HeaderOperator> {
+    let bytes = command.as_bytes();
+    heredoc_operator_captures(command)
+        .filter_map(|cap| {
+            let full = cap.get(0)?;
+            // Both `<<` positions of a `<<<` here-string.
+            if full.start().checked_sub(1).and_then(|at| bytes.get(at)) == Some(&b'<') {
+                return None;
+            }
+            if bytes.get(full.end()).is_some_and(|byte| {
+                !byte.is_ascii_whitespace()
+                    && !matches!(byte, b';' | b'&' | b'|' | b')' | b'<' | b'>')
+            }) {
+                return None;
+            }
+            let word = cap.get(2)?.as_str();
+            let words = shell_words::split(word).ok()?;
+            let [delimiter] = words.as_slice() else {
+                return None;
+            };
+            let heredoc_type = match cap.get(1).map(|m| m.as_str()) {
+                Some("-") => HeredocType::TabStripped,
+                Some("~") => HeredocType::IndentStripped,
+                _ => HeredocType::Standard,
+            };
+            let quoted = word.contains(['\'', '"', '\\']);
+            Some((
+                full.start(),
+                full.end(),
+                heredoc_type,
+                delimiter.clone(),
+                quoted,
+            ))
+        })
+        .collect()
+}
+
+/// Where the last body of one header line's heredocs ends (the end of its
+/// terminator), reading the bodies in order from the end of the header line:
+/// `Ok(None)` when a body cannot be read, `Err(())` when the structural budget
+/// ran out, which is not evidence about the header.
+fn heredoc_header_group_end(
+    command: &str,
+    header_end: usize,
+    group: &[HeaderOperator],
+    limits: &ExtractionLimits,
+    start_time: Instant,
+    timeout: Duration,
+) -> Result<Option<usize>, ()> {
+    let mut cursor = Some(header_end);
+    for (_, _, heredoc_type, delimiter, quoted) in group {
+        let Some(from) = cursor else {
+            break;
+        };
+        cursor = match extract_heredoc_body(
+            command,
+            from,
+            delimiter,
+            *heredoc_type,
+            !*quoted,
+            limits,
+            start_time,
+            timeout,
+        ) {
+            Ok((_, terminator_end, _, _)) => Some(terminator_end),
+            Err(SkipReason::Timeout { .. }) => return Err(()),
+            Err(_) => None,
+        };
+    }
+    Ok(cursor)
+}
+
 fn collect_heredoc_pipeline_continuations(command: &str, found: &mut ContinuationViews) {
     const MAX_VIEWS: usize = 16;
     // The structural budget (#443): which headers continue a pipeline is a
@@ -14091,41 +14168,7 @@ fn collect_heredoc_pipeline_continuations(command: &str, found: &mut Continuatio
     let limits = ExtractionLimits::structural_scan();
     let start_time = Instant::now();
     let timeout = Duration::from_millis(limits.timeout_ms);
-    let bytes = command.as_bytes();
-    let operators: Vec<(usize, usize, HeredocType, String, bool)> =
-        heredoc_operator_captures(command)
-            .filter_map(|cap| {
-                let full = cap.get(0)?;
-                // Both `<<` positions of a `<<<` here-string.
-                if full.start().checked_sub(1).and_then(|at| bytes.get(at)) == Some(&b'<') {
-                    return None;
-                }
-                if bytes.get(full.end()).is_some_and(|byte| {
-                    !byte.is_ascii_whitespace()
-                        && !matches!(byte, b';' | b'&' | b'|' | b')' | b'<' | b'>')
-                }) {
-                    return None;
-                }
-                let word = cap.get(2)?.as_str();
-                let words = shell_words::split(word).ok()?;
-                let [delimiter] = words.as_slice() else {
-                    return None;
-                };
-                let heredoc_type = match cap.get(1).map(|m| m.as_str()) {
-                    Some("-") => HeredocType::TabStripped,
-                    Some("~") => HeredocType::IndentStripped,
-                    _ => HeredocType::Standard,
-                };
-                let quoted = word.contains(['\'', '"', '\\']);
-                Some((
-                    full.start(),
-                    full.end(),
-                    heredoc_type,
-                    delimiter.clone(),
-                    quoted,
-                ))
-            })
-            .collect();
+    let operators = heredoc_header_operators(command);
     let mut index = 0;
     while index < operators.len() {
         let (start, end, ..) = operators[index];
@@ -14153,32 +14196,16 @@ fn collect_heredoc_pipeline_continuations(command: &str, found: &mut Continuatio
         // A header whose bodies or consumer cannot be read is skipped, not
         // the whole command: an unreadable decoy (`echo "<<X" |`) must not
         // switch this reading off for a real continuation after it.
-        let mut cursor = Some(header_end);
-        for (_, _, heredoc_type, delimiter, quoted) in group {
-            let Some(from) = cursor else {
-                break;
-            };
-            cursor = match extract_heredoc_body(
-                command,
-                from,
-                delimiter,
-                *heredoc_type,
-                !*quoted,
-                &limits,
-                start_time,
-                timeout,
-            ) {
-                Ok((_, terminator_end, _, _)) => Some(terminator_end),
-                // Running out of time is not evidence about this header.
-                Err(SkipReason::Timeout { .. }) => {
-                    found.truncated = true;
-                    return;
-                }
-                Err(_) => None,
-            };
-        }
-        let Some(cursor) = cursor else {
-            continue;
+        let cursor = match heredoc_header_group_end(
+            command, header_end, group, &limits, start_time, timeout,
+        ) {
+            Ok(Some(cursor)) => cursor,
+            Ok(None) => continue,
+            // Running out of time is not evidence about this header.
+            Err(()) => {
+                found.truncated = true;
+                return;
+            }
         };
         let Some((consumer, consumer_end)) = continued_pipeline_consumer(command, cursor) else {
             continue;
@@ -14189,6 +14216,233 @@ fn collect_heredoc_pipeline_continuations(command: &str, found: &mut Continuatio
         view.push_str(consumer.trim_start());
         view.push_str(&command[header_end..cursor]);
         view.push_str(&command[consumer_end..]);
+        found.views.push(view);
+    }
+}
+
+/// Every view of `command` the evaluator reads, besides the command itself,
+/// for a heredoc pipeline whose parse loses the program that receives the
+/// body:
+/// - the continuation views ([`heredoc_pipeline_continuation_views`]);
+/// - the header-tail views ([`heredoc_header_tail_views`]);
+/// - the header-tail view of the header a continuation view rewrote, for a
+///   pipeline continued into a command that closes a subshell (`python3)`)
+///   or is followed by another one (`python3; echo done`).
+///
+/// `truncated` when any part ran past its bound.
+pub(crate) fn heredoc_pipeline_views(command: &str) -> ContinuationViews {
+    let continuation = heredoc_pipeline_continuation_views(command);
+    let mut found = heredoc_header_tail_views(command);
+    found.truncated |= continuation.truncated;
+    for view in continuation.views {
+        // The rewritten header is where the view first differs.
+        let shorter = command.len().min(view.len());
+        let rewritten = command
+            .bytes()
+            .zip(view.bytes())
+            .position(|(original, rewrite)| original != rewrite)
+            .unwrap_or(shorter);
+        let line_start = view.as_bytes()[..rewritten]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let mut tail = ContinuationViews::default();
+        collect_heredoc_header_tail_views(&view, &mut tail, Some(line_start));
+        found.truncated |= tail.truncated;
+        found.views.push(view);
+        found.views.extend(tail.views);
+    }
+    found
+}
+
+/// A heredoc pipeline on its header line is read as the program that runs
+/// the body only when that program ends the line. bash reads the body when
+/// the header line ends, whatever follows the pipeline on it, so each of
+/// these, followed by the body, runs it as Python:
+/// - `(cat <<'EOF' | python3)`, `(cat <<'EOF') | python3` and
+///   `x=$(cat <<'EOF' | python3)`: a subshell or command substitution
+///   closed on the header line;
+/// - `cat <<'EOF' | python3; echo done`, `… | python3 && true`, `… | python3
+///   &` and `… | python3 > out.txt`: another statement, operator or an
+///   output redirect after the pipeline.
+///
+/// Their parse loses the receiving program, and the body kept the data
+/// exemption of its `cat`.
+///
+/// Returns one view per such header. The `)` that closes the subshell, with
+/// the rest of the line, moves after the last terminator (`(cat <<'EOF' |
+/// python3` … `EOF` / `)`), which the shell runs the same way. What follows
+/// the pipeline on the line is left out, so the pipeline ends the header line
+/// as it does where the existing analysis judges it. Only headers that pipe
+/// after the operator are rewritten, and a pipeline stage that reads another
+/// input (`python3 < f`) is left alone.
+///
+/// As with the continuation views, the evaluator reads these in addition to
+/// the command, which still judges what was left out, so they can only add a
+/// denial. `truncated` reports candidate headers past the bound.
+pub(crate) fn heredoc_header_tail_views(command: &str) -> ContinuationViews {
+    let mut found = ContinuationViews::default();
+    if !command.contains("<<") || !command.contains('|') {
+        return found;
+    }
+    if command.len() > MAX_SUBSTITUTION_SOURCE_BYTES {
+        found.truncated = command.lines().any(|line| {
+            line.find("<<")
+                .is_some_and(|at| heredoc_header_tail(&line[at..]).is_some())
+        });
+        return found;
+    }
+    collect_heredoc_header_tail_views(command, &mut found, None);
+    found
+}
+
+/// How a heredoc header line's tail (the text after its last operator) is
+/// read in a header-tail view: `tail[..keep]` stays on the header line;
+/// `tail[closer..]`, when a `)` there closes a subshell or command
+/// substitution opened before the operator, moves after the terminator; the
+/// rest is left out.
+#[derive(Debug, PartialEq, Eq)]
+struct HeaderTail {
+    keep: usize,
+    closer: Option<usize>,
+}
+
+/// The [`HeaderTail`] of `tail`, or `None` when nothing needs rewriting:
+/// - no pipe after the operator, or nothing after the pipeline but its own
+///   words;
+/// - a stage that reads another input (`<`) or a `case` item end (`;;`).
+///
+/// Quoted text, escaped characters and a trailing comment are skipped. `||`
+/// ends the pipeline; `|&` is a pipe.
+fn heredoc_header_tail(tail: &str) -> Option<HeaderTail> {
+    let bytes = tail.as_bytes();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut piped = false;
+    let mut cut = None;
+    let mut closer = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(open) = quote {
+            if open == b'"' && byte == b'\\' {
+                index += 1;
+            } else if byte == open {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        // Where the pipeline that receives the body may still end.
+        let open = depth == 0 && closer.is_none() && cut.is_none() && piped;
+        match byte {
+            b'\\' => index += 1,
+            b'\'' | b'"' => quote = Some(byte),
+            b'#' if index == 0 || bytes[index - 1].is_ascii_whitespace() => break,
+            b'(' => depth += 1,
+            b')' if depth > 0 => depth -= 1,
+            b')' => {
+                closer.get_or_insert(index);
+            }
+            b'|' if bytes.get(index + 1) == Some(&b'|') => {
+                if open {
+                    cut = Some(index);
+                }
+                index += 1;
+            }
+            b'|' => {
+                piped = true;
+                if bytes.get(index + 1) == Some(&b'&') {
+                    index += 1;
+                }
+            }
+            b';' if open && bytes.get(index + 1) == Some(&b';') => return None,
+            b';' | b'&' if open => cut = Some(index),
+            b'>' if open => {
+                // An output redirect, with the descriptor digits before it.
+                let digits = bytes[..index]
+                    .iter()
+                    .rev()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                let start = index - digits;
+                let separated = start == 0 || bytes[start - 1].is_ascii_whitespace();
+                cut = Some(if separated { start } else { index });
+            }
+            b'<' if open => return None,
+            _ => {}
+        }
+        index += 1;
+    }
+    match (closer, cut) {
+        (Some(closer), _) if piped => Some(HeaderTail {
+            keep: cut.unwrap_or(closer),
+            closer: Some(closer),
+        }),
+        (None, Some(keep)) => Some(HeaderTail { keep, closer: None }),
+        _ => None,
+    }
+}
+
+/// [`heredoc_header_tail_views`], restricted to the header line starting at
+/// `only_line_start` when given.
+fn collect_heredoc_header_tail_views(
+    command: &str,
+    found: &mut ContinuationViews,
+    only_line_start: Option<usize>,
+) {
+    const MAX_VIEWS: usize = 16;
+    // The structural budget (#443), as for the continuation views.
+    let limits = ExtractionLimits::structural_scan();
+    let start_time = Instant::now();
+    let timeout = Duration::from_millis(limits.timeout_ms);
+    let operators = heredoc_header_operators(command);
+    let mut index = 0;
+    while index < operators.len() {
+        let (start, end, ..) = operators[index];
+        let line_start = command[..start].rfind('\n').map_or(0, |at| at + 1);
+        let Some(header_end) = command[end..].find('\n').map(|at| end + at) else {
+            return;
+        };
+        let on_line = operators[index..]
+            .iter()
+            .take_while(|operator| operator.0 < header_end)
+            .count();
+        let group = &operators[index..index + on_line];
+        index += on_line;
+        if only_line_start.is_some_and(|wanted| wanted != line_start) {
+            continue;
+        }
+        let last_end = group.last().map_or(end, |operator| operator.1);
+        let Some(tail) = command
+            .get(last_end..header_end)
+            .and_then(heredoc_header_tail)
+        else {
+            continue;
+        };
+        if found.views.len() == MAX_VIEWS {
+            found.truncated = true;
+            return;
+        }
+        // An unreadable header is skipped, as for the continuation views.
+        let cursor = match heredoc_header_group_end(
+            command, header_end, group, &limits, start_time, timeout,
+        ) {
+            Ok(Some(cursor)) => cursor,
+            Ok(None) => continue,
+            Err(()) => {
+                found.truncated = true;
+                return;
+            }
+        };
+        let mut view = String::with_capacity(command.len() + 1);
+        view.push_str(&command[..last_end + tail.keep]);
+        view.push_str(&command[header_end..cursor]);
+        if let Some(closer) = tail.closer {
+            view.push('\n');
+            view.push_str(&command[last_end + closer..header_end]);
+        }
+        view.push_str(&command[cursor..]);
         found.views.push(view);
     }
 }
@@ -25156,6 +25410,130 @@ fi"#;
                 "{command:?}"
             );
         }
+    }
+
+    /// A heredoc pipeline that does not end its header line is read with the
+    /// pipeline ending it: a closing `)` moves after the terminator, and what
+    /// follows the pipeline on the line is left out.
+    #[test]
+    fn heredoc_header_tail_ends_the_line_at_the_receiving_pipeline() {
+        for (command, view) in [
+            (
+                "(cat <<'EOF' | python3)\nx\nEOF",
+                "(cat <<'EOF' | python3\nx\nEOF\n)",
+            ),
+            (
+                "(cat <<'EOF') | python3\nx\nEOF",
+                "(cat <<'EOF'\nx\nEOF\n) | python3",
+            ),
+            (
+                "x=$(cat <<'EOF' | python3)\nx\nEOF",
+                "x=$(cat <<'EOF' | python3\nx\nEOF\n)",
+            ),
+            (
+                "(cat <<'EOF' | python3) && echo ok\nx\nEOF\necho next",
+                "(cat <<'EOF' | python3\nx\nEOF\n) && echo ok\necho next",
+            ),
+            (
+                "( cat <<'EOF' | tee /dev/null | node )\nx\nEOF",
+                "( cat <<'EOF' | tee /dev/null | node \nx\nEOF\n)",
+            ),
+            (
+                "(cat <<'EOF' | python3; true)\nx\nEOF",
+                "(cat <<'EOF' | python3\nx\nEOF\n)",
+            ),
+            (
+                "(cat <<'A' <<'B' | python3)\na\nA\nb\nB",
+                "(cat <<'A' <<'B' | python3\na\nA\nb\nB\n)",
+            ),
+            (
+                "(\ncat <<'EOF' | python3)\nx\nEOF",
+                "(\ncat <<'EOF' | python3\nx\nEOF\n)",
+            ),
+            (
+                "(cat <<'EOF' | $(echo python3))\nx\nEOF",
+                "(cat <<'EOF' | $(echo python3)\nx\nEOF\n)",
+            ),
+            (
+                "cat <<'EOF' | python3; echo done\nx\nEOF",
+                "cat <<'EOF' | python3\nx\nEOF",
+            ),
+            (
+                "cat <<'EOF' | python3 && true\nx\nEOF",
+                "cat <<'EOF' | python3 \nx\nEOF",
+            ),
+            (
+                "cat <<'EOF' | python3 || true\nx\nEOF",
+                "cat <<'EOF' | python3 \nx\nEOF",
+            ),
+            (
+                "cat <<'EOF' | python3 &\nx\nEOF",
+                "cat <<'EOF' | python3 \nx\nEOF",
+            ),
+            (
+                "cat <<'EOF' | python3 2>/dev/null >out.txt\nx\nEOF",
+                "cat <<'EOF' | python3 \nx\nEOF",
+            ),
+            (
+                "cat <<'EOF' |& python3;true\nx\nEOF",
+                "cat <<'EOF' |& python3\nx\nEOF",
+            ),
+            (
+                "cat <<'EOF' | python3 -; echo done\nx\nEOF\necho next",
+                "cat <<'EOF' | python3 -\nx\nEOF\necho next",
+            ),
+        ] {
+            assert_eq!(
+                heredoc_header_tail_views(command),
+                ContinuationViews {
+                    views: vec![view.to_string()],
+                    truncated: false,
+                },
+                "{command:?}"
+            );
+        }
+        for command in [
+            // The pipeline ends the header line already, or there is none.
+            "cat <<'EOF' | python3\nx\nEOF",
+            "(cat <<'EOF' | python3\nx\nEOF\n)",
+            "(python3 <<'EOF')\nx\nEOF",
+            "(cat <<'EOF' || true)\nx\nEOF",
+            "cat <<'EOF'; true | sort\nx\nEOF",
+            "cat <<'EOF' > out.txt | sort\nx\nEOF",
+            // A closer the header line opened itself.
+            "cat <<'EOF' | (python3)\nx\nEOF",
+            // A stage that reads another input, and a `case` item end.
+            "cat <<'EOF' | python3 < other.py; true\nx\nEOF",
+            "case x in x) cat <<'EOF' | sort ;; esac\nx\nEOF",
+            // Quoted or commented operators are text.
+            "cat <<'EOF' | grep ')'\nx\nEOF",
+            "cat <<'EOF' | python3 'a;b' \"c&d\"\nx\nEOF",
+            "cat <<'EOF' | sort # ) ;\nx\nEOF",
+            // An unterminated body is not read past.
+            "(cat <<'EOF' | python3)\nx",
+        ] {
+            assert_eq!(
+                heredoc_header_tail_views(command),
+                ContinuationViews::default(),
+                "{command:?}"
+            );
+        }
+        // A pipeline continued into a command that closes a subshell, or
+        // that another statement follows, is read continued, then ended.
+        assert_eq!(
+            heredoc_pipeline_views("(cat <<'EOF' |\nx\nEOF\npython3)").views,
+            [
+                "(cat <<'EOF' | python3)\nx\nEOF",
+                "(cat <<'EOF' | python3\nx\nEOF\n)",
+            ]
+        );
+        assert_eq!(
+            heredoc_pipeline_views("cat <<'EOF' |\nx\nEOF\npython3; echo done").views,
+            [
+                "cat <<'EOF' | python3; echo done\nx\nEOF",
+                "cat <<'EOF' | python3\nx\nEOF",
+            ]
+        );
     }
 
     #[test]

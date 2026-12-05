@@ -43,6 +43,10 @@ fn assert_decision_with_home_dirs(source: &str, expected: &str, home_dirs: &[&st
             // separate replay without these test-only timeout overrides.
             .env("DCG_HOOK_TIMEOUT_MS", "5000")
             .env("DCG_AST_TIMEOUT_MS", "5000")
+            // Heredoc extraction has its own 50 ms wall clock. A loaded host
+            // ran past it and the bounded fallback answered for data bodies
+            // that mention a destructive command.
+            .env("DCG_HEREDOC_TIMEOUT_MS", "5000")
             .current_dir(temp.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -439,5 +443,126 @@ fn a_pipeline_continued_after_the_terminator_feeds_the_named_interpreter() {
         "cat <<'EOF' |\nrelease notes\nEOF\nwc -l",
     ] {
         assert_decision(source, "allow");
+    }
+}
+
+/// The Python program that the fixtures below hand to `python3`.
+const PYTHON_RESET: &str = "import os\nos.system('git reset --hard')";
+
+/// A continued heredoc pipeline inside a double-quoted `bash -c` script is
+/// judged as it is at top level. (Allowed in 0.17.2.)
+#[test]
+fn a_continued_pipeline_inside_a_double_quoted_shell_script_feeds_the_interpreter() {
+    assert_decision(
+        &format!("bash -c \"cat <<'EOF' |\n{PYTHON_RESET}\nEOF\npython3\""),
+        "deny",
+    );
+}
+
+/// The same inside a single-quoted `bash -c` script. (Allowed in 0.17.2.)
+#[test]
+fn a_continued_pipeline_inside_a_single_quoted_shell_script_feeds_the_interpreter() {
+    assert_decision(
+        "bash -c 'cat <<EOF |\nimport os\nos.system(\"git reset --hard\")\nEOF\npython3'",
+        "deny",
+    );
+}
+
+/// A subshell closed on the heredoc's header line still hands the body to
+/// the pipeline inside it. (Allowed in 0.17.2.)
+#[test]
+fn a_subshell_closed_on_the_heredoc_header_feeds_the_interpreter() {
+    assert_decision(
+        &format!("(cat <<'EOF' | python3)\n{PYTHON_RESET}\nEOF"),
+        "deny",
+    );
+}
+
+/// A pipeline continued into a command that closes the subshell. (Allowed in
+/// 0.17.2.)
+#[test]
+fn a_subshell_continued_and_closed_after_the_terminator_feeds_the_interpreter() {
+    assert_decision(
+        &format!("(cat <<'EOF' |\n{PYTHON_RESET}\nEOF\npython3)"),
+        "deny",
+    );
+}
+
+/// A command substitution closed on the heredoc's header line (bash 5 reads
+/// the body after it). (Allowed in 0.17.2.)
+#[test]
+fn a_command_substitution_closed_on_the_heredoc_header_feeds_the_interpreter() {
+    assert_decision(
+        &format!("x=$(cat <<'EOF' | python3)\n{PYTHON_RESET}\nEOF"),
+        "deny",
+    );
+}
+
+/// Other spellings of the same pipelines. (Allowed in 0.17.2.)
+#[test]
+fn wrapped_heredoc_pipeline_spellings_feed_the_interpreter() {
+    for source in [
+        format!("(cat <<'EOF') | python3\n{PYTHON_RESET}\nEOF"),
+        format!("( cat <<'EOF' | python3 )\n{PYTHON_RESET}\nEOF"),
+        format!("(\ncat <<'EOF' | python3)\n{PYTHON_RESET}\nEOF"),
+        format!("(cat <<'EOF' | python3; true) && echo done\n{PYTHON_RESET}\nEOF"),
+        format!("(cat <<'EOF' | tee /dev/null | python3)\n{PYTHON_RESET}\nEOF"),
+        format!("(cat <<'EOF' |\n{PYTHON_RESET}\nEOF\npython3) && echo done"),
+        "(cat <<'EOF' | node)\nrequire('child_process').execSync('git reset --hard')\nEOF"
+            .to_string(),
+        format!("sh -c \"cat <<'EOF' |\n{PYTHON_RESET}\nEOF\npython3\""),
+        format!("bash -lc \"cat <<'EOF' |\n{PYTHON_RESET}\nEOF\npython3\""),
+        format!("bash -c \"(cat <<'EOF' | python3)\n{PYTHON_RESET}\nEOF\""),
+        format!("bash -c \"(cat <<'EOF' |\n{PYTHON_RESET}\nEOF\npython3)\""),
+        format!("bash -c \"cat <<'EOF' | python3; true\n{PYTHON_RESET}\nEOF\""),
+    ] {
+        assert_decision(&source, "deny");
+    }
+}
+
+/// A heredoc pipeline on its header line, followed there by another
+/// statement, an operator or an output redirect, still feeds the interpreter.
+/// (Allowed in 0.17.2.)
+#[test]
+fn a_heredoc_pipeline_followed_on_its_header_line_feeds_the_interpreter() {
+    for tail in [
+        "; true",
+        ";true",
+        " && true",
+        " || true",
+        " &",
+        " > /tmp/out.txt",
+        " -; echo done",
+    ] {
+        assert_decision(
+            &format!("cat <<'EOF' | python3{tail}\n{PYTHON_RESET}\nEOF"),
+            "deny",
+        );
+    }
+}
+
+/// The same shapes into programs that only read their input stay allowed,
+/// whatever the text says, and so does a harmless program.
+#[test]
+fn wrapped_heredoc_pipelines_into_data_readers_stay_allowed() {
+    let notes = "notes: never run git reset --hard here";
+    for source in [
+        format!("(cat <<'EOF' | sort)\n{notes}\nEOF"),
+        format!("(cat <<'EOF' | tr a-z A-Z)\n{notes}\nEOF"),
+        format!("n=$(cat <<'EOF' | wc -l)\n{notes}\nEOF"),
+        format!("x=$(cat <<'EOF' | grep -c reset)\n{notes}\nEOF"),
+        format!("(cat <<'EOF') | sort\n{notes}\nEOF"),
+        format!("(cat <<'EOF' | wc -l) && echo ok\n{notes}\nEOF"),
+        format!("(cat <<'EOF' |\n{notes}\nEOF\nsort)"),
+        format!("bash -c \"cat <<'EOF' |\n{notes}\nEOF\nsort\""),
+        "bash -c 'cat <<EOF |\nhello\nEOF\ntr a-z A-Z'".to_string(),
+        format!("cat <<'EOF' | sort; echo done\n{notes}\nEOF"),
+        format!("cat <<'EOF' | grep -c reset && echo found\n{notes}\nEOF"),
+        "case x in x) cat <<'EOF' | sort ;; esac\nb\na\nEOF".to_string(),
+        "if cat <<'EOF' | grep -q b; then echo found; fi\nb\na\nEOF".to_string(),
+        "(cat <<'EOF' | python3)\nprint('hello')\nEOF".to_string(),
+        "cat <<'EOF' | python3; echo done\nprint('hello')\nEOF".to_string(),
+    ] {
+        assert_decision(&source, "allow");
     }
 }
