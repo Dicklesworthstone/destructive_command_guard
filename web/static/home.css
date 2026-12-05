@@ -486,6 +486,23 @@
 }
 
 /* ---------- Stats ---------- */
+/* Four items: one, two or four across, never three and an orphan. */
+.stats,
+.setup-steps {
+  grid-template-columns: minmax(0, 1fr) !important;
+}
+@media (min-width: 560px) {
+  .stats,
+  .setup-steps {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+}
+@media (min-width: 1000px) {
+  .stats,
+  .setup-steps {
+    grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
+  }
+}
 .stats {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
@@ -498,6 +515,7 @@
 }
 .stats a {
   display: grid;
+  align-content: start;
   gap: 0.2rem;
   height: 100%;
   padding: 1.4rem 1.4rem 1.5rem;
@@ -2067,11 +2085,21 @@ details.explain .panel-pre {
 /* ---------- Proof ---------- */
 .numbers {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(13.5rem, 1fr));
+  grid-template-columns: minmax(0, 1fr);
   gap: 1px;
   background: var(--line);
   border-radius: 14px;
   overflow: hidden;
+}
+@media (min-width: 560px) {
+  .numbers {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 960px) {
+  .numbers {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
 }
 .numbers li {
   display: grid;

@@ -126,7 +126,9 @@ export const verdict = (decision: "deny" | "allow", small = false) =>
 /** A copyable block of shell or config. */
 export function code(text: string, o: { lang?: string; label?: string; prompt?: boolean } = {}) {
   const lines = escape(text);
-  return `<div class="code">${o.label ? `<div class="code-bar"><span>${escape(o.label)}</span>${copyButton(text)}</div>` : copyButton(text, true)}<pre class="code-pre${o.prompt ? " prompt" : ""}"${o.lang ? ` data-lang="${o.lang}"` : ""}><code>${lines}</code></pre></div>`;
+  // A floating button suits one line; over several it would cover the first, so those get a bar.
+  const label = o.label ?? (text.includes("\n") ? "Terminal" : undefined);
+  return `<div class="code">${label ? `<div class="code-bar"><span>${escape(label)}</span>${copyButton(text)}</div>` : copyButton(text, true)}<pre class="code-pre${o.prompt ? " prompt" : ""}"${o.lang ? ` data-lang="${o.lang}"` : ""}><code>${lines}</code></pre></div>`;
 }
 export const copyButton = (text: string, floating = false) =>
   `<button type="button" class="copy${floating ? " float" : ""}" data-copy="${escape(text)}" aria-label="Copy to clipboard">${icon("copy")}<span>Copy</span></button>`;
