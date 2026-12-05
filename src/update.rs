@@ -925,18 +925,34 @@ pub fn check_for_update(force_refresh: bool) -> Result<VersionCheckResult, Versi
 
 /// Fetch the latest version from GitHub Releases API.
 fn fetch_latest_version() -> Result<VersionCheckResult, VersionCheckError> {
+    fetch_latest_version_from(None)
+}
+
+/// Resolve the newest release through GitHub's single-release `/releases/latest`
+/// endpoint, which returns one release object (the newest non-draft,
+/// non-prerelease release).
+///
+/// The release listing (`/releases?per_page=100`) is consulted only if that
+/// request fails. The listing carries every release's notes and asset
+/// metadata, and self_update refuses a listing page over 4 MiB: once the
+/// repository's page grew past that, every `dcg update` without `--version`
+/// failed with "listing page body exceeded the 4194304-byte cap".
+///
+/// `api_base` overrides `https://api.github.com` for tests.
+fn fetch_latest_version_from(
+    api_base: Option<&str>,
+) -> Result<VersionCheckResult, VersionCheckError> {
     let current = current_version();
 
-    // Use self_update crate to fetch release info
-    let releases = self_update::backends::github::ReleaseList::configure()
-        .repo_owner(REPO_OWNER)
-        .repo_name(REPO_NAME)
-        .build()
-        .map_err(|e| {
-            VersionCheckError::NetworkError(format!("Failed to configure release list: {e}"))
-        })?
-        .fetch()
-        .map_err(|e| VersionCheckError::NetworkError(format!("Failed to fetch releases: {e}")))?;
+    let releases = match fetch_latest_release_object(api_base, current) {
+        Ok(releases) => releases,
+        Err(latest_err) => fetch_release_listing(api_base).map_err(|list_err| {
+            VersionCheckError::NetworkError(format!(
+                "Failed to fetch the latest release: {latest_err}; \
+                 the release listing fallback also failed: {list_err}"
+            ))
+        })?,
+    };
 
     let latest = select_latest_release(releases.all())
         .ok_or_else(|| VersionCheckError::ParseError("No releases found".to_string()))?;
@@ -971,6 +987,44 @@ fn fetch_latest_version() -> Result<VersionCheckResult, VersionCheckError> {
     };
 
     Ok(result)
+}
+
+/// `GET /repos/{owner}/{name}/releases/latest`: one release object, no listing.
+fn fetch_latest_release_object(
+    api_base: Option<&str>,
+    current: &str,
+) -> Result<self_update::update::Releases, String> {
+    let mut builder = self_update::backends::github::Update::configure();
+    builder
+        .repo_owner(REPO_OWNER)
+        .repo_name(REPO_NAME)
+        .bin_name("dcg")
+        .current_version(current);
+    if let Some(base) = api_base {
+        builder.api_base_url(base);
+    }
+    let updater = builder
+        .build()
+        .map_err(|e| format!("Failed to configure the latest-release request: {e}"))?;
+    let releases = updater.get_latest_release().map_err(|e| e.to_string())?;
+    if releases.all().is_empty() {
+        return Err("the latest-release endpoint returned no release".to_string());
+    }
+    Ok(releases)
+}
+
+/// `GET /repos/{owner}/{name}/releases?per_page=100`: the full listing.
+fn fetch_release_listing(api_base: Option<&str>) -> Result<self_update::update::Releases, String> {
+    let mut builder = self_update::backends::github::ReleaseList::configure();
+    builder.repo_owner(REPO_OWNER).repo_name(REPO_NAME);
+    if let Some(base) = api_base {
+        builder.api_base_url(base);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Failed to configure release list: {e}"))?
+        .fetch()
+        .map_err(|e| format!("Failed to fetch releases: {e}"))
 }
 
 fn select_latest_release(releases: &[Release]) -> Option<&Release> {
@@ -2162,5 +2216,186 @@ mod tests {
                 "DCG_NO_UPDATE_CHECK={val} should not disable update check"
             );
         }
+    }
+
+    /// A loopback stand-in for the GitHub releases API. `latest` answers
+    /// `/releases/latest`, `listing` answers `/releases?…`; `None` is a 404.
+    /// Every requested path is recorded. Serves until `stop` is called.
+    struct FakeReleasesApi {
+        base: String,
+        paths: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<thread::JoinHandle<()>>,
+    }
+
+    impl FakeReleasesApi {
+        fn start(latest: Option<String>, listing: Option<String>) -> Self {
+            use std::io::Read;
+            use std::sync::atomic::Ordering;
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let base = format!("http://{}", listener.local_addr().expect("local addr"));
+            let paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (seen, stop) = (paths.clone(), done.clone());
+            let handle = thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let mut stream = match listener.accept() {
+                        Ok((stream, _)) => stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    stream.set_nonblocking(false).ok();
+                    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                    let mut request = Vec::new();
+                    let mut buf = [0_u8; 4096];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    let path = text.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen.lock().expect("paths lock").push(path.clone());
+                    let body = if path.ends_with("/releases/latest") {
+                        latest.clone()
+                    } else if path.contains("/releases?") || path.ends_with("/releases") {
+                        listing.clone()
+                    } else {
+                        None
+                    };
+                    let (status, body) = body.map_or_else(
+                        || ("404 Not Found", r#"{"message":"Not Found"}"#.to_string()),
+                        |b| ("200 OK", b),
+                    );
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body.as_bytes());
+                    let _ = stream.flush();
+                }
+            });
+            Self {
+                base,
+                paths,
+                done,
+                handle: Some(handle),
+            }
+        }
+
+        fn stop(mut self) -> Vec<String> {
+            self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                handle.join().expect("fake API thread");
+            }
+            self.paths.lock().expect("paths lock").clone()
+        }
+    }
+
+    impl Drop for FakeReleasesApi {
+        // A test that panics before `stop` must not leave the server thread spinning.
+        fn drop(&mut self) {
+            self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn release_json(tag: &str, prerelease: bool) -> String {
+        format!(
+            r#"{{"tag_name":"{tag}","name":"{tag}","created_at":"2026-12-05T00:00:00Z","draft":false,"prerelease":{prerelease},"body":"notes","assets":[]}}"#
+        )
+    }
+
+    #[test]
+    fn latest_version_resolves_when_the_release_listing_exceeds_the_listing_cap() {
+        // The real listing outgrew self_update's 4 MiB listing cap; serve one
+        // that is over it. Resolution must not depend on the listing.
+        let filler = "x".repeat(4 * 1024 * 1024 + 1024);
+        let listing = format!(
+            r#"[{},{{"tag_name":"v0.0.1","name":"v0.0.1","created_at":"2020-01-01T00:00:00Z","body":"{filler}","assets":[]}}]"#,
+            release_json("v9.9.9", false)
+        );
+        let api = FakeReleasesApi::start(Some(release_json("v9.9.9", false)), Some(listing));
+        let result = fetch_latest_version_from(Some(&api.base));
+        let paths = api.stop();
+
+        let result = result.unwrap_or_else(|e| {
+            panic!("latest release must resolve without the listing: {e}; requests: {paths:?}")
+        });
+        assert_eq!(result.latest_version, "9.9.9");
+        assert!(result.update_available);
+        assert!(
+            paths.iter().any(|p| p.ends_with("/releases/latest")),
+            "the single-release endpoint must be used: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p.contains("/releases?")),
+            "the listing must not be fetched when /releases/latest answers: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn up_to_date_check_does_not_read_an_oversized_listing() {
+        // An installed binary that is already the latest release still gets its
+        // answer from /releases/latest (the endpoint returns the release even when
+        // it equals the current version), never from the over-cap listing.
+        let current = format!("v{}", current_version().trim_start_matches('v'));
+        let filler = "x".repeat(4 * 1024 * 1024 + 1024);
+        let listing = format!(r#"["{filler}"]"#);
+        let api = FakeReleasesApi::start(Some(release_json(&current, false)), Some(listing));
+        let result = fetch_latest_version_from(Some(&api.base));
+        let paths = api.stop();
+
+        let result =
+            result.unwrap_or_else(|e| panic!("up-to-date check failed: {e}; requests: {paths:?}"));
+        assert_eq!(result.latest_version, current.trim_start_matches('v'));
+        assert!(!result.update_available);
+        assert!(
+            !paths.iter().any(|p| p.contains("/releases?")),
+            "the listing must not be fetched: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn latest_version_falls_back_to_the_listing_when_the_latest_endpoint_fails() {
+        // No stable release behind /releases/latest (404): the listing still
+        // decides, preferring the newest stable version over a prerelease.
+        let listing = format!(
+            "[{},{}]",
+            release_json("v10.0.0-rc.1", true),
+            release_json("v9.9.8", false)
+        );
+        let api = FakeReleasesApi::start(None, Some(listing));
+        let result = fetch_latest_version_from(Some(&api.base));
+        let paths = api.stop();
+
+        let result = result
+            .unwrap_or_else(|e| panic!("listing fallback must resolve: {e}; requests: {paths:?}"));
+        assert_eq!(result.latest_version, "9.9.8");
+        assert!(paths.iter().any(|p| p.ends_with("/releases/latest")));
+        assert!(paths.iter().any(|p| p.contains("/releases")));
+    }
+
+    #[test]
+    fn latest_version_reports_both_failures_when_neither_endpoint_answers() {
+        let api = FakeReleasesApi::start(None, None);
+        let result = fetch_latest_version_from(Some(&api.base));
+        let paths = api.stop();
+
+        let err = result
+            .expect_err("no release anywhere must be an error")
+            .to_string();
+        assert!(
+            err.contains("latest release") && err.contains("listing fallback"),
+            "error must name both attempts: {err}; requests: {paths:?}"
+        );
     }
 }
