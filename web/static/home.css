@@ -642,10 +642,11 @@
   border-radius: var(--radius);
   border: 1px solid var(--line-2);
   background: linear-gradient(180deg, rgb(14 18 23 / 0.9), rgb(10 13 17 / 0.95));
-  /* No overflow clip: nothing inside a figure reaches its rounded corners, so a clip would draw the same pixels, and
-     it costs a flash while scrolling. Chrome gives a rounded clip around a figure's own scroll boxes (the duel table,
-     the builder list, code panels) a separate drawing surface, and paints nothing in that surface before it is on
-     screen, so each of those boxes entered with a band missing for a frame. The minimums are what the clip set. */
+  /* No overflow clip: content inside a figure stays clear of its rounded corners (the one exception, a list that runs
+     to the edges, keeps its clip below), and the clip costs a flash while scrolling. Chrome gives a rounded clip
+     around a figure's own scroll boxes (the duel table, the builder list, code panels) a separate drawing surface and
+     paints nothing in that surface before it is on screen, so each of those boxes entered with a band missing for a
+     frame. The minimums are the ones the clip set in a grid or flex row. */
   min-width: 0;
   min-height: 0;
 }
@@ -2011,6 +2012,9 @@ details.explain .panel-pre {
 
 /* ---------- Scan ---------- */
 .scan-tabs {
+  /* Positioned, so the screen-reader counts in the tabs scroll and clip with the row instead of hanging past the
+     figure's edge on narrow screens. */
+  position: relative;
   display: flex;
   gap: 0.35rem;
   overflow-x: auto;
@@ -2167,6 +2171,11 @@ details.explain .panel-pre {
 }
 .fig#fig-elsewhere .fig-body {
   padding: 0;
+}
+/* This list runs to the figure's edges, so here the clip is what rounds its bottom corners. The figure has no scroll
+   box inside, so the clip costs nothing while scrolling. */
+.fig#fig-elsewhere {
+  overflow: hidden;
 }
 
 /* ---------- Proof ---------- */
