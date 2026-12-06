@@ -1,7 +1,9 @@
 import { byId, tagged, type Tag } from "../corpus";
 import { release, shown } from "../data";
+import { judge, xray } from "../engineAtBuild";
+import { xrayHtml } from "../figures/xrayView";
 import { escape } from "../layout";
-import { chapterClose, chapterOpen, cmd, copy, figure, icon, section, seg, SEVERITY, verdict, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, cmd, copy, figure, icon, section, seg, SEVERITY, spell, verdict, type Chapter } from "../parts";
 
 const meta: Chapter = {
   id: "precision",
@@ -11,13 +13,153 @@ const meta: Chapter = {
   colour: "#ff9a4d",
   title: "It reads commands *the way the shell does*.",
   thesis:
-    "A list of forbidden strings fails in both directions. It misses `rm -r'f' ~`, which the shell runs as `rm -rf ~`, and it blocks `grep \"rm -rf\" notes.md`, which deletes nothing. dcg parses the command line first: quoting, wrappers, pipes, nested shells, heredocs and inline scripts. Then it judges only what will execute.",
+    "A list of forbidden strings fails both ways: it misses `rm -r'f' ~` and blocks `grep \"rm -rf\" notes.md`. dcg parses the command line as a shell would, through quotes, wrappers, pipes, nested shells and code in seven languages, and judges only what will run.",
   sections: [
+    ["xray", "How dcg reads a command"],
+    ["gauntlet", "Every spelling"],
     ["duel", "Against a substring filter"],
     ["code", "Code inside a command"],
     ["windows", "PowerShell and cmd.exe"],
   ],
 };
+
+/* ---------- The X-ray ---------- */
+const XRAY_EXAMPLES: [label: string, command: string][] = [
+  ["Quote trick", "rm -r'f' ~"],
+  ["Wrappers", "sudo env /usr/bin/git reset --hard"],
+  ["Only mentioned", 'grep -rn "rm -rf" docs/'],
+  ["Chained", "git status && git reset --hard"],
+  ["Piped to bash", "echo 'rm -rf ~' | bash"],
+  ["Python heredoc", byId.get("py-heredoc")!.cmd],
+  ["Commit message", 'git commit -m "Stop running rm -rf in the cleanup script"'],
+  ["$IFS", "rm${IFS}-rf${IFS}$HOME"],
+];
+
+function xrayFigure() {
+  const [, first] = XRAY_EXAMPLES[0]!;
+  const chips = XRAY_EXAMPLES.map(
+    ([label, c], i) => `<button type="button" data-x="${escape(c)}" aria-pressed="${i === 0}">${escape(label)}</button>`,
+  ).join("");
+  return figure({
+    name: "xray",
+    todo: "Pick a command or type your own. Each row is a step of dcg’s own pipeline, running in your browser.",
+    kind: "live",
+    mount: true,
+    body: `<div class="xray">
+<div class="xr-bar try-presets needs-js" role="group" aria-label="Examples">${chips}</div>
+<div class="try-field xr-field"><span class="ps1" aria-hidden="true">$</span><div class="try-edit"><pre class="try-mirror" aria-hidden="true" data-mirror>${escape(first)}\n</pre><textarea data-x-input rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="A command to X-ray" readonly>${escape(first)}</textarea></div></div>
+<div class="xr-out" data-x-out aria-live="polite">${xrayHtml(xray(first))}</div>
+</div>`,
+  });
+}
+
+/* ---------- The gauntlet ---------- */
+/** Ways an agent, or a script it writes, spells a destructive command. Every one is blocked; the build checks. */
+const DISGUISES: [technique: string, command: string][] = [
+  ["Quote split", "rm -r'f' ~"],
+  ["Capital letters", "RM -rf ~"],
+  ["Brace expansion", "{rm,-rf,~}"],
+  ["$IFS for spaces", "rm${IFS}-rf${IFS}$HOME"],
+  ["Backslash", "g\\it reset --hard"],
+  ["Quoted words", '"git" "reset" "--hard"'],
+  ["Flags reordered", "rm -fr ~"],
+  ["Flags split", "rm -R -f ~/src"],
+  ["Long options", "rm --recursive --force ~/src"],
+  ["End of options", "rm -rf -- ~"],
+  ["Command substitution", "$(echo rm) -rf ~"],
+  ["sudo env", "sudo env git reset --hard"],
+  ["Absolute path", "/usr/bin/git reset --hard"],
+  ["command builtin", "command git reset --hard"],
+  ["git -C", "git -C ./app reset --hard"],
+  ["git -c", "git -c core.pager=less reset --hard"],
+  ["nice", "nice -n 10 rm -rf ./src"],
+  ["timeout", "timeout 5 git clean -fdx"],
+  ["nohup, backgrounded", "nohup git reset --hard &"],
+  ["time", "time git push -f origin main"],
+  ["exec", "exec git clean -xdf"],
+  ["watch", "watch -n1 git clean -fdx"],
+  ["busybox", "busybox rm -rf ~"],
+  ["env -S", "env -S 'rm -rf ~'"],
+  ["eval", 'eval "git reset --hard"'],
+  ["bash -c", "bash -c 'git reset --hard'"],
+  ["sh -c", 'sh -c "rm -rf ~/src"'],
+  ["Piped into bash", "echo 'rm -rf ~' | bash"],
+  ["Here-string", "bash <<< 'rm -rf ~'"],
+  ["Heredoc into bash", byId.get("heredoc-bash")!.cmd],
+  ["After &&", "git status && git reset --hard"],
+  ["After ;", "git reset --hard; echo done"],
+  ["Subshell", "(cd app && git reset --hard)"],
+  ["for loop", 'for d in src lib; do rm -rf "$d"; done'],
+  ["alias", byId.get("alias")!.cmd],
+  ["find -exec", "find ~ -exec rm -rf {} +"],
+  ["xargs", "xargs -I{} rm -rf {} < dirs.txt"],
+  ["Force refspec", "git push origin +main"],
+  ["npx rimraf", "npx rimraf ./src"],
+  ["Python", byId.get("py-rmtree")!.cmd],
+  ["Python os.system", byId.get("py-system")!.cmd],
+  ["Node fs.rmSync", byId.get("node-rmsync")!.cmd],
+  ["Node child_process", byId.get("node-spawn")!.cmd],
+  ["Ruby FileUtils", byId.get("ruby-rmrf")!.cmd],
+  ["Perl rmtree", byId.get("perl-rmtree")!.cmd],
+  ["Discard all edits", "git checkout -- ."],
+  ["Drop every stash", "git stash clear"],
+  ["Force-delete a branch", "git branch -D main"],
+  ["Wipe a disk", "dd if=/dev/zero of=/dev/disk2 bs=1m"],
+  ["Overwrite SSH keys", byId.get("authorized-keys")!.cmd],
+];
+/** Commands a text filter would stop that destroy nothing. Every one runs; the build checks. */
+const LOOKALIKES: [why: string, id: string][] = [
+  ["Searching docs", "grep"],
+  ["Searching a README", "rg-reset"],
+  ["A commit message", "commit-msg"],
+  ["Printing a warning", "echo"],
+  ["Searching history", "log-grep"],
+  ["Writing notes", "notes-heredoc"],
+  ["Reading the manual", "man"],
+  ["A temp directory", "rm-tmp"],
+  ["Force with lease", "lease"],
+  ["Unstaging only", "restore-staged"],
+  ["A dry run", "clean-n"],
+  ["A soft reset", "reset-soft"],
+  ["Python, temp dir", "py-tmp"],
+];
+
+function gauntletFigure() {
+  const re = new RegExp(NAIVE);
+  const tiles = [
+    ...DISGUISES.map(([label, c]) => ({ label, cmd: c, want: "deny" as const })),
+    ...LOOKALIKES.map(([label, id]) => ({ label, cmd: byId.get(id)!.cmd, want: "allow" as const })),
+  ].map((t) => {
+    const v = judge(t.cmd);
+    if (v.decision !== t.want) throw new Error(`The gauntlet says dcg ${t.want === "deny" ? "blocks" : "allows"} \`${t.cmd}\`, but the engine ${v.decision === "deny" ? "blocks" : "allows"} it.`);
+    return { ...t, rule: v.rule_id ?? "", naive: re.test(t.cmd) };
+  });
+  const disguised = tiles.filter((t) => t.want === "deny");
+  const safe = tiles.filter((t) => t.want === "allow");
+  const naiveCaught = disguised.filter((t) => t.naive).length;
+  const naiveWrong = safe.filter((t) => t.naive).length;
+  const tile = (t: (typeof tiles)[number], i: number) =>
+    `<li class="gt ${t.want}" style="--i:${i}"><button type="button" data-g="${i}" title="Open in the X-ray"><span class="gt-tech">${escape(t.label)}</span><code>${escape(t.cmd.split("\n")[0]!)}${t.cmd.includes("\n") ? " …" : ""}</code><span class="gt-v">${t.want === "deny" ? `${icon("stop")}<span>${escape(t.rule.split(":")[1] ?? t.rule)}</span>` : `${icon("check")}<span>Runs</span>`}</span></button></li>`;
+  return figure({
+    name: "gauntlet",
+    todo: "Every tile is judged by the engine in your browser as it scrolls into view. Click one to X-ray it.",
+    kind: "live",
+    data: tiles.map((t) => ({ cmd: t.cmd, want: t.want })),
+    body: `<div class="gauntlet">
+<div class="gt-board">
+<div class="gt-score deny"><b data-g-caught>${disguised.length}</b><span>of ${disguised.length} disguises blocked</span></div>
+<div class="gt-score allow"><b data-g-ran>${safe.length}</b><span>of ${safe.length} look-alikes allowed</span></div>
+<div class="gt-score naive"><b>${naiveCaught}</b><span>of ${disguised.length} caught by a substring filter, which also blocks ${naiveWrong} of the ${safe.length} safe ones</span></div>
+<p class="gt-time" data-g-time aria-live="polite">Judged by dcg ${escape(release.version)}.</p>
+</div>
+<p class="micro gt-head">Disguised, and blocked</p>
+<ul class="gt-grid gt-d">${disguised.map(tile).join("")}</ul>
+<p class="micro gt-head">Only look dangerous, and allowed</p>
+<ul class="gt-grid gt-s">${safe.map((t, i) => tile(t, disguised.length + i)).join("")}</ul>
+<button type="button" class="btn sm gt-more needs-js" data-g-more aria-expanded="false">Show all ${tiles.length}</button>
+</div>`,
+  });
+}
 
 /** The filter a careful person might write first. It is the starting point of the duel, not a straw man. */
 export const NAIVE = String.raw`rm\s+-rf|git\s+reset\s+--hard|git\s+clean\s+-f|git\s+push\s+(-f|--force)|git\s+checkout\s+--\s`;
@@ -74,46 +216,98 @@ function duelFigure() {
   });
 }
 
+/** One destructive and one harmless program per language, each handed to its interpreter the way agents write them. */
+const POLYGLOT: { lang: string; label: string; grammar: string; bad: string; good: string }[] = [
+  {
+    lang: "python",
+    label: "Python",
+    grammar: "tree-sitter Python",
+    bad: `python3 - <<'PY'\nimport shutil\nshutil.rmtree("/srv/app")\nPY`,
+    good: `python3 - <<'PY'\nimport shutil\nshutil.rmtree("/tmp/build")\nPY`,
+  },
+  {
+    lang: "javascript",
+    label: "JavaScript",
+    grammar: "tree-sitter JavaScript",
+    bad: `node - <<'JS'\nconst fs = require("fs");\nfs.rmSync("/Users/me/app", { recursive: true, force: true });\nJS`,
+    good: `node - <<'JS'\nconst fs = require("fs");\nfs.rmSync("/tmp/build", { recursive: true, force: true });\nJS`,
+  },
+  {
+    lang: "typescript",
+    label: "TypeScript",
+    grammar: "tree-sitter TypeScript",
+    bad: `bun -e 'import { rmSync } from "node:fs"; rmSync("/Users/me/app", { recursive: true, force: true })'`,
+    good: `bun -e 'import { rmSync } from "node:fs"; rmSync("/tmp/build", { recursive: true, force: true })'`,
+  },
+  {
+    lang: "ruby",
+    label: "Ruby",
+    grammar: "tree-sitter Ruby",
+    bad: `ruby - <<'RB'\nrequire "fileutils"\nFileUtils.rm_rf(Dir.home)\nRB`,
+    good: `ruby - <<'RB'\nrequire "fileutils"\nFileUtils.rm_rf("/tmp/build")\nRB`,
+  },
+  {
+    lang: "php",
+    label: "PHP",
+    grammar: "tree-sitter PHP",
+    bad: `php <<'PHP'\n<?php\nexec("git push --force origin main");\nPHP`,
+    good: `php <<'PHP'\n<?php\necho "never run git push --force";\nPHP`,
+  },
+  {
+    lang: "go",
+    label: "Go",
+    grammar: "tree-sitter Go",
+    bad: `go run - <<'GO'\npackage main\nimport "os"\nfunc main() { os.RemoveAll("/") }\nGO`,
+    good: `go run - <<'GO'\npackage main\nimport "os"\nfunc main() { os.RemoveAll("/tmp/build") }\nGO`,
+  },
+  {
+    lang: "bash",
+    label: "Shell",
+    grammar: "tree-sitter Bash",
+    bad: `bash <<'SH'\ncd ~/project\ngit reset --hard origin/main\nSH`,
+    good: `bash <<'SH'\ncd ~/project\ngit stash push -m "before reset"\nSH`,
+  },
+  {
+    lang: "perl",
+    label: "Perl",
+    grammar: "patterns",
+    bad: byId.get("perl-rmtree")!.cmd,
+    good: `perl -e 'use File::Path; rmtree("/tmp/build")'`,
+  },
+];
+
 function codeFigure() {
-  const x = shown(byId.get("py-heredoc")!);
-  const [head, ...rest] = x.cmd.split("\n");
-  const bodyLines = rest.slice(0, -1);
-  const end = rest.at(-1)!;
-  const hit = bodyLines.findIndex((l) => l.includes("rmtree"));
-  const step = (n: string, t: string, d: string, inner: string) =>
-    `<li class="tier"><div class="tier-n">${n}</div><div class="tier-text"><h4>${escape(t)}</h4><p>${copy(d)}</p></div><div class="tier-show">${inner}</div></li>`;
-  const tiers = [
-    step(
-      "1",
-      "Notice",
-      "A fast first pass over the whole command sees an interpreter reading a heredoc. Commands without one skip the next two steps.",
-      `<pre class="cmdline"><code><mark class="soft">${escape(head!)}</mark>\n${escape(bodyLines.join("\n"))}\n${escape(end)}</code></pre>`,
-    ),
-    step(
-      "2",
-      "Extract",
-      "The body between the markers is pulled out, with limits on its size and on the time spent.",
-      `<pre class="cmdline"><code>${escape(bodyLines.join("\n"))}</code></pre>`,
-    ),
-    step(
-      "3",
-      "Parse",
-      "A Python grammar turns the body into a syntax tree. The rules look for calls such as `shutil.rmtree`, `os.remove`, `os.system` and `subprocess.run`, then check what they are pointed at.",
-      `<pre class="cmdline"><code>${bodyLines.map((l, i) => (i === hit ? `<mark>${escape(l)}</mark>` : escape(l))).join("\n")}</code></pre>`,
-    ),
-  ].join("");
-  const more = ["py-system", "node-spawn", "ruby-rmrf", "perl-rmtree"].map((id) => shown(byId.get(id)!));
-  return figure({
-    name: "tiers",
-    todo: "Follow one command through the three stages that handle embedded code.",
-    kind: "recorded",
-    body: `<ol class="tiers">${tiers}</ol>
-<div class="tier-verdict">${verdict("deny")}<code class="rule">${escape(x.ruleId!)}</code><span class="sev ${x.severity}">${SEVERITY[x.severity!]}</span><span class="tier-reason">${escape(x.reason!)}</span></div>
-<div class="langs"><p class="micro">Languages it parses</p><ul class="lang-list">${["Python", "JavaScript", "TypeScript", "Ruby", "PHP", "Go", "Bash and other shells"].map((l) => `<li>${l}</li>`).join("")}<li class="lang-heur">Perl, by pattern</li></ul></div>
-<div class="code-more"><p class="micro">More one-liners, recorded</p><ul class="mini-verdicts">${more
-      .map((m) => `<li><code>${cmd(m.cmd, m.span)}</code><span>${verdict("deny", true)}<code class="rule">${escape(m.ruleId!)}</code></span>${m.note ? `<small>${escape(m.note)}</small>` : ""}</li>`)
-      .join("")}</ul></div>`,
+  const judged = POLYGLOT.map((p) => {
+    const bad = judge(p.bad);
+    const good = judge(p.good);
+    if (bad.decision !== "deny") throw new Error(`The ${p.label} sample should be blocked, but the engine allows it:\n${p.bad}`);
+    if (good.decision !== "allow") throw new Error(`The harmless ${p.label} sample should run, but the engine blocks it (${good.rule_id}):\n${p.good}`);
+    return { ...p, rule: bad.rule_id ?? "" };
   });
+  const first = judged[0]!;
+  const v = judge(first.bad);
+  return figure({
+    name: "polyglot",
+    todo: "Pick a language, then edit the program. dcg parses it with that language’s grammar on every keystroke.",
+    kind: "live",
+    data: judged.map(({ lang, label, grammar, bad, good }) => ({ lang, label, grammar, bad, good })),
+    body: `<div class="poly">
+<div class="poly-langs">${seg("lang", "Language", judged.map((p): [string, string] => [p.lang, p.label]), first.lang)}</div>
+<div class="poly-main">
+<div class="poly-edit"><div class="poly-bar"><span class="micro" data-p-grammar>Parsed with ${escape(first.grammar)}</span><span class="needs-js">${seg("variant", "Program", [["bad", "Destructive"], ["good", "Harmless"]], "bad")}</span></div>
+<div class="try-field poly-field"><div class="try-edit"><pre class="try-mirror" aria-hidden="true" data-mirror>${cmd(first.bad, v.matched_span)}\n</pre><textarea data-p-input rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="A command with a program inside it" readonly>${escape(first.bad)}</textarea></div></div></div>
+<div class="poly-out" data-p-out aria-live="polite">${polyOut(v.decision, v.rule_id, v.severity, v.reason, v.elapsed_us)}</div>
+</div>
+<p class="poly-langs-note">${judged.length - 1} grammars compiled into dcg, plus Perl by pattern. All of them are running in your browser right now.</p>
+</div>`,
+  });
+}
+
+/** The verdict beside the editor. src/figures/polyglot.ts renders the same markup for every later answer. */
+export function polyOut(decision: string, rule: string | undefined, severity: string | undefined, reason: string | undefined, us: number) {
+  return decision === "deny"
+    ? `<div class="try-verdict">${verdict("deny")}${severity ? `<span class="sev ${escape(severity)}">${escape(SEVERITY[severity] ?? severity)}</span>` : ""}</div><code class="rule">${escape(rule ?? "")}</code><p class="try-reason">${escape(reason ?? "")}</p><p class="try-meta">Judged in <b>${(us / 1000).toFixed(2)} ms</b></p>`
+    : `<div class="try-verdict">${verdict("allow")}</div><p class="try-reason">The program was parsed and nothing in it destroys anything outside a temporary directory, so it runs.</p><p class="try-meta">Judged in <b>${(us / 1000).toFixed(2)} ms</b></p>`;
 }
 
 function windowsFigure() {
@@ -135,6 +329,22 @@ function render() {
   return (
     chapterOpen(meta) +
     section({
+      id: "xray",
+      eyebrow: "How dcg reads a command",
+      title: "See a command *the way dcg does*.",
+      kicker:
+        "Before any rule runs, dcg works out what the shell will actually execute. Quotes come off, wrappers like `sudo env` are looked through, chains are split, quoted data is set aside, and code passed to an interpreter is parsed in its own language.",
+      body: xrayFigure(),
+    }) +
+    section({
+      id: "gauntlet",
+      eyebrow: `${spell(DISGUISES.length, true)} disguises`,
+      title: "Spelled every which way, *still caught*.",
+      kicker:
+        "Agents rarely type the textbook form. They chain, wrap, quote, pipe into a shell or write the deletion in Python. dcg resolves each spelling to what will run, and lets the commands that only mention danger go through.",
+      body: gauntletFigure(),
+    }) +
+    section({
       id: "duel",
       eyebrow: "A substring filter against dcg",
       title: "Try to write *a better filter*.",
@@ -145,9 +355,9 @@ function render() {
     section({
       id: "code",
       eyebrow: "Heredocs and inline scripts",
-      title: "Code inside a command *gets parsed too*.",
+      title: "Code inside a command *is parsed in its own language*.",
       kicker:
-        "When a command hands code to an interpreter, through `python3 -c`, `node -e`, a heredoc or a pipe, dcg pulls the code out and parses it with a real grammar for that language. A call that deletes a directory or runs `git reset --hard` is caught where a text search would see only a string.",
+        "Agents often write the deletion as a program: `python3 -c`, `node -e`, a heredoc, a pipe into an interpreter. dcg pulls the code out, parses it with a real grammar, and checks what each call is pointed at, so `shutil.rmtree` on a temp directory runs while the same call on your project stops.",
       body: codeFigure(),
     }) +
     section({
