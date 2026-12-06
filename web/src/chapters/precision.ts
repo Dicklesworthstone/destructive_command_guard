@@ -150,7 +150,7 @@ function gauntletFigure() {
 <div class="gt-score deny"><b data-g-caught>${disguised.length}</b><span>of ${disguised.length} disguises blocked</span></div>
 <div class="gt-score allow"><b data-g-ran>${safe.length}</b><span>of ${safe.length} look-alikes allowed</span></div>
 <div class="gt-score naive"><b>${naiveCaught}</b><span>of ${disguised.length} caught by a substring filter, which also blocks ${naiveWrong} of the ${safe.length} safe ones</span></div>
-<p class="gt-time" data-g-time aria-live="polite">Judged by dcg ${escape(release.version)}.</p>
+<p class="gt-time" data-g-time aria-live="polite">Judged by dcg ${escape(release.version)} at build time.</p>
 </div>
 <p class="micro gt-head">Disguised, and blocked</p>
 <ul class="gt-grid gt-d">${disguised.map(tile).join("")}</ul>

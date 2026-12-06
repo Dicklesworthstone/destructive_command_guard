@@ -13,7 +13,7 @@ const meta: Chapter = {
   colour: "#4fd1c5",
   title: "Catch it in review, *before any agent runs it*.",
   thesis:
-    "The same rules run outside the hook. `dcg scan` reads Dockerfiles, CI workflows, Makefiles, package.json scripts, Terraform provisioners, Compose files and shell, PowerShell and batch scripts. It pulls out only the commands that will execute, skips comments and data, and runs as a pre-commit hook or a CI step.",
+    "The same rules run outside the hook. `dcg scan` checks the commands in a repository’s scripts, CI workflows and build files, as a pre-commit hook or a CI step, so a destructive line is caught in review long before an agent or a pipeline runs it.",
   sections: [
     ["scan", "Scan a repository"],
     ["elsewhere", "Other ways in"],

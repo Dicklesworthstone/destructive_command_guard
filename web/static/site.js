@@ -72,9 +72,12 @@ document.addEventListener("click", async (e) => {
  * A block that scrolls must be reachable by keyboard; one that fits needs no extra tab stop. A block marked
  * data-scroller in the HTML (focusable for readers without scripts) is managed here like the rest.
  */
-const SCROLLER = "pre, .table-wrap, .transcript";
-const scrollers = () => {
-  for (const el of document.querySelectorAll(SCROLLER)) {
+// A pre hidden from assistive technology is drawing, such as the highlighted twin under an editable field; it never
+// scrolls on its own and must never become a tab stop.
+const SCROLLER = "pre:not([aria-hidden]), .table-wrap, .transcript";
+const audit = (blocks) => {
+  for (const el of blocks) {
+    if (!el.isConnected) continue;
     const over = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
     if (over && !el.hasAttribute("tabindex")) {
       el.tabIndex = 0;
@@ -106,8 +109,21 @@ const scrollers = () => {
     }
   }
 };
+// One audit a frame at most: of every block after a load, a resize or a click, otherwise only of the blocks a change
+// to the page touched. A live figure that repaints its own text should not make every block on the page be measured.
 let scrollQueued = 0;
-const queueScrollers = () => (scrollQueued ||= requestAnimationFrame(() => ((scrollQueued = 0), scrollers())));
+let auditAll = false;
+const touched = new Set();
+const flushScrollers = () => {
+  scrollQueued = 0;
+  audit(auditAll ? document.querySelectorAll(SCROLLER) : touched);
+  auditAll = false;
+  touched.clear();
+};
+const queueScrollers = () => {
+  auditAll = true;
+  scrollQueued ||= requestAnimationFrame(flushScrollers);
+};
 addEventListener("load", queueScrollers);
 addEventListener("resize", queueScrollers, { passive: true });
 // A click can also change a block's size through styles alone (a :target or :checked rule), which no change to the page
@@ -121,10 +137,22 @@ document.addEventListener("click", queueScrollers);
  * frame. The stream also adds and removes chips and rewrites its counters several times a second without touching a
  * block, and auditing after each of those measured every block on the page again for nothing.
  */
-const holdsScroller = (el) => el.closest(SCROLLER) !== null || el.querySelector(SCROLLER) !== null;
-const reachesScroller = (record) =>
-  holdsScroller(record.target) || [...record.addedNodes].some((n) => n instanceof Element && (n.matches(SCROLLER) || n.querySelector(SCROLLER) !== null));
-new MutationObserver((records) => records.some(reachesScroller) && queueScrollers()).observe(document.querySelector("main") ?? document.body, {
+/** The blocks a change can resize: the one it lands in, those inside its target, and those it brings in. */
+const blocksOf = (record) => {
+  const found = [];
+  const t = record.target instanceof Element ? record.target : record.target.parentElement;
+  if (t) {
+    const around = t.closest(SCROLLER);
+    if (around) found.push(around);
+    found.push(...t.querySelectorAll(SCROLLER));
+  }
+  for (const n of record.addedNodes) if (n instanceof Element) found.push(...(n.matches(SCROLLER) ? [n] : []), ...n.querySelectorAll(SCROLLER));
+  return found;
+};
+new MutationObserver((records) => {
+  for (const r of records) for (const el of blocksOf(r)) touched.add(el);
+  if (touched.size) scrollQueued ||= requestAnimationFrame(flushScrollers);
+}).observe(document.querySelector("main") ?? document.body, {
   childList: true,
   subtree: true,
   attributeFilter: ["hidden", "class", "open"],
@@ -153,7 +181,7 @@ if (!CSS.supports("animation-timeline", "scroll()")) {
   };
   addEventListener("scroll", () => (queued ||= requestAnimationFrame(onScroll)), { passive: true });
   addEventListener("resize", () => (queued ||= requestAnimationFrame(onScroll)), { passive: true });
-  onScroll();
+  queued = requestAnimationFrame(onScroll);
 }
 const marker = document.createElement("span");
 marker.setAttribute("aria-hidden", "true");
@@ -161,8 +189,10 @@ marker.dataset.topSentinel = "";
 // Outside main, so the scrolling-block audit above never sees it; hidden, so nothing paints, hits or reads it.
 marker.style.cssText = `position:absolute;top:0;left:0;width:1px;height:${FIRM}px;visibility:hidden`;
 document.body.append(marker);
-// Set now as before, so a page opened part way down is firm from its first frame; the observer keeps it from here.
-root.classList.toggle("scrolled", scrollY > FIRM);
+// Set in the first frame, so a page opened part way down is firm from the first paint; the observer keeps it from
+// here. Reading scrollY lays the page out, so it waits for the frame that lays the page out anyway rather than
+// forcing that layout while the module runs, before the page has even finished loading.
+requestAnimationFrame(() => root.classList.toggle("scrolled", scrollY > FIRM));
 new IntersectionObserver((entries) => root.classList.toggle("scrolled", !entries[entries.length - 1].isIntersecting)).observe(marker);
 
 /* The menu closes when a link in it is followed, on Escape, and when the page is tapped elsewhere. */

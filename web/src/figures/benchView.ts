@@ -63,6 +63,6 @@ export function benchHtml(s: BenchStats, total: number, mode: "build" | "live") 
 <div><b data-bn="blocked">${n(s.blocked)}</b><span>blocked</span></div>
 </div>
 <ol class="bn-hist" aria-label="How many commands took each length of time">${bars}</ol>
-<div class="bn-foot"><div class="bn-progress" aria-hidden="true"><i style="--p:${(s.n / Math.max(1, total)).toFixed(4)}"></i></div><p class="bn-status" data-bn-status aria-live="polite">${mode === "build" ? "Measured with the same engine when this page was built. It runs again in your browser as it scrolls into view." : "Measured live in your browser."}</p><button type="button" class="btn sm needs-js" data-bn-run>Run it again</button></div>
+<div class="bn-foot"><div class="bn-progress" aria-hidden="true"><i style="--p:${(s.n / Math.max(1, total)).toFixed(4)}"></i></div><p class="bn-status" data-bn-status aria-live="polite">${mode === "build" ? "Measured by the same engine at build time; it runs again here as this comes into view." : "Measured live in your browser."}</p><button type="button" class="btn sm needs-js" data-bn-run>Run it again</button></div>
 </div>`;
 }

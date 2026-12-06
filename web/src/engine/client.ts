@@ -169,9 +169,13 @@ export const engine = {
   ): Promise<{ results: BatchResult[]; elapsed_us: number }> {
     await warm();
     const chunk = options.onProgress ? (options.chunk ?? 100) : items.length;
-    const answer = (await post({ request: { op: "batch", items }, chunk }, options.onProgress)) as Record<string, unknown>;
+    // A batch sent in chunks delivers its answers only with its progress reports (worker.ts); they are collected here.
+    const collected: BatchResult[] = [];
+    const onProgress = options.onProgress && ((p: BatchProgress) => (collected.push(...p.results), options.onProgress!(p)));
+    const answer = (await post({ request: { op: "batch", items }, chunk }, onProgress)) as Record<string, unknown>;
     if (typeof answer.error === "string") throw new EngineError(answer.error);
-    return answer as { results: BatchResult[]; elapsed_us: number };
+    const results = answer.streamed ? collected : (answer.results as BatchResult[]);
+    return { results, elapsed_us: answer.elapsed_us as number };
   },
   /** `dcg explain --format json --dialect D [--with-packs P] -- COMMAND`. */
   explain(command: string, options: CommandOptions = {}): Promise<ExplainResult> {
