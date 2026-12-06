@@ -72,8 +72,9 @@ document.addEventListener("click", async (e) => {
  * A block that scrolls must be reachable by keyboard; one that fits needs no extra tab stop. A block marked
  * data-scroller in the HTML (focusable for readers without scripts) is managed here like the rest.
  */
+const SCROLLER = "pre, .table-wrap, .transcript";
 const scrollers = () => {
-  for (const el of document.querySelectorAll("pre, .table-wrap, .transcript")) {
+  for (const el of document.querySelectorAll(SCROLLER)) {
     const over = el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
     if (over && !el.hasAttribute("tabindex")) {
       el.tabIndex = 0;
@@ -109,8 +110,25 @@ let scrollQueued = 0;
 const queueScrollers = () => (scrollQueued ||= requestAnimationFrame(() => ((scrollQueued = 0), scrollers())));
 addEventListener("load", queueScrollers);
 addEventListener("resize", queueScrollers, { passive: true });
+// A click can also change a block's size through styles alone (a :target or :checked rule), which no change to the page
+// records.
 document.addEventListener("click", queueScrollers);
-new MutationObserver(queueScrollers).observe(document.querySelector("main") ?? document.body, { childList: true, subtree: true });
+/*
+ * A change to the page audits again only when it can change whether a block scrolls: it lands in a block, on an
+ * element that holds one, or brings one in. Removing a block needs nothing, since the audit only changes blocks still
+ * on the page. Content here is shown and hidden by the hidden attribute (replay steps), a class (tab panels) or a
+ * details opening, so those attributes count; style does not, as the hero's stream moves its chips by style on every
+ * frame. The stream also adds and removes chips and rewrites its counters several times a second without touching a
+ * block, and auditing after each of those measured every block on the page again for nothing.
+ */
+const holdsScroller = (el) => el.closest(SCROLLER) !== null || el.querySelector(SCROLLER) !== null;
+const reachesScroller = (record) =>
+  holdsScroller(record.target) || [...record.addedNodes].some((n) => n instanceof Element && (n.matches(SCROLLER) || n.querySelector(SCROLLER) !== null));
+new MutationObserver((records) => records.some(reachesScroller) && queueScrollers()).observe(document.querySelector("main") ?? document.body, {
+  childList: true,
+  subtree: true,
+  attributeFilter: ["hidden", "class", "open"],
+});
 queueScrollers();
 
 /*
