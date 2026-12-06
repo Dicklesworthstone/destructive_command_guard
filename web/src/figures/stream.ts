@@ -91,7 +91,8 @@ export default function mount(root: HTMLElement) {
   let warming = true;
   const speed = () => Math.max(70, Math.min(120, width / 6.2));
   const maxChars = () => (width < 420 ? 22 : width < 560 ? 26 : 32);
-  const spawnEvery = () => (width < 560 ? 1250 : 980);
+  // The wide scene has more lanes and longer ones, so it needs commands more often to look like a busy session.
+  const spawnEvery = () => (width < 560 ? 1250 : width > 700 ? 700 : 980);
 
   const make = (item: Item) => {
     const el = document.createElement("span");

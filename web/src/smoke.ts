@@ -45,13 +45,18 @@ try {
   await page.waitForTimeout(1500);
   assert.equal(await tally(), paused, "Pause did not stop the stream.");
 
-  /* The console follows its controls and gives a command to check the verdict locally. */
+  /* The live console: dcg's engine, in WebAssembly, judges a typed command, then a preset, and suggests a pack. */
   await page.locator("#fig-console[data-ready]").waitFor();
-  await page.getByRole("button", { name: "Next command" }).click();
-  await page.getByRole("button", { name: "Next command" }).click();
-  const shown = await page.locator("[data-c-cmd]").innerText();
-  assert(shown.length > 0, "The console shows no command.");
-  assert((await page.locator("[data-c-verify]").innerText()).startsWith("dcg test --dialect posix"), "The console lost its check command.");
+  const field = page.locator("[data-c-input]");
+  await field.fill("rm -r'f' ~/src");
+  await page.locator("#fig-console .try-meta b").waitFor({ timeout: 20_000 });
+  assert((await page.locator("#fig-console [data-c-out]").innerText()).includes("core.filesystem:rm-rf-root-home"), "The engine did not block a typed rm -rf.");
+  assert((await page.locator("#fig-console [data-mirror] mark").innerText()).length > 0, "The console did not mark the matched text.");
+  await page.locator('#fig-console [data-preset="kubectl-ns"]').click();
+  await page.waitForFunction(() => document.querySelector("#fig-console [data-c-out]")!.textContent!.includes("kubernetes.kubectl:delete-namespace"));
+  await field.fill("terraform destroy -auto-approve");
+  await page.getByRole("button", { name: "Turn it on" }).click({ timeout: 10_000 });
+  await page.waitForFunction(() => document.querySelector("#fig-console [data-c-out]")!.textContent!.includes("infrastructure.terraform:destroy"));
 
   /* Every figure mounts once it comes near. */
   await visitAll(page);

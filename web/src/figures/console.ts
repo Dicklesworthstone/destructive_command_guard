@@ -1,56 +1,216 @@
-/** The verdict inspector under the hero: pick a command, or click one in the stream, and read what dcg decided. */
-import { verifyCommand } from "../verify";
-import { badge, dataFor, esc, markSpan } from "./tabs";
+/**
+ * The live console under the hero. Type any command and dcg's own engine, the release's Rust compiled to WebAssembly
+ * and running in a worker (src/engine/), judges it exactly as `dcg test` would. A preset, or a chip clicked in the
+ * stream, shows its recorded verdict at once and the live answer as soon as the engine is up.
+ *
+ * When a command is allowed only because its pack is off in a fresh install, the console says which pack would stop
+ * it and offers to turn that pack on.
+ */
+import { engine, utf8SpanToUtf16, warm, type TestResult } from "../engine/client";
+import { badge, dataFor, esc } from "./tabs";
 
-const COPY_ICON =
-  '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V6a1.5 1.5 0 0 0-1.5-1.5H6A1.5 1.5 0 0 0 4.5 6v8A1.5 1.5 0 0 0 6 15.5h2.5"/></svg>';
-const verify = (cmd: string) => {
-  const v = verifyCommand(cmd);
-  return `<div class="c-verify"><span class="micro">Check it yourself</span><code data-c-verify>${esc(v)}</code><button type="button" class="copy" data-copy="${esc(v)}" aria-label="Copy to clipboard">${COPY_ICON}<span>Copy</span></button></div>`;
-};
-
-interface Row {
-  id: string;
-  cmd: string;
-  decision: "deny" | "allow";
+interface Answer {
+  decision: string;
   rule: string;
+  pack: string;
   severity: string;
   reason: string;
-  note: string;
+  safer: string[];
+  /** UTF-8 bytes, as dcg reports them. */
   span: [number, number] | null;
 }
+interface Known {
+  id: string;
+  cmd: string;
+  packs: string[];
+  answer: Answer;
+}
+interface Data {
+  version: string;
+  presets: { id: string; label: string }[];
+  known: Known[];
+  suggestable: string[];
+}
+
+const SEVERITY: Record<string, string> = { critical: "Critical", high: "High", medium: "Medium", low: "Low" };
+const DEFAULTS = "core.git, core.filesystem, system.disk";
+
+/** The "Safer alternatives" a rule's explanation lists, as src/chapters/risk.ts reads them on the server. */
+function saferFrom(explanation = ""): string[] {
+  const m = explanation.match(/Safer alternatives?:\n((?:- .+\n?(?:  .+\n?)*)+)/);
+  if (!m) return [];
+  return m[1]!
+    .split(/\n(?=- )/)
+    .map((l) => l.replace(/^- /, "").replace(/\s*\n\s*/g, " ").trim())
+    .filter(Boolean);
+}
+const saferLi = (s: string) => {
+  const m = s.match(/^([a-z][^:]*?): (.+)$/);
+  return m ? `<li><code>${esc(m[1]!)}</code><span>${esc(m[2]!)}</span></li>` : `<li><span>${esc(s)}</span></li>`;
+};
+const fromTest = (v: TestResult): Answer => ({
+  decision: v.decision === "deny" ? "deny" : "allow",
+  rule: v.rule_id ?? "",
+  pack: v.pack_id ?? "",
+  severity: v.severity ?? "",
+  reason: v.reason ?? "",
+  safer: saferFrom(v.explanation).slice(0, 2),
+  span: v.matched_span ?? null,
+});
+const ms = (us: number) => (us < 1000 ? `${(us / 1000).toFixed(2)} ms` : `${(us / 1000).toFixed(1)} ms`);
 
 export default function mount(root: HTMLElement) {
-  const groups = dataFor<{ label: string; rows: Row[] }[]>(root, "console");
-  const rows = groups.flatMap((g) => g.rows);
-  const select = root.querySelector<HTMLSelectElement>("[data-c-select]")!;
-  const cmd = root.querySelector<HTMLElement>("[data-c-cmd]")!;
+  const data = dataFor<Data>(root, "console");
+  const input = root.querySelector<HTMLTextAreaElement>("[data-c-input]")!;
+  const mirror = root.querySelector<HTMLElement>("[data-mirror]")!;
   const out = root.querySelector<HTMLElement>("[data-c-out]")!;
-  let at = Math.max(0, select.selectedIndex);
+  const status = root.querySelector<HTMLElement>("[data-engine]")!;
+  const packLine = root.querySelector<HTMLElement>("[data-packs]")!;
+  const presetButtons = [...root.querySelectorAll<HTMLButtonElement>("[data-preset]")];
+  const byId = new Map(data.known.map((k) => [k.id, k]));
+  const byCmd = new Map(data.known.map((k) => [k.cmd, k]));
 
-  const show = (i: number, from: "select" | "step" | "stream") => {
-    at = (i + rows.length) % rows.length;
-    const r = rows[at]!;
-    if (from !== "select") select.selectedIndex = at;
-    cmd.innerHTML = markSpan(r.cmd, r.span);
-    out.innerHTML =
-      r.decision === "deny"
-        ? `${badge(true)}<p class="c-rule"><code>${esc(r.rule)}</code><span class="sev ${esc(r.severity.toLowerCase())}">${esc(r.severity)}</span></p><p class="c-reason">${esc(r.reason)}</p>${r.note ? `<p class="c-note">${esc(r.note)}</p>` : ""}${verify(r.cmd)}`
-        : `${badge(false)}<p class="c-rule"><span class="none">No rule matched</span></p><p class="c-reason">dcg exits without a word, and the command runs.</p>${r.note ? `<p class="c-note">${esc(r.note)}</p>` : ""}${verify(r.cmd)}`;
-    root.classList.remove("flash");
-    void root.offsetWidth;
-    root.classList.add("flash");
+  let packs: string[] = [];
+  let asked = 0;
+  let live = false;
+
+  /** The textarea's twin underneath it, which carries the highlight and sets the field's height. */
+  const paint = (text: string, span: [number, number] | null) => {
+    let html = esc(text);
+    if (span) {
+      const [a, b] = utf8SpanToUtf16(text, span);
+      if (b > a) html = `${esc(text.slice(0, a))}<mark>${esc(text.slice(a, b))}</mark>${esc(text.slice(b))}`;
+    }
+    // A trailing newline keeps a last empty line as tall in the twin as in the textarea.
+    mirror.innerHTML = `${html}\n`;
   };
-  select.addEventListener("change", () => show(select.selectedIndex, "select"));
-  root.querySelector("[data-c-prev]")!.addEventListener("click", () => show(at - 1, "step"));
-  root.querySelector("[data-c-next]")!.addEventListener("click", () => show(at + 1, "step"));
+
+  const showPacks = () => {
+    packLine.innerHTML = `<span class="micro">Packs</span><span class="pk base">${DEFAULTS}</span>${packs
+      .map((p) => `<button type="button" class="pk extra" data-drop="${esc(p)}" aria-label="Turn off ${esc(p)}">+ ${esc(p)}<span aria-hidden="true">×</span></button>`)
+      .join("")}`;
+  };
+
+  const render = (a: Answer, timing: string, hint = "") => {
+    const safer = a.safer.length ? `<div class="try-safer"><p class="micro">What dcg suggests instead</p><ul>${a.safer.map(saferLi).join("")}</ul></div>` : "";
+    out.innerHTML =
+      a.decision === "deny"
+        ? `<div class="try-verdict">${badge(true)}<code class="rule">${esc(a.rule)}</code>${a.severity ? `<span class="sev ${esc(a.severity)}">${esc(SEVERITY[a.severity] ?? a.severity)}</span>` : ""}</div><p class="try-reason">${esc(a.reason)}</p>${safer}${timing}`
+        : `<div class="try-verdict">${badge(false)}<span class="none">No rule matched, so the command runs.</span></div>${hint || `<p class="try-reason">${packs.length ? "" : "Judged with the three packs a fresh install turns on."}</p>`}${timing}`;
+  };
+
+  const timingLine = (v: { elapsed_us: number }) =>
+    `<p class="try-meta"><span class="lamp-dot on" aria-hidden="true"></span>Judged live in <b>${ms(v.elapsed_us)}</b> by dcg ${esc(data.version)} in your browser</p>`;
+
+  /** Ask the engine, and show the answer unless a newer question has been asked meanwhile. */
+  const judge = async (text: string) => {
+    const n = ++asked;
+    if (!text.trim()) {
+      paint(text, null);
+      out.innerHTML = `<p class="try-reason">Type a command, or pick an example.</p>`;
+      return;
+    }
+    // A known command with the same packs answers from its recording at once; the live answer replaces it.
+    const k = byCmd.get(text);
+    if (k && !live && sameSet(k.packs, packs)) {
+      paint(text, k.answer.span);
+      render(k.answer, `<p class="try-meta">Recorded from dcg ${esc(data.version)}. Starting the live engine…</p>`);
+    } else if (!live) {
+      out.classList.add("waiting");
+    }
+    try {
+      const v = await engine.test(text, { dialect: "posix", packs });
+      if (n !== asked) return;
+      const a = fromTest(v);
+      let hint = "";
+      if (a.decision === "allow" && data.suggestable.length) {
+        // Would a pack that is off stop it? One more evaluation, with every pack a team might turn on.
+        const wide = await engine.test(text, { dialect: "posix", packs: [...new Set([...packs, ...data.suggestable])] });
+        if (n !== asked) return;
+        if (wide.decision === "deny" && wide.pack_id && !packs.includes(wide.pack_id))
+          hint = `<div class="try-hint"><p>Its pack is off in a fresh install. Turn on <code>${esc(wide.pack_id)}</code> and dcg blocks it as <code class="rule">${esc(wide.rule_id ?? "")}</code>.</p><button type="button" class="btn sm" data-add="${esc(wide.pack_id)}">Turn it on</button></div>`;
+      }
+      paint(text, a.span);
+      render(a, timingLine(v), hint);
+    } catch {
+      if (n !== asked) return;
+      status.textContent = "The live engine didn’t start here; the examples still show recorded verdicts.";
+    } finally {
+      if (n === asked) out.classList.remove("waiting");
+    }
+  };
+
+  const choose = (id: string) => {
+    const k = byId.get(id);
+    if (!k) return;
+    packs = [...k.packs];
+    showPacks();
+    input.value = k.cmd;
+    for (const b of presetButtons) b.setAttribute("aria-pressed", String(b.dataset.preset === id));
+    void judge(k.cmd);
+  };
+
+  // Start the engine as soon as someone shows interest, so the first typed command answers quickly.
+  const interest = () => {
+    void warm().then(
+      (info) => {
+        live = true;
+        status.innerHTML = `<span class="lamp-dot on" aria-hidden="true"></span>dcg ${esc(info.dcg_version)} is live in your browser: real Rust, compiled to WebAssembly`;
+        root.classList.add("live");
+        // Whatever is in the field now gets a live answer, with its timing, in place of the recording.
+        void judge(input.value);
+      },
+      () => (status.textContent = "The live engine didn’t start here; the examples still show recorded verdicts."),
+    );
+  };
+  root.addEventListener("pointerenter", interest, { once: true });
+  root.addEventListener("focusin", interest, { once: true });
+  // On a wide screen with a fast connection the engine starts on its own a moment after the page settles.
+  const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
+  if (matchMedia("(pointer: fine)").matches && !conn?.saveData && (!conn?.effectiveType || conn.effectiveType === "4g")) {
+    const later = () => setTimeout(interest, 1200);
+    if (document.readyState === "complete") later();
+    else addEventListener("load", later, { once: true });
+  }
+
+  input.readOnly = false;
+  root.classList.add("editable");
+  showPacks();
+  input.addEventListener("input", () => {
+    for (const b of presetButtons) b.setAttribute("aria-pressed", "false");
+    // The twin follows every keystroke at once; the highlight follows the answer.
+    paint(input.value, null);
+    void judge(input.value);
+  });
+  // Enter judges, as a terminal would; Shift+Enter makes a heredoc's next line.
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void judge(input.value);
+    }
+  });
+  for (const b of presetButtons) b.addEventListener("click", () => choose(b.dataset.preset!));
+  root.addEventListener("click", (e) => {
+    const t = e.target as HTMLElement;
+    const add = t.closest<HTMLElement>("[data-add]");
+    if (add) {
+      packs = [...new Set([...packs, add.dataset.add!])];
+      showPacks();
+      void judge(input.value);
+    }
+    const drop = t.closest<HTMLElement>("[data-drop]");
+    if (drop) {
+      packs = packs.filter((p) => p !== drop.dataset.drop);
+      showPacks();
+      void judge(input.value);
+    }
+  });
   document.addEventListener("dcg:inspect", (e) => {
-    const i = rows.findIndex((r) => r.id === (e as CustomEvent<string>).detail);
-    if (i < 0) return;
-    show(i, "stream");
-    // On a phone the console is usually below the screen when a chip is tapped; bring the answer into view.
+    choose((e as CustomEvent<string>).detail);
     const box = root.getBoundingClientRect();
     if (box.top > innerHeight - 80 || box.bottom < 80)
       root.scrollIntoView({ block: "nearest", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
   });
 }
+
+const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((x) => b.includes(x));
