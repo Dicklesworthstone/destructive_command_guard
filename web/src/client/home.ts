@@ -14,6 +14,7 @@ const figures: Record<string, () => Promise<{ default: (root: HTMLElement) => vo
   gauntlet: () => import("../figures/gauntlet"),
   duel: () => import("../figures/duel"),
   polyglot: () => import("../figures/polyglot"),
+  bench: () => import("../figures/bench"),
   wire: () => import("../figures/wire"),
   builder: () => import("../figures/builder"),
   scan: () => import("../figures/scan"),

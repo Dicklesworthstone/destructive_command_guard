@@ -595,6 +595,11 @@ html:not(.js) .needs-js {
   background: rgb(61 220 151 / 0.09);
   box-shadow: inset 0 0 0 1px rgb(61 220 151 / 0.3);
 }
+.verdict.warn {
+  color: var(--warn);
+  background: rgb(246 195 68 / 0.1);
+  box-shadow: inset 0 0 0 1px rgb(246 195 68 / 0.35);
+}
 .verdict.sm {
   padding: 0.22rem 0.55rem 0.22rem 0.42rem;
   font-size: 0.7rem;

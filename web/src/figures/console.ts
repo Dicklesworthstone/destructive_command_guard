@@ -33,6 +33,8 @@ interface Data {
 }
 
 const SEVERITY: Record<string, string> = { critical: "Critical", high: "High", medium: "Medium", low: "Low" };
+const WARN =
+  '<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4 2.8 19.5h18.4z"/><path d="M12 10v4.5M12 17.2v.3"/></svg>';
 const DEFAULTS = "core.git, core.filesystem, system.disk";
 
 /** The "Safer alternatives" a rule's explanation lists, as src/chapters/risk.ts reads them on the server. */
@@ -49,7 +51,8 @@ const saferLi = (s: string) => {
   return m ? `<li><code>${esc(m[1]!)}</code><span>${esc(m[2]!)}</span></li>` : `<li><span>${esc(s)}</span></li>`;
 };
 const fromTest = (v: TestResult): Answer => ({
-  decision: v.decision === "deny" ? "deny" : "allow",
+  // Medium rules warn and low rules log in dcg's default policy; both still name the rule that matched.
+  decision: v.decision === "deny" || v.decision === "warn" || v.decision === "log" ? v.decision : "allow",
   rule: v.rule_id ?? "",
   pack: v.pack_id ?? "",
   severity: v.severity ?? "",
@@ -93,10 +96,13 @@ export default function mount(root: HTMLElement) {
 
   const render = (a: Answer, timing: string, hint = "") => {
     const safer = a.safer.length ? `<div class="try-safer"><p class="micro">What dcg suggests instead</p><ul>${a.safer.map(saferLi).join("")}</ul></div>` : "";
+    const ruleLine = `<code class="rule">${esc(a.rule)}</code>${a.severity ? `<span class="sev ${esc(a.severity)}">${esc(SEVERITY[a.severity] ?? a.severity)}</span>` : ""}`;
     out.innerHTML =
       a.decision === "deny"
-        ? `<div class="try-verdict">${badge(true)}<code class="rule">${esc(a.rule)}</code>${a.severity ? `<span class="sev ${esc(a.severity)}">${esc(SEVERITY[a.severity] ?? a.severity)}</span>` : ""}</div><p class="try-reason">${esc(a.reason)}</p>${safer}${timing}`
-        : `<div class="try-verdict">${badge(false)}<span class="none">No rule matched, so the command runs.</span></div>${hint || `<p class="try-reason">${packs.length ? "" : "Judged with the three packs a fresh install turns on."}</p>`}${timing}`;
+        ? `<div class="try-verdict">${badge(true)}${ruleLine}</div><p class="try-reason">${esc(a.reason)}</p>${safer}${timing}`
+        : a.decision === "warn" || a.decision === "log"
+          ? `<div class="try-verdict"><span class="verdict warn">${WARN}${a.decision === "warn" ? "Warns" : "Logged"}</span>${ruleLine}</div><p class="try-reason">${esc(a.reason)}</p><p class="try-reason">${a.decision === "warn" ? "A medium-severity rule: the command runs and the agent sees this warning." : "A low-severity rule: the command runs and dcg records it."}</p>${timing}`
+          : `<div class="try-verdict">${badge(false)}<span class="none">No rule matched, so the command runs.</span></div>${hint || `<p class="try-reason">${packs.length ? "" : "Judged with the three packs a fresh install turns on."}</p>`}${timing}`;
   };
 
   const timingLine = (v: { elapsed_us: number }) =>
