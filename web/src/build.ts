@@ -147,7 +147,8 @@ packs.forEach((p) =>
   page({
     path: packUrl(p.id),
     title: `${p.name} pack (${p.id})`,
-    description: `${sentence(p.description.split("\n")[0]!)} ${p.destructive} blocking rules and ${p.safe} safe patterns in dcg’s ${p.id} pack.`,
+    // dcg marks code with backticks; a meta description is plain text, so they go.
+    description: `${sentence(p.description.split("\n")[0]!.replaceAll("`", ""))} ${p.destructive} blocking rules and ${p.safe} safe patterns in dcg’s ${p.id} pack.`,
     body: packPage(p),
     // The pack index's script also runs each pack's live tester. It loads the tester's code when the page runs and
     // the engine itself (src/engine/) only when a reader reaches for the tester.

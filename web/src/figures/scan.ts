@@ -7,7 +7,7 @@
  * engine at build time, so the figure a reader sees before the script runs is the one the script would draw.
  */
 import { engine, warm, type ScanFinding, type ScanResult } from "../engine/client";
-import { dataFor, reducedMotion } from "./tabs";
+import { dataFor, reducedMotion, whenSeen } from "./tabs";
 
 /** A format `dcg scan` reads (src/scan.rs has one extractor for each). */
 export interface Format {
@@ -389,17 +389,19 @@ export default function mount(root: HTMLElement) {
   for (const b of adders) b.addEventListener("click", () => add(b));
   resetButton.addEventListener("click", reset);
 
-  // The engine starts when the figure comes near, and a live scan replaces the build's timing. The first scan in a
-  // fresh engine builds the scanner's own tables, so it runs unshown: bumping `version` again while it is in flight
-  // drops its answer, and the loop shows the second, warm scan, the one every keystroke matches.
-  void warm().then(
-    (info) => {
-      live = true;
-      root.classList.add("live");
-      status.lastElementChild!.textContent = `dcg ${info.dcg_version}, live in your browser`;
-      changed();
-      version++;
-    },
-    () => (status.lastElementChild!.textContent = "The live engine didn’t start here, so these are the build’s findings"),
+  // The engine starts once the figure is on screen (or reached for), and a live scan replaces the build's timing. The
+  // first scan in a fresh engine builds the scanner's own tables, so it runs unshown: bumping `version` again while it
+  // is in flight drops its answer, and the loop shows the second, warm scan, the one every keystroke matches.
+  whenSeen(root, () =>
+    void warm().then(
+      (info) => {
+        live = true;
+        root.classList.add("live");
+        status.lastElementChild!.textContent = `dcg ${info.dcg_version}, live in your browser`;
+        changed();
+        version++;
+      },
+      () => (status.lastElementChild!.textContent = "The live engine didn’t start here, so these are the build’s findings"),
+    ),
   );
 }

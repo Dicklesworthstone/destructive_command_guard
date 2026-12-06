@@ -40,7 +40,40 @@ export const dataFor = <T>(root: HTMLElement, name: string): T =>
 
 export const reducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+/**
+ * `fn`, once: when the figure is actually on screen, or as soon as someone reaches for it. Figures mount about 700px
+ * early; starting the engine's 2.4 MB download then would spend a phone's data on figures that only scroll past.
+ */
+export function whenSeen(root: HTMLElement, fn: () => void) {
+  let done = false;
+  const once = () => {
+    if (done) return;
+    done = true;
+    seen.disconnect();
+    fn();
+  };
+  const seen = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && once(), { threshold: 0.15 });
+  seen.observe(root);
+  root.addEventListener("pointerdown", once, { once: true });
+  root.addEventListener("focusin", once, { once: true });
+}
+
+/**
+ * `fn`, once typing pauses. A live verdict on every keystroke flashes through half-typed commands: `git r` on the way
+ * to `git reset` is an unknown git alias, which dcg blocks, so "Blocked" would blink mid-word.
+ */
+export function afterPause<A extends unknown[]>(fn: (...args: A) => void, ms = 170) {
+  let timer = 0;
+  return (...args: A) => {
+    clearTimeout(timer);
+    timer = window.setTimeout(() => fn(...args), ms);
+  };
+}
+
 export const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+
+/** dcg's own prose (pack descriptions, rule reasons and explanations) marks code with backticks: shown as code. */
+export const ticks = (s: string) => esc(s).replace(/`([^`\n]+)`/g, "<code>$1</code>");
 
 /** A command with the bytes a rule matched marked, as the server renders it. */
 export function markSpan(s: string, span: [number, number] | null | undefined) {

@@ -53,6 +53,12 @@ function deferred<T>(): Deferred<T> {
 let worker: Worker | undefined;
 let starting: Promise<EngineInfo> | undefined;
 let ready = deferred<EngineInfo>();
+/**
+ * After a start fails, every request fails at once for this long, with the same error, rather than each one starting
+ * a worker of its own: a reader typing into a demo would otherwise download and compile the module once a keystroke.
+ */
+const RETRY_AFTER_MS = 10_000;
+let failed: { at: number; error: Error } | undefined;
 const waiting = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; progress?(p: BatchProgress): void }>();
 let lastId = 0;
 
@@ -105,10 +111,12 @@ function abandon(error: Error) {
 
 /**
  * Start the engine if it has not started: download, compile, instantiate and warm it, all in the worker. Resolves
- * with the dcg version and how long each stage took. Safe to call any number of times.
+ * with the dcg version and how long each stage took. Safe to call any number of times. After a failed start it
+ * rejects at once until RETRY_AFTER_MS have passed, then tries again.
  */
 export function warm(): Promise<EngineInfo> {
   if (starting) return starting;
+  if (failed && performance.now() - failed.at < RETRY_AFTER_MS) return Promise.reject(failed.error);
   const { worker: workerUrl, wasm } = __DCG_ENGINE__;
   worker = new Worker(workerUrl, { type: "module", name: "dcg engine" });
   worker.onmessage = (e: MessageEvent<Reply>) => {
@@ -125,12 +133,19 @@ export function warm(): Promise<EngineInfo> {
   };
   const attempt = ready;
   starting = post({ start: new URL(wasm, location.href).href }) as Promise<EngineInfo>;
-  starting.then(attempt.resolve, (error: Error) => {
-    abandon(error);
-    // The next call tries again, with a fresh `ready` for it.
-    ready = deferred();
-    attempt.reject(error);
-  });
+  starting.then(
+    (info) => {
+      failed = undefined;
+      attempt.resolve(info);
+    },
+    (error: Error) => {
+      abandon(error);
+      // A call after RETRY_AFTER_MS tries again, with a fresh `ready` for it.
+      failed = { at: performance.now(), error };
+      ready = deferred();
+      attempt.reject(error);
+    },
+  );
   return starting;
 }
 
@@ -144,7 +159,7 @@ async function call<T>(request: EngineRequest): Promise<T> {
 export const engine = {
   /**
    * Settles when the engine has started, without starting it: a demo can show "live" once someone else (a request,
-   * or `warm()`) has brought it up. Rejects if a start fails; the next request then tries again.
+   * or `warm()`) has brought it up. Rejects if a start fails; a request after RETRY_AFTER_MS then tries again.
    */
   get ready(): Promise<EngineInfo> {
     return ready.promise;

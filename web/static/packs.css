@@ -307,6 +307,18 @@
   display: grid;
   gap: 1.6rem;
 }
+/* A column never grows past the screen for a long name: `careful_company_running_windows.email`, or "Windows Misc
+   (registry/accounts/wsl)" at heading size, breaks instead. */
+.pp-grid > *,
+.pp-desc > *,
+.pp-side > *,
+.pp-id code {
+  min-width: 0;
+}
+.pp-main h1,
+.pp-desc {
+  overflow-wrap: break-word;
+}
 @media (min-width: 1000px) {
   .pp-grid {
     grid-template-columns: minmax(0, 1fr) minmax(0, 35rem);
@@ -657,8 +669,10 @@
 }
 .pp-pager span {
   display: grid;
+  min-width: 0;
   font-weight: 600;
   font-size: 0.93rem;
+  overflow-wrap: anywhere;
 }
 .pp-pager small {
   font: 600 0.68rem/1.4 var(--mono);

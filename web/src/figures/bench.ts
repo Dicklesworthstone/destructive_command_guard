@@ -6,6 +6,7 @@
 import { benchItems, benchUrl, engine } from "../engine/client";
 import type { BatchResult } from "../engine/types";
 import { ms, summarize } from "./benchView";
+import { reducedMotion } from "./tabs";
 
 export default function mount(root: HTMLElement) {
   const bars = [...root.querySelectorAll<HTMLElement>(".bn-bar")];
@@ -14,6 +15,7 @@ export default function mount(root: HTMLElement) {
   const status = root.querySelector<HTMLElement>("[data-bn-status]")!;
   const progress = root.querySelector<HTMLElement>(".bn-progress i")!;
   const again = root.querySelector<HTMLButtonElement>("[data-bn-run]")!;
+  const reduced = reducedMotion();
   let running = false;
 
   /**
@@ -22,9 +24,11 @@ export default function mount(root: HTMLElement) {
    */
   const draw = (results: Pick<BatchResult, "decision" | "elapsed_us">[], total: number, final: boolean) => {
     const s = summarize(results);
+    progress.style.setProperty("--p", (s.n / total).toFixed(4));
+    // The run starts on its own as the figure scrolls in; with reduced motion only the progress line moves meanwhile.
+    if (!final && reduced) return;
     const peak = Math.max(1, ...s.bins);
     s.bins.forEach((c, i) => bars[i]!.style.setProperty("--h", (c / peak).toFixed(4)));
-    progress.style.setProperty("--p", (s.n / total).toFixed(4));
     if (!final) return;
     s.bins.forEach((c, i) => (counts[i]!.textContent = c.toLocaleString("en-US")));
     stat("n").textContent = s.n.toLocaleString("en-US");

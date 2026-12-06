@@ -8,7 +8,7 @@
  * only when someone reaches for a tester (hover, focus, touch), or, where the page asks, when one scrolls near.
  */
 import { engine, utf8SpanToUtf16, warm, type Dialect, type TestResult } from "../engine/client";
-import { ICON, esc } from "./tabs";
+import { afterPause, ICON, esc } from "./tabs";
 
 /** The parts of a verdict the panel shows. TestResult has them all; the build passes what it judged. */
 export interface Shown {
@@ -65,6 +65,7 @@ export function sevBarHtml(sev: readonly (readonly [string, number])[], classNam
 }
 
 const ms = (us: number) => `${(us / 1000).toFixed(us < 10_000 ? 2 : 1)} ms`;
+const FAILED = "The live engine didn’t start in this browser. The verdict shown is dcg’s, from the build.";
 /**
  * The line under a verdict computed by the build, before the engine has started here. It and the live line below are
  * kept about the same length, so the first live answer does not change the panel's height on a phone. The version
@@ -104,9 +105,17 @@ export function mountTester(root: HTMLElement, version: string, hooks: Hooks, o:
   const out = root.querySelector<HTMLElement>("[data-t-out]")!;
   const ps1 = root.querySelector<HTMLElement>("[data-ps1]");
   const status = root.querySelector<HTMLElement>("[data-engine]");
+  // The panel is redrawn on every keystroke, so it is not a live region; this line is, and changes only with the
+  // verdict.
+  const said = root.querySelector<HTMLElement>("[data-t-said]");
+  const say = (sentence: string) => {
+    if (said && said.textContent !== sentence) said.textContent = sentence;
+  };
   let dialect = (root.dataset.dialect as Dialect | undefined) ?? "posix";
   let typed = false;
   let live = false;
+  // What the build judged: shown again if the engine cannot start while the field, its shell and its packs are those.
+  const built = { text: input.value, dialect, packs: hooks.packs().join(" "), html: out.innerHTML, mirror: mirror.innerHTML };
 
   /** The textarea's twin underneath it, which carries the highlight and sets the field's height. */
   const paint = (text: string, span: [number, number] | null) => {
@@ -148,10 +157,26 @@ export function mountTester(root: HTMLElement, version: string, hooks: Hooks, o:
         if (again) continue;
         paint(text, v.matched_span ?? null);
         out.innerHTML = verdictHtml(v, extra, liveMeta(v.elapsed_us));
+        say(v.decision === "allow" ? "Allowed." : `${v.decision === "deny" ? "Blocked by" : v.decision === "warn" ? "Warns:" : "Logged:"} ${v.rule_id ?? "a rule"}.`);
         markLive();
       } catch {
         if (again) continue;
-        if (status) status.textContent = "The live engine didn’t start in this browser. The verdict shown is dcg’s, from the build.";
+        // Never leave another command's verdict under this one.
+        if (live) {
+          // The engine runs, but refused this text (a broken character, for example).
+          paint(text, null);
+          out.innerHTML = `<p class="lt-reason">dcg couldn’t read this command. Try another, or pick an example.</p>`;
+          say("dcg couldn’t read this command.");
+        } else if (text === built.text && d === built.dialect && packs.join(" ") === built.packs) {
+          if (status) status.textContent = FAILED;
+          out.innerHTML = built.html;
+          mirror.innerHTML = built.mirror;
+        } else {
+          if (status) status.textContent = FAILED;
+          paint(text, null);
+          out.innerHTML = `<p class="lt-reason">The live engine didn’t start in this browser, so this command can’t be judged here.</p>`;
+          say("No verdict: the live engine didn’t start in this browser.");
+        }
       }
     } while (again);
     out.classList.remove("waiting");
@@ -175,7 +200,7 @@ export function mountTester(root: HTMLElement, version: string, hooks: Hooks, o:
     woken = true;
     if (status && !live) status.textContent = "Starting dcg in your browser…";
     void warm().then(judge, () => {
-      if (status) status.textContent = "The live engine didn’t start in this browser. The verdict shown is dcg’s, from the build.";
+      if (status) status.textContent = FAILED;
     });
   };
   for (const ev of ["pointerenter", "focusin", "pointerdown"]) root.addEventListener(ev, wake, { once: true, passive: true });
@@ -204,12 +229,13 @@ export function mountTester(root: HTMLElement, version: string, hooks: Hooks, o:
 
   input.readOnly = false;
   root.classList.add("editable");
+  const judgeSoon = afterPause(() => judge());
   input.addEventListener("input", () => {
     typed = true;
     press();
-    // The twin follows every keystroke at once; the highlight follows the answer.
+    // The twin follows every keystroke at once; the verdict and its highlight follow once typing pauses.
     paint(input.value, null);
-    judge();
+    judgeSoon();
   });
   // Enter judges, as a terminal would; Shift+Enter makes a heredoc's next line.
   input.addEventListener("keydown", (e) => {

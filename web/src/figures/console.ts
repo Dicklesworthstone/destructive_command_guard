@@ -7,7 +7,7 @@
  * it and offers to turn that pack on.
  */
 import { engine, utf8SpanToUtf16, warm, type TestResult } from "../engine/client";
-import { badge, dataFor, esc } from "./tabs";
+import { afterPause, badge, dataFor, esc } from "./tabs";
 
 interface Answer {
   decision: string;
@@ -61,6 +61,10 @@ const fromTest = (v: TestResult): Answer => ({
   span: v.matched_span ?? null,
 });
 const ms = (us: number) => (us < 1000 ? `${(us / 1000).toFixed(2)} ms` : `${(us / 1000).toFixed(1)} ms`);
+/** The verdict in a few words, for a screen reader. */
+const spoken = (a: Answer) =>
+  a.decision === "deny" ? `Blocked by ${a.rule}.` : a.decision === "warn" ? `Warns: ${a.rule}.` : a.decision === "log" ? `Logged: ${a.rule}.` : "Allowed.";
+const FAILED = "The live engine didn’t start here; the examples still show recorded verdicts.";
 
 export default function mount(root: HTMLElement) {
   const data = dataFor<Data>(root, "console");
@@ -68,6 +72,12 @@ export default function mount(root: HTMLElement) {
   const mirror = root.querySelector<HTMLElement>("[data-mirror]")!;
   const out = root.querySelector<HTMLElement>("[data-c-out]")!;
   const status = root.querySelector<HTMLElement>("[data-engine]")!;
+  // The panel is redrawn on every keystroke, so it is not a live region; this line is, and it changes only when the
+  // verdict does.
+  const said = root.querySelector<HTMLElement>("[data-said]")!;
+  const say = (sentence: string) => {
+    if (said.textContent !== sentence) said.textContent = sentence;
+  };
   const packLine = root.querySelector<HTMLElement>("[data-packs]")!;
   const presetButtons = [...root.querySelectorAll<HTMLButtonElement>("[data-preset]")];
   const byId = new Map(data.known.map((k) => [k.id, k]));
@@ -113,15 +123,21 @@ export default function mount(root: HTMLElement) {
     const n = ++asked;
     if (!text.trim()) {
       paint(text, null);
+      out.classList.remove("waiting");
       out.innerHTML = `<p class="try-reason">Type a command, or pick an example.</p>`;
       return;
     }
     // A known command with the same packs answers from its recording at once; the live answer replaces it.
     const k = byCmd.get(text);
-    if (k && !live && sameSet(k.packs, packs)) {
-      paint(text, k.answer.span);
-      render(k.answer, `<p class="try-meta">Recorded from dcg ${esc(data.version)}. Starting the live engine…</p>`);
+    const recorded = k && sameSet(k.packs, packs) ? k : undefined;
+    if (recorded && !live) {
+      paint(text, recorded.answer.span);
+      render(recorded.answer, `<p class="try-meta">Recorded from dcg ${esc(data.version)}. Starting the live engine…</p>`);
+      say(spoken(recorded.answer));
     } else if (!live) {
+      // No recording for this text, and the engine is still on its way: say so, rather than leave the last
+      // command's verdict under this one.
+      out.innerHTML = `<p class="try-reason">Starting dcg in your browser…</p>`;
       out.classList.add("waiting");
     }
     try {
@@ -129,18 +145,38 @@ export default function mount(root: HTMLElement) {
       if (n !== asked) return;
       const a = fromTest(v);
       let hint = "";
+      let more = "";
       if (a.decision === "allow" && data.suggestable.length) {
         // Would a pack that is off stop it? One more evaluation, with every pack a team might turn on.
         const wide = await engine.test(text, { dialect: "posix", packs: [...new Set([...packs, ...data.suggestable])] });
         if (n !== asked) return;
-        if (wide.decision === "deny" && wide.pack_id && !packs.includes(wide.pack_id))
+        if (wide.decision === "deny" && wide.pack_id && !packs.includes(wide.pack_id)) {
           hint = `<div class="try-hint"><p>Its pack is off in a fresh install. Turn on <code>${esc(wide.pack_id)}</code> and dcg blocks it as <code class="rule">${esc(wide.rule_id ?? "")}</code>.</p><button type="button" class="btn sm" data-add="${esc(wide.pack_id)}">Turn it on</button></div>`;
+          more = ` Turning on ${wide.pack_id} would block it.`;
+        }
       }
       paint(text, a.span);
       render(a, timingLine(v), hint);
+      say(spoken(a) + more);
     } catch {
       if (n !== asked) return;
-      status.textContent = "The live engine didn’t start here; the examples still show recorded verdicts.";
+      // Never leave the last command's verdict under a new one: show this command's recording, or say why there is
+      // no verdict.
+      if (live) {
+        // The engine runs, but refused this text (a broken character, for example).
+        paint(text, null);
+        out.innerHTML = `<p class="try-reason">dcg couldn’t read this command. Try another, or pick an example.</p>`;
+        say("dcg couldn’t read this command.");
+      } else if (recorded) {
+        status.textContent = FAILED;
+        paint(text, recorded.answer.span);
+        render(recorded.answer, `<p class="try-meta">Recorded from dcg ${esc(data.version)}.</p>`);
+      } else {
+        status.textContent = FAILED;
+        paint(text, null);
+        out.innerHTML = `<p class="try-reason">The live engine didn’t start in this browser, so only the examples have verdicts here.</p>`;
+        say("No verdict: the live engine didn’t start in this browser.");
+      }
     } finally {
       if (n === asked) out.classList.remove("waiting");
     }
@@ -166,7 +202,7 @@ export default function mount(root: HTMLElement) {
         // Whatever is in the field now gets a live answer, with its timing, in place of the recording.
         void judge(input.value);
       },
-      () => (status.textContent = "The live engine didn’t start here; the examples still show recorded verdicts."),
+      () => (status.textContent = FAILED),
     );
   };
   root.addEventListener("pointerenter", interest, { once: true });
@@ -182,11 +218,12 @@ export default function mount(root: HTMLElement) {
   input.readOnly = false;
   root.classList.add("editable");
   showPacks();
+  const judgeSoon = afterPause((text: string) => void judge(text));
   input.addEventListener("input", () => {
     for (const b of presetButtons) b.setAttribute("aria-pressed", "false");
-    // The twin follows every keystroke at once; the highlight follows the answer.
+    // The twin follows every keystroke at once; the verdict and its highlight follow once typing pauses.
     paint(input.value, null);
-    void judge(input.value);
+    judgeSoon(input.value);
   });
   // Enter judges, as a terminal would; Shift+Enter makes a heredoc's next line.
   input.addEventListener("keydown", (e) => {
@@ -198,17 +235,24 @@ export default function mount(root: HTMLElement) {
   for (const b of presetButtons) b.addEventListener("click", () => choose(b.dataset.preset!));
   root.addEventListener("click", (e) => {
     const t = e.target as HTMLElement;
+    // Both buttons are redrawn away, so focus moves to the pack line rather than falling back to the page.
     const add = t.closest<HTMLElement>("[data-add]");
     if (add) {
-      packs = [...new Set([...packs, add.dataset.add!])];
+      const id = add.dataset.add!;
+      packs = [...new Set([...packs, id])];
       showPacks();
       void judge(input.value);
+      packLine.querySelector<HTMLElement>(`[data-drop="${id}"]`)?.focus();
     }
     const drop = t.closest<HTMLElement>("[data-drop]");
     if (drop) {
+      const at = packs.indexOf(drop.dataset.drop!);
       packs = packs.filter((p) => p !== drop.dataset.drop);
       showPacks();
       void judge(input.value);
+      const rest = [...packLine.querySelectorAll<HTMLElement>("[data-drop]")];
+      // A keyboard press (detail 0) with no pack left goes to the field; a tap there would raise a phone's keyboard.
+      (rest[Math.min(at, rest.length - 1)] ?? (e.detail === 0 ? input : undefined))?.focus();
     }
   });
   document.addEventListener("dcg:inspect", (e) => {

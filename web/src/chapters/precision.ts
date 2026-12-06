@@ -48,7 +48,8 @@ function xrayFigure() {
     body: `<div class="xray">
 <div class="xr-bar try-presets needs-js" role="group" aria-label="Examples">${chips}</div>
 <div class="try-field xr-field"><span class="ps1" aria-hidden="true">$</span><div class="try-edit"><pre class="try-mirror" aria-hidden="true" data-mirror>${escape(first)}\n</pre><textarea data-x-input rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="A command to X-ray" readonly>${escape(first)}</textarea></div></div>
-<div class="xr-out" data-x-out aria-live="polite">${xrayHtml(xray(first))}</div>
+<div class="xr-out" data-x-out>${xrayHtml(xray(first))}</div>
+<p class="sr-only" data-said aria-live="polite"></p>
 </div>`,
   });
 }
@@ -270,11 +271,14 @@ const POLYGLOT: { lang: string; label: string; grammar: string; bad: string; goo
   {
     lang: "perl",
     label: "Perl",
-    grammar: "patterns",
+    grammar: "Perl patterns",
     bad: byId.get("perl-rmtree")!.cmd,
     good: `perl -e 'use File::Path; rmtree("/tmp/build")'`,
   },
 ];
+
+/** How the bar names the reader: a grammar parses, Perl's patterns only match. src/figures/polyglot.ts says the same. */
+export const readWith = (grammar: string) => (grammar.startsWith("tree-sitter") ? `Parsed with ${grammar}` : `Matched by ${grammar}`);
 
 function codeFigure() {
   const judged = POLYGLOT.map((p) => {
@@ -288,15 +292,16 @@ function codeFigure() {
   const v = judge(first.bad);
   return figure({
     name: "polyglot",
-    todo: "Pick a language, then edit the program. dcg parses it with that language’s grammar on every keystroke.",
+    todo: "Pick a language, then edit the program. dcg reads it again each time you pause typing.",
     kind: "live",
     data: judged.map(({ lang, label, grammar, bad, good }) => ({ lang, label, grammar, bad, good })),
     body: `<div class="poly">
 <div class="poly-langs">${seg("lang", "Language", judged.map((p): [string, string] => [p.lang, p.label]), first.lang)}</div>
 <div class="poly-main">
-<div class="poly-edit"><div class="poly-bar"><span class="micro" data-p-grammar>Parsed with ${escape(first.grammar)}</span><span class="needs-js">${seg("variant", "Program", [["bad", "Destructive"], ["good", "Harmless"]], "bad")}</span></div>
+<div class="poly-edit"><div class="poly-bar"><span class="micro" data-p-grammar>${escape(readWith(first.grammar))}</span><span class="needs-js">${seg("variant", "Program", [["bad", "Destructive"], ["good", "Harmless"]], "bad")}</span></div>
 <div class="try-field poly-field"><div class="try-edit"><pre class="try-mirror" aria-hidden="true" data-mirror>${cmd(first.bad, v.matched_span)}\n</pre><textarea data-p-input rows="4" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="A command with a program inside it" readonly>${escape(first.bad)}</textarea></div></div></div>
-<div class="poly-out" data-p-out aria-live="polite">${polyOut(v.decision, v.rule_id, v.severity, v.reason, v.elapsed_us)}</div>
+<div class="poly-out" data-p-out>${polyOut(v.decision, v.rule_id, v.severity, v.reason, v.elapsed_us)}</div>
+<p class="sr-only" data-said aria-live="polite"></p>
 </div>
 <p class="poly-langs-note">${judged.length - 1} grammars compiled into dcg, plus Perl by pattern. All of them are running in your browser right now.</p>
 </div>`,
@@ -307,7 +312,7 @@ function codeFigure() {
 export function polyOut(decision: string, rule: string | undefined, severity: string | undefined, reason: string | undefined, us: number) {
   return decision === "deny"
     ? `<div class="try-verdict">${verdict("deny")}${severity ? `<span class="sev ${escape(severity)}">${escape(SEVERITY[severity] ?? severity)}</span>` : ""}</div><code class="rule">${escape(rule ?? "")}</code><p class="try-reason">${escape(reason ?? "")}</p><p class="try-meta">Judged in <b>${(us / 1000).toFixed(2)} ms</b></p>`
-    : `<div class="try-verdict">${verdict("allow")}</div><p class="try-reason">The program was parsed and nothing in it destroys anything outside a temporary directory, so it runs.</p><p class="try-meta">Judged in <b>${(us / 1000).toFixed(2)} ms</b></p>`;
+    : `<div class="try-verdict">${verdict("allow")}</div><p class="try-reason">Parsed, and nothing in it destroys work, so it runs.</p><p class="try-meta">Judged in <b>${(us / 1000).toFixed(2)} ms</b></p>`;
 }
 
 function windowsFigure() {

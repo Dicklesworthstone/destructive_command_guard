@@ -45,7 +45,7 @@ function homeCard(width: number, height: number): Card {
     [n(totals.packs), "packs"],
     [String(agents.length), "agents"],
     ["7", "languages"],
-    ["< 1 ms", "per command"],
+    ["< 1 ms", "typical check"],
   ];
   const reset = shown(byId.get("reset-hard")!);
   const html = `<div class="card home${height < 630 ? " x" : ""}" style="--h:${height}px">
