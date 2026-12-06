@@ -485,6 +485,26 @@ html:not(.js) .needs-js {
   transform-origin: left;
   transform: scaleX(0);
 }
+/* Where the browser has scroll-driven animations, the line follows the page's scroll position with no script, so the
+   compositor draws it on every scrolled frame; site.js draws it elsewhere. It marks a position rather than moving
+   anything, so it shows with reduced motion too. scroll(root) names the page, because the nearest scroller would be
+   .progress itself (overflow: hidden). A page too short to scroll has an inactive timeline and keeps scaleX(0). */
+@supports (animation-timeline: scroll()) {
+  .progress i {
+    animation-name: progress;
+    animation-timing-function: linear;
+    animation-fill-mode: both;
+    animation-timeline: scroll(root);
+  }
+}
+@keyframes progress {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
 
 /* ---------- Buttons ---------- */
 .btn {

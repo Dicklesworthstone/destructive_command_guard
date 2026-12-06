@@ -113,18 +113,39 @@ document.addEventListener("click", queueScrollers);
 new MutationObserver(queueScrollers).observe(document.querySelector("main") ?? document.body, { childList: true, subtree: true });
 queueScrollers();
 
-/* The line under the header shows how far down the page the reader is, and the header firms up once it scrolls. */
-const bar = document.querySelector(".progress i");
-let queued = 0;
-const onScroll = () => {
-  queued = 0;
-  const max = root.scrollHeight - innerHeight;
-  if (bar) bar.style.transform = `scaleX(${max > 0 ? Math.min(1, scrollY / max) : 0})`;
-  root.classList.toggle("scrolled", scrollY > 8);
-};
-addEventListener("scroll", () => (queued ||= requestAnimationFrame(onScroll)), { passive: true });
-addEventListener("resize", () => (queued ||= requestAnimationFrame(onScroll)), { passive: true });
-onScroll();
+/*
+ * The line under the header shows how far down the page the reader is, and the header firms up once it scrolls.
+ * Where the browser allows, no script runs for either while the page scrolls: a scroll handler that reads the page's
+ * height on every frame makes the browser bring its styles up to date first.
+ * - The line is a CSS animation on the page's scroll position (site.css), which also follows resizes and content that
+ *   grows on its own. Browsers without scroll-driven animations get the line from the scroll handler here instead.
+ * - The header is firm once the page is more than 8px down. An observer watches an invisible 8px marker at the very
+ *   top of the page: the marker touches the window up to exactly 8px down (observers count a shared edge as
+ *   touching) and has left it past that. Chrome reports the change a frame later than a scroll handler would; the
+ *   header's 0.3s fade hides that.
+ */
+const FIRM = 8;
+if (!CSS.supports("animation-timeline", "scroll()")) {
+  const bar = document.querySelector(".progress i");
+  let queued = 0;
+  const onScroll = () => {
+    queued = 0;
+    const max = root.scrollHeight - innerHeight;
+    if (bar) bar.style.transform = `scaleX(${max > 0 ? Math.min(1, scrollY / max) : 0})`;
+  };
+  addEventListener("scroll", () => (queued ||= requestAnimationFrame(onScroll)), { passive: true });
+  addEventListener("resize", () => (queued ||= requestAnimationFrame(onScroll)), { passive: true });
+  onScroll();
+}
+const marker = document.createElement("span");
+marker.setAttribute("aria-hidden", "true");
+marker.dataset.topSentinel = "";
+// Outside main, so the scrolling-block audit above never sees it; hidden, so nothing paints, hits or reads it.
+marker.style.cssText = `position:absolute;top:0;left:0;width:1px;height:${FIRM}px;visibility:hidden`;
+document.body.append(marker);
+// Set now as before, so a page opened part way down is firm from its first frame; the observer keeps it from here.
+root.classList.toggle("scrolled", scrollY > FIRM);
+new IntersectionObserver((entries) => root.classList.toggle("scrolled", !entries[entries.length - 1].isIntersecting)).observe(marker);
 
 /* The menu closes when a link in it is followed, on Escape, and when the page is tapped elsewhere. */
 const menu = document.querySelector("details.menu");
