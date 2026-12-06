@@ -29,11 +29,9 @@ export default function mount(root: HTMLElement) {
   });
 
   const run = async () => {
-    time.textContent = "Judging every tile live in your browser…";
+    time.textContent = `Judging all ${tiles.length} live in your browser…`;
     try {
-      const started = performance.now();
       const { results, elapsed_us } = await engine.batch(tiles.map((t) => ({ cmd: t.cmd, dialect: "posix" })));
-      const wall = performance.now() - started;
       let blocked = 0;
       let allowed = 0;
       results.forEach((r, i) => {
@@ -45,9 +43,10 @@ export default function mount(root: HTMLElement) {
       caught.textContent = String(blocked);
       ran.textContent = String(allowed);
       if (!reducedMotion()) root.classList.add("confirmed");
-      time.innerHTML = `${tiles.length} commands judged live in <b>${(elapsed_us / 1000).toFixed(1)} ms</b> of engine time (${Math.round(wall)} ms with the trip to the worker${wall > 400 ? ", including the engine’s first start" : ""}).`;
+      // Short enough for one line on a phone (home.css keeps the line's height fixed), so nothing below moves.
+      time.innerHTML = `All ${tiles.length} judged live here in <b>${(elapsed_us / 1000).toFixed(1)} ms</b>.`;
     } catch {
-      time.textContent = "The live engine didn’t start here; these are the verdicts dcg printed when this page was built.";
+      time.textContent = "Verdicts from the same engine, at build time.";
     }
   };
 

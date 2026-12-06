@@ -55,20 +55,25 @@ async function boot(url: string): Promise<EngineHost> {
 
 /**
  * A batch, `chunk` commands per call into the module, with the answers posted after each call so the page can draw
- * them as they come. Resolves with every answer, as one call would.
+ * them as they come. A batch sent in chunks has already delivered every answer by the end, so its last reply carries
+ * only the total time (the client puts the answers back together); copying thousands of answers across a second time
+ * would cost the page's main thread a long task just as the run finishes. A batch in one call resolves with them all.
  */
 async function batch(engine: EngineHost, id: number, items: BatchItem[], chunk: number) {
   const results: BatchResult[] = [];
+  const streamed = chunk < items.length;
+  let done = 0;
   let elapsed = 0;
   for (let at = 0; at < items.length || at === 0; at += chunk) {
     const answer = await engine.call({ op: "batch", items: items.slice(at, at + chunk) });
     if (typeof answer.error === "string") throw new Error(answer.error);
     const part = answer.results as BatchResult[];
-    results.push(...part);
+    done += part.length;
     elapsed += answer.elapsed_us as number;
-    if (chunk < items.length) scope.postMessage({ id, progress: { done: results.length, total: items.length, results: part } });
+    if (streamed) scope.postMessage({ id, progress: { done, total: items.length, results: part } });
+    else results.push(...part);
   }
-  return { results, elapsed_us: elapsed };
+  return { results, elapsed_us: elapsed, streamed };
 }
 
 scope.onmessage = (e) => {

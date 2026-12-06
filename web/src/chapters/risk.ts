@@ -93,7 +93,7 @@ ${s.thought ? `<p class="t-thought"><span>Agent</span>${escape(s.thought)}</p>` 
     name: "replay",
     todo: "Step through a session. The right side shows exactly what dcg sent back to the agent.",
     kind: "live",
-    note: "The agent’s commands, tool output and thoughts are a typical transcript, written for this page. Every dcg reply is the release binary’s actual output for that command.",
+    note: "A typical session. Every reply from dcg is the release binary’s actual output for that command.",
     data: steps,
     body: `<div class="replay"><div class="replay-term"><div class="term-bar" aria-hidden="true"><i></i><i></i><i></i><span>agent session</span></div><ol class="transcript" data-label="Agent session">${transcript}</ol><div class="replay-ctl needs-js"><button type="button" class="btn sm" data-back aria-label="Previous step">${icon("left")}</button><button type="button" class="btn sm go" data-next>Next step${icon("right")}</button><button type="button" class="btn sm ghost" data-restart aria-label="Start over">${icon("redo")}</button><span class="replay-at" data-at>${at}</span><p class="sr-only" data-said aria-live="polite"></p></div></div>
 <div class="replay-reply"><p class="micro">What dcg sent back</p><div class="reply-box" data-reply><p class="reply-cmd deny"><code>${escape(denied.cmd)}</code></p><pre class="reply-text">${escape(denied.text)}</pre></div></div></div>`,

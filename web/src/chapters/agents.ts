@@ -11,7 +11,7 @@ const meta: Chapter = {
   colour: "#6cb4ff",
   title: "One guard for *every agent* you run.",
   thesis:
-    "Each coding agent has its own hook format, and they disagree about what a refusal looks like. Codex rejects fields it doesn’t know. Reasonix reads only the exit code. Hermes never blocks on an exit code at all. A hook that answers in the wrong shape gets ignored, and the command runs anyway. dcg works out which agent called it and answers in that agent’s format.",
+    "Every coding agent has its own hook dialect, and they disagree about what a refusal looks like: Codex rejects unknown fields, Reasonix reads only the exit code, Hermes ignores exit codes altogether. dcg recognizes which agent called it and answers in exactly the format that agent enforces.",
   sections: [
     ["wire", "The same block in each format"],
     ["setup", "How it gets wired in"],
@@ -95,7 +95,7 @@ function render() {
       eyebrow: `${agents.length} agents, one binary`,
       title: "The same block, *in each agent’s format*.",
       kicker:
-        `A hook that prints the wrong shape fails silently: the agent sees no refusal and runs the command. dcg’s release-blocking suite sends ${spell(source.harnessAgents.length)} agent request formats to the real binary and checks what comes back. The panel below shows recordings for all ${spell(agents.length)}.`,
+        `Before every release, a release-blocking suite sends ${spell(source.harnessAgents.length)} agents’ real request formats to the release binary and checks each answer, its exit code and its stream, so a block is a block in every agent. The panel shows the recordings for all ${spell(agents.length)}.`,
       body: wireFigure(),
     }) +
     section({
