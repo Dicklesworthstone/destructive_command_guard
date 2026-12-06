@@ -33,13 +33,38 @@ const bundle = await Bun.build({
   splitting: true,
   minify: true,
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
+  metafile: true,
 });
 if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");
+const assetPath = (output: string) => `/assets/${output.replace(/^\.?\//, "")}`;
+/** Each page script's output, by the script's name ("home", "packs"), as the bundler names it in its metafile. */
 const entry: Record<string, string> = {};
 for (const file of bundle.outputs) {
-  const path = `/assets/${file.path.replace(/^\.?\//, "")}`;
-  if (file.kind === "entry-point") entry[file.path.replace(/^\.?\//, "").split("-")[0]!] = path;
-  emit(path, new Uint8Array(await file.arrayBuffer()));
+  if (file.kind === "entry-point") entry[file.path.replace(/^\.?\//, "").split("-")[0]!] = file.path;
+  emit(assetPath(file.path), new Uint8Array(await file.arrayBuffer()));
+}
+const chunks = bundle.metafile!.outputs;
+/** The output built from src/figures/<name>.ts, which home.ts loads with import() when that figure comes near. */
+function figureChunk(name: string) {
+  const source = join(root, "src/figures", `${name}.ts`);
+  const found = Object.keys(chunks).find((k) => chunks[k]!.entryPoint && resolve(chunks[k]!.entryPoint!) === source);
+  if (!found) throw new Error(`No bundled chunk for the figure "${name}"`);
+  return found;
+}
+/** The given outputs and every chunk they import statically, dependencies first: all a browser needs to run them. */
+function withImports(outputs: string[]) {
+  const seen = new Set<string>();
+  const order: string[] = [];
+  const visit = (k: string) => {
+    if (seen.has(k)) return;
+    seen.add(k);
+    const chunk = chunks[k];
+    if (!chunk) throw new Error(`The bundler's metafile does not list ${k}`);
+    for (const i of chunk.imports) if (i.kind === "import-statement") visit(i.path);
+    order.push(k);
+  };
+  outputs.forEach(visit);
+  return order;
 }
 
 /* ---------- Pages ---------- */
@@ -60,14 +85,24 @@ const page = (o: Omit<Shell, "version" | "share" | "release">) => emit(`${o.path
 // blocked, or the browser has no modules) the class comes off and everything is shown as plain HTML. A slow network
 // only delays that moment; it never strips the class and puts it back.
 const js = `<script>(function(d){d.classList.add("js");document.addEventListener("DOMContentLoaded",function(){if(!d.classList.contains("ready"))d.classList.remove("js")})})(document.documentElement)</script>`;
-const script = (name: string) => `<link rel="modulepreload" href="${entry[name]}"><script type="module" src="${entry[name]}" onerror="document.documentElement.classList.remove('js')"></script>`;
+// A page's module, with the chunks it asks for at once preloaded from the head. Without the preload the browser would
+// learn of a figure's chunk only once the page was parsed and the module had run, and would fetch it a round trip
+// later. `figures` names the figures that mount as soon as the module runs; the others load when scrolled near.
+const script = (name: string, figures: string[] = []) =>
+  withImports([entry[name]!, ...figures.map(figureChunk)])
+    .map((k) => `<link rel="modulepreload" href="${assetPath(k)}">`)
+    .join("") + `<script type="module" src="${assetPath(entry[name]!)}" onerror="document.documentElement.classList.remove('js')"></script>`;
 
 page({
   path: "/",
   title: "dcg · Stop the commands your coding agent can’t undo",
   body: home(),
   nav: homeNav,
-  head: `${js}<link rel="stylesheet" href="${asset("/home.css")}">${script("home")}`,
+  // The hero's stream and the console under it come within home.ts's 700 px mount margin on first paint at every
+  // common window size down to 360 px wide (the console is on screen at 1440×900 and 285 px below the fold at
+  // 390×844), so they load with the page anyway; preloading only moves their requests earlier. Later figures are
+  // over 1,100 px below the fold everywhere and stay lazy, so a phone that never scrolls never fetches them.
+  head: `${js}<link rel="stylesheet" href="${asset("/home.css")}">${script("home", ["stream", "console"])}`,
 });
 page({
   path: "/packs/",
