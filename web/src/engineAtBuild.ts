@@ -8,7 +8,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { root } from "./data";
 import { EngineHost } from "./engine/host";
-import type { Dialect, TestResult, XrayResult } from "./engine/types";
+import type { Dialect, ScanFile, ScanResult, TestResult, XrayResult } from "./engine/types";
 
 const file = join(root, "engine/pkg/dcg.wasm");
 if (!existsSync(file)) throw new Error(`${file} is missing. Build the engine with \`bun run engine\`.`);
@@ -29,3 +29,13 @@ export const judge = (command: string, dialect: Dialect = "posix", packs: string
 /** How dcg reads a command, with its verdict (src/engine/types.ts XrayResult). */
 export const xray = (command: string, dialect: Dialect = "posix", packs: string[] = []) =>
   ask<XrayResult>({ op: "xray", command, dialect, packs });
+
+/**
+ * `dcg scan --format json --paths .` in a repository holding exactly `files`. A scan goes through the host's `call`,
+ * not `raw`, because the host writes the files into the engine's scan directory first, as the page's worker does.
+ */
+export async function scan(files: ScanFile[], packs: string[] = []): Promise<ScanResult> {
+  const answer = (await host.call({ op: "scan", files, packs })) as unknown as ScanResult & { error?: string };
+  if (typeof answer.error === "string") throw new Error(`The engine refused to scan ${files.map((f) => f.path).join(", ")}: ${answer.error}`);
+  return answer;
+}

@@ -2214,19 +2214,36 @@ code.xr-hit {
 }
 
 /* ---------- Pack builder ---------- */
+/* The tester comes first in the markup, so a phone shows it above the list; a wide screen gives the list the left
+   column and stacks the tester over the pack's detail and the config on the right. */
 .builder {
   display: grid;
   gap: 1.25rem;
 }
 @media (min-width: 1000px) {
   .builder {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr);
+    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+    grid-template-rows: auto 1fr;
+    grid-template-areas:
+      "list try"
+      "list side";
+    align-items: start;
+  }
+  .pk-try {
+    grid-area: try;
+  }
+  .pk-pick-col {
+    grid-area: list;
+  }
+  .pk-side {
+    grid-area: side;
   }
 }
 .pk-groups {
   margin-top: 0.75rem;
-  max-height: min(46rem, 80vh);
+  max-height: min(42rem, 78vh);
   overflow-y: auto;
+  overscroll-behavior-y: contain;
   padding-right: 0.3rem;
   border-radius: 12px;
 }
@@ -2254,11 +2271,18 @@ code.xr-hit {
 }
 .pk-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 0.6rem;
   padding: 0.15rem 0.3rem;
   border-radius: 9px;
+}
+.pk-row-n {
+  font: 600 0.72rem/1 var(--mono);
+  color: var(--faint);
+}
+.pk-row:has(input:checked) .pk-row-n {
+  color: var(--allow);
 }
 .pk-row:hover {
   background: rgb(198 214 238 / 0.03);
@@ -2311,7 +2335,9 @@ code.xr-hit {
   align-content: start;
 }
 .pk-detail {
-  padding: 1.15rem 1.2rem;
+  display: grid;
+  gap: 0.45rem;
+  padding: 1rem 1.15rem;
   border-radius: 14px;
   border: 1px solid var(--line);
   background: var(--raise);
@@ -2322,53 +2348,47 @@ code.xr-hit {
   text-transform: uppercase;
   color: var(--chapter);
 }
-.pk-detail h4 {
-  margin-top: 0.35rem;
-  font-size: 1.3rem;
+.pk-d-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.2rem 0.75rem;
+}
+.pk-d-name h4 {
+  font-size: 1.2rem;
   letter-spacing: -0.02em;
 }
-.pk-d-id code {
-  font-size: 0.82rem;
+.pk-d-name code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.78rem;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 .pk-d-desc {
-  margin-top: 0.6rem;
   color: var(--soft);
-  font-size: 0.95rem;
+  font-size: 0.92rem;
 }
-.pk-d-counts {
+.pk-d-stats {
   display: flex;
-  gap: 1.2rem;
-  margin: 0.8rem 0 0.4rem;
-  font-size: 0.86rem;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin-top: 0.2rem;
+  font-size: 0.84rem;
   color: var(--muted);
 }
-.pk-d-counts b {
+.pk-d-stats .sevbar {
+  flex: 1 1 6rem;
+  max-width: 13rem;
+}
+.pk-d-n b {
   color: var(--text);
   font-family: var(--mono);
 }
-.pk-rules {
-  display: grid;
-  gap: 0.5rem;
-  margin: 0.8rem 0 1rem;
-}
-.pk-rules li {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 0.25rem 0.6rem;
-  padding: 0.6rem 0.75rem;
-  border-radius: 10px;
-  background: var(--panel);
-}
-.pk-rules code {
-  font-size: 0.78rem;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-.pk-rules p {
-  grid-column: 1 / -1;
-  font-size: 0.85rem;
-  color: var(--muted);
+.pk-d-stats .more {
+  margin-left: auto;
 }
 .pk-config {
   border-radius: 14px;
@@ -2376,23 +2396,353 @@ code.xr-hit {
   background: #05070a;
   overflow: hidden;
 }
-.pv-table td:first-child code {
-  background: none;
-  border: 0;
-  padding: 0;
-  white-space: normal;
-  color: var(--text);
+/* A pack's rules by severity, one segment per severity, as wide as its share. Also in packs.css. */
+.sevbar {
+  display: flex;
+  gap: 2px;
+  height: 0.5rem;
+  min-width: 4rem;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--panel-3);
 }
-.pv-table td {
-  vertical-align: middle;
+.sevbar i {
+  min-width: 3px;
 }
-.pv-table td:last-child {
+.sevbar .critical {
+  background: var(--critical);
+}
+.sevbar .high {
+  background: var(--high);
+}
+.sevbar .medium {
+  background: var(--medium);
+}
+.sevbar .low {
+  background: var(--low);
+}
+
+/* The live tester (src/figures/packTester.ts). The pack pages carry the same rules in packs.css. One column as wide
+   as the box: a long example must shorten with an ellipsis, not widen the tester. */
+.lt {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.8rem;
+  align-content: start;
+  min-width: 0;
+  padding: clamp(1rem, 2vw, 1.25rem);
+  border-radius: 16px;
+  border: 1px solid var(--line-2);
+  background: linear-gradient(180deg, rgb(21 27 36 / 0.94), rgb(10 13 17 / 0.97));
+  box-shadow:
+    0 24px 60px -30px rgb(0 0 0 / 0.7),
+    inset 0 1px 0 rgb(255 255 255 / 0.05);
+}
+.lt-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.3rem 1rem;
+}
+.lt-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  color: var(--chapter);
+}
+.lt-engine {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--faint);
+}
+.lt.live .lt-engine {
+  color: var(--soft);
+}
+.lt-field {
+  display: flex;
+  gap: 0.7rem;
+  align-items: flex-start;
+  padding: 0.8rem 0.95rem;
+  border-radius: 12px;
+  background: #05070a;
+  border: 1px solid var(--line-2);
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.lt-field:focus-within {
+  border-color: rgb(255 138 61 / 0.6);
+  box-shadow: 0 0 0 3px rgb(255 138 61 / 0.14);
+}
+.lt-ps1 {
+  font: 600 0.82rem/1.5rem var(--mono);
+  color: var(--brand);
   white-space: nowrap;
 }
-.pv-table code.rule {
-  margin-left: 0.5rem;
+/* The textarea and its twin share one grid cell; the twin, drawn underneath, carries the highlight and sets the
+   height, so the field grows with a heredoc without a script measuring it. 1rem keeps phones from zooming in. */
+.lt-edit {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.lt-mirror,
+.lt-edit textarea {
+  grid-area: 1 / 1;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font: 500 1rem/1.5 var(--mono);
+  letter-spacing: normal;
+  tab-size: 8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.lt-mirror {
+  color: var(--text);
+  visibility: hidden;
+  pointer-events: none;
+}
+.lt-edit textarea {
+  width: 100%;
+  height: 100%;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  color: var(--text);
+  caret-color: var(--brand);
+  outline: none;
+}
+.lt.editable .lt-mirror {
+  visibility: visible;
+}
+.lt.editable .lt-edit textarea {
+  color: transparent;
+}
+.lt.editable .lt-edit textarea::selection {
+  color: transparent;
+  background: rgb(108 180 255 / 0.35);
+}
+.lt-mirror mark {
+  color: var(--deny-soft);
+  background: rgb(255 107 107 / 0.2);
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px rgb(255 107 107 / 0.5);
+}
+/* One row that scrolls sideways, so ticking a pack never changes the tester's height. */
+.lt-chips {
+  display: flex;
+  gap: 0.4rem;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  mask-image: linear-gradient(90deg, #000 calc(100% - 2.5rem), transparent);
+}
+.lt-chips::-webkit-scrollbar {
+  display: none;
+}
+/* Positioned, so the screen-reader label inside (absolutely placed) scrolls and clips with the row instead of
+   widening the page. */
+.lt-chip {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: min(22rem, 85%);
+  min-height: 2.2rem;
+  padding: 0 0.75rem;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  font: 500 0.76rem/1 var(--mono);
+  color: var(--soft);
+  white-space: nowrap;
+  transition: border-color 0.2s, color 0.2s, background 0.2s;
+}
+.lt-chip-t {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lt-chip:hover {
+  border-color: var(--line-3);
+  color: var(--text);
+}
+.lt-chip[aria-pressed="true"] {
+  border-color: rgb(255 138 61 / 0.65);
+  background: rgb(255 138 61 / 0.12);
+  color: var(--text);
+}
+.lt-dot {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 2px;
+  background: var(--allow);
+}
+.lt-dot.deny {
+  background: var(--deny);
+  box-shadow: 0 0 8px rgb(255 107 107 / 0.55);
+}
+/* Tall enough for a blocked verdict with its reason and proof line, so answers of different lengths do not move
+   what sits below. */
+.lt-out {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 0.55rem;
+  min-height: 10.5rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--line);
+  transition: opacity 0.2s;
+}
+.lt-out.waiting {
+  opacity: 0.55;
+  transition-delay: 0.15s;
+}
+.lt-verdict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.65rem;
+}
+.lt-verdict .verdict {
+  font-size: 0.9rem;
+  padding: 0.45rem 0.85rem 0.45rem 0.7rem;
+}
+.lt .verdict.warn {
+  color: var(--warn);
+  background: rgb(246 195 68 / 0.1);
+  box-shadow: inset 0 0 0 1px rgb(246 195 68 / 0.35);
+}
+.lt-verdict .rule {
+  font-size: 0.86rem;
+}
+.lt-none {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.lt-reason {
+  color: var(--soft);
+  font-size: 0.93rem;
+  line-height: 1.55;
+}
+.lt-proof {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.88rem;
+  color: var(--soft);
+}
+.lt-proof .i {
+  flex: none;
+  width: 1.05rem;
+  height: 1.05rem;
+  margin-top: 0.1rem;
+  color: var(--allow);
+}
+.lt-proof.still .i {
+  color: var(--deny);
+}
+.lt-proof code {
+  font-size: 0.82em;
+}
+.lt-hint {
+  display: grid;
+  justify-items: start;
+  gap: 0.55rem;
+  width: 100%;
+  padding: 0.7rem 0.85rem;
+  border-radius: 10px;
+  border: 1px dashed rgb(108 180 255 / 0.45);
+  background: rgb(108 180 255 / 0.06);
+  font-size: 0.88rem;
+  color: var(--soft);
+}
+.lt-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.78rem;
   color: var(--faint);
-  font-size: 0.74rem;
+}
+.lt-meta b {
+  font: 650 0.8rem/1 var(--mono);
+  color: var(--allow);
+}
+
+/* Packs at work: one card per pack, what it stops and what it lets through. */
+.pv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(19rem, 100%), 1fr));
+  gap: 0.75rem;
+}
+.pv-card {
+  display: grid;
+  align-content: start;
+  gap: 0.6rem;
+  padding: 0.9rem 1rem;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--raise);
+}
+.pv-pack {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.2rem 0.6rem;
+}
+.pv-pack b {
+  font-size: 0.98rem;
+  font-weight: 640;
+  transition: color 0.2s;
+}
+.pv-pack:hover b {
+  color: var(--chapter);
+}
+.pv-pack code {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.72rem;
+  color: var(--faint);
+}
+.pv-card ul {
+  display: grid;
+  gap: 0.4rem;
+}
+.pv-row {
+  display: grid;
+  gap: 0.4rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 10px;
+  border-left: 2px solid var(--deny);
+  background: var(--panel);
+}
+.pv-row.allow {
+  border-left-color: var(--allow);
+}
+.pv-cmd {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.8rem;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.pv-v {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+.pv-v code.rule {
+  font-size: 0.72rem;
+  color: var(--faint);
 }
 .custom {
   display: grid;
@@ -2628,171 +2978,560 @@ details.explain .panel-pre {
 }
 
 /* ---------- Scan ---------- */
-.scan-tabs {
-  /* Positioned, so the screen-reader counts in the tabs scroll and clip with the row instead of hanging past the
-     figure's edge on narrow screens. */
-  position: relative;
-  display: flex;
-  gap: 0.35rem;
-  overflow-x: auto;
-  padding-bottom: 0.2rem;
+.sc {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
 }
-.scan-tabs button {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.45rem;
-  flex: none;
-  padding: 0.55rem 0.8rem;
-  border-radius: 10px;
+/* The totals: one row on a wide screen, two by two on a phone, with the engine's state under them. */
+.sc-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
   border: 1px solid var(--line);
-  background: transparent;
-  font: 500 0.82rem/1 var(--mono);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--line);
+}
+/* Number over label on a phone, so every cell breaks the same way; number beside label on a wide screen. */
+.sc-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.8rem 1.1rem;
+  background: var(--raise);
+}
+.sc-stat b {
+  font: 780 2.15rem/1 var(--sans);
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.sc-stat small {
+  margin-left: 0.2rem;
+  font: 650 0.85rem/1 var(--mono);
+  letter-spacing: 0;
+}
+.sc-stat > span {
+  font-size: 0.86rem;
   color: var(--muted);
 }
-.scan-tabs button[aria-selected="true"] {
+.sc-stat.deny b {
+  color: var(--deny);
+}
+.sc-stat.fast b {
+  color: var(--chapter);
+}
+.sc-live {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.6rem 1.1rem;
+  background: var(--raise);
+  font-size: 0.8rem;
+  color: var(--faint);
+}
+.sc-live > span:last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.live .sc-live {
+  color: var(--soft);
+}
+@media (min-width: 900px) {
+  .sc-stats {
+    grid-template-columns: repeat(4, auto) minmax(0, 1fr);
+  }
+  .sc-stat {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 0.6rem;
+    padding-right: 1.6rem;
+  }
+  .sc-live {
+    grid-column: auto;
+    justify-content: flex-end;
+  }
+}
+/* The workbench: files, editor and findings side by side on a wide screen; on a phone the formats to add come last. */
+.sc-work {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas: "files" "editor" "out" "add";
+  gap: 1rem;
+}
+.sc-files {
+  grid-area: files;
+  min-width: 0;
+}
+.sc-add {
+  grid-area: add;
+  min-width: 0;
+}
+.sc-add > .micro {
+  margin: 0.3rem 0 0.6rem;
+}
+.sc-editor {
+  grid-area: editor;
+  display: grid;
+  gap: 0.8rem;
+  min-width: 0;
+}
+.sc-out {
+  grid-area: out;
+  min-width: 0;
+}
+@media (min-width: 720px) {
+  .sc-work {
+    grid-template-columns: 13rem minmax(0, 1fr);
+    grid-template-rows: auto 1fr auto;
+    grid-template-areas: "files editor" "add editor" "out out";
+  }
+}
+@media (min-width: 1200px) {
+  .sc-work {
+    grid-template-columns: 13rem minmax(0, 1.3fr) minmax(0, 1fr);
+    grid-template-rows: auto 1fr;
+    grid-template-areas: "files editor out" "add editor out";
+  }
+}
+.sc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  min-height: 1.6rem;
+  margin-bottom: 0.5rem;
+}
+.sc-reset {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.25rem 0.45rem;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+.sc-reset:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--panel-2);
+}
+.sc-reset:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+/* Files: a column of tabs beside the editor, or one row that scrolls sideways on a phone. Positioned, so the
+   screen-reader counts in the tabs scroll and clip with the row. */
+.sc-tabs {
+  position: relative;
+  display: flex;
+  gap: 0.3rem;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.sc-tabs::-webkit-scrollbar {
+  display: none;
+}
+.sc-tabs button {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex: none;
+  min-height: 2.35rem;
+  padding: 0 0.65rem;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: transparent;
+  font: 500 0.8rem/1 var(--mono);
+  color: var(--muted);
+  transition: border-color 0.2s, background 0.2s, color 0.2s;
+}
+.sc-tabs button:hover {
+  border-color: var(--line-3);
+  color: var(--text);
+}
+.sc-tabs button[aria-selected="true"] {
   background: var(--panel-2);
   color: var(--text);
-  border-color: rgb(79 209 197 / 0.45);
+  border-color: color-mix(in oklab, var(--chapter) 50%, transparent);
 }
-.scan-tabs .n {
-  min-width: 1.3rem;
-  padding: 0.15rem 0.35rem;
+.sc-tabs .i {
+  color: var(--faint);
+}
+.sc-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+.sc-n,
+.sc-count {
+  min-width: 1.35rem;
+  padding: 0.18rem 0.35rem;
   border-radius: 6px;
   background: rgb(61 220 151 / 0.12);
+  font: 650 0.7rem/1 var(--mono);
   color: var(--allow);
-  font-size: 0.7rem;
   text-align: center;
 }
-.scan-tabs .n.bad {
+.sc-n.bad,
+.sc-count {
   background: rgb(255 107 107 / 0.14);
   color: var(--deny);
 }
-.scan-files {
-  margin-top: 0.8rem;
+@media (min-width: 720px) {
+  .sc-tabs {
+    flex-direction: column;
+    overflow: visible;
+  }
 }
+/* Formats to add: chips that wrap on a phone, a column under the files beside the editor. */
+.sc-formats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+.sc-formats button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 2.2rem;
+  padding: 0 0.7rem 0 0.55rem;
+  border-radius: 999px;
+  border: 1px dashed var(--line-3);
+  background: transparent;
+  font-size: 0.8rem;
+  color: var(--muted);
+  transition: border-color 0.2s, background 0.2s, color 0.2s;
+}
+.sc-formats .i {
+  color: var(--chapter);
+}
+.sc-formats button:hover {
+  border-style: solid;
+  border-color: color-mix(in oklab, var(--chapter) 60%, transparent);
+  background: color-mix(in oklab, var(--chapter) 8%, transparent);
+  color: var(--text);
+}
+@media (min-width: 720px) {
+  .sc-formats {
+    flex-direction: column;
+  }
+  .sc-formats button {
+    min-height: 2rem;
+    border-radius: 9px;
+  }
+}
+/* One panel per file. Without scripts every file shows, one under the other. */
 .js .scan-file:not(.on) {
   display: none;
 }
-.scan-file + .scan-file {
-  margin-top: 0.8rem;
-}
-.js .scan-file + .scan-file {
-  margin-top: 0;
-}
-.scan-pre {
-  padding: 0.8rem 0;
+.scan-file {
+  display: grid;
+  grid-template-rows: auto 1fr;
+  min-width: 0;
   border-radius: 12px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--line-2);
   background: #05070a;
-  overflow-x: auto;
-  font-size: 0.8rem;
-  line-height: 1.75;
+  transition: border-color 0.2s, box-shadow 0.2s;
+  /* A file added from below the findings on a phone is scrolled to with the header and the tab row above it. */
+  scroll-margin: calc(var(--head) + 4rem) 0 1rem;
+}
+.scan-file:focus-within {
+  border-color: color-mix(in oklab, var(--chapter) 55%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--chapter) 14%, transparent);
+}
+.sc-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.25rem 1rem;
+  padding: 0.6rem 1rem;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.78rem;
+  color: var(--faint);
+}
+.sc-path {
+  font-size: 0.78rem;
+  color: var(--soft);
+  overflow-wrap: anywhere;
+}
+.sc-reads {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0 0.45rem;
+}
+.sc-reads b {
+  font-weight: 600;
+  color: var(--muted);
+}
+.sc-reads code {
+  font-size: 0.74rem;
+  color: var(--chapter);
+}
+/* The textarea and its twin share one grid cell, as in the console: the twin, drawn underneath, carries the line
+   numbers and highlights and sets the height, and the textarea's own text is transparent from the first paint, so
+   the figure looks the same before and after its script runs. */
+.sc-ed {
+  display: grid;
+  font: 500 0.8rem/1.75 var(--mono);
+}
+/* With scripts one file shows at a time, and the field keeps the height of the longest one so a tab never moves
+   what is below it. */
+.js .sc-ed {
+  min-height: calc(var(--rows, 9) * 1.75em + 1.6rem);
+}
+.sc-mirror,
+.sc-input {
+  grid-area: 1 / 1;
+  margin: 0;
+  padding: 0.8rem 1rem 0.8rem 3.1rem;
+  border: 0;
+  font: inherit;
+  font-variant-ligatures: none;
+  letter-spacing: normal;
+  tab-size: 4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.sc-mirror {
+  counter-reset: sc-l;
   color: #c9d2de;
+  pointer-events: none;
 }
-.sl {
+.sc-input {
+  width: 100%;
+  height: 100%;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--chapter);
+  outline: none;
+}
+.sc-input::selection {
+  color: transparent;
+  background: rgb(108 180 255 / 0.3);
+}
+/* Each line reaches back over the gutter, so its band spans the editor; the number sits in that gutter. */
+.sc-l {
+  position: relative;
   display: block;
-  padding: 0 1rem 0 0;
-  white-space: pre;
+  margin: 0 -1rem 0 -3.1rem;
+  padding: 0 1rem 0 3.1rem;
+  scroll-margin: 5.5rem 0 1.5rem;
 }
-.sl i {
-  display: inline-block;
-  width: 2.6rem;
-  padding-right: 0.9rem;
+.sc-l::before {
+  counter-increment: sc-l;
+  content: counter(sc-l);
+  position: absolute;
+  left: 0;
+  width: 2.2rem;
   text-align: right;
-  font-style: normal;
   color: #4b5563;
-  user-select: none;
 }
-.sl.hit {
+.sc-l.hit {
   background: rgb(255 107 107 / 0.1);
   box-shadow: inset 3px 0 0 var(--deny);
   color: #fff;
 }
-.sl-rule {
-  margin-left: 1.2rem;
-  font-size: 0.72rem;
+.sc-l.hit::before {
+  color: var(--deny);
+}
+.sc-l mark {
+  border-radius: 3px;
+  background: rgb(255 107 107 / 0.18);
+  box-shadow: 0 0 0 1px rgb(255 107 107 / 0.45);
+  color: var(--deny-soft);
+}
+/* Findings: one card per blocked command; a card opens its line. */
+.sc-list {
+  display: grid;
+  gap: 0.45rem;
+  container-type: inline-size;
+}
+/* In a narrow list the rule gets a row of its own rather than breaking mid-name beside the file. */
+@container (max-width: 24rem) {
+  .sc-f .sc-rule {
+    grid-column: 1 / -1;
+    order: 1;
+    justify-self: start;
+    text-align: left;
+  }
+  .sc-f .sc-why {
+    order: 2;
+  }
+}
+.sc-f {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 0.3rem 0.75rem;
+  width: 100%;
+  padding: 0.6rem 0.8rem 0.65rem 0.95rem;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--raise);
+  box-shadow: inset 3px 0 0 var(--deny);
+  text-align: left;
+  transition: border-color 0.2s, background 0.2s;
+}
+.sc-f:hover {
+  border-color: var(--line-3);
+  background: var(--panel);
+}
+.sc-at {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font: 600 0.78rem/1.3 var(--mono);
+  color: var(--text);
+}
+.sc-at .i {
+  color: var(--deny);
+}
+.sc-at b {
+  margin-left: -0.4rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+.sc-rule {
+  justify-self: end;
+  font: 500 0.72rem/1.3 var(--mono);
+  color: var(--faint);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.sc-rule b {
   font-weight: 650;
   color: var(--deny);
 }
-.scan-clean {
-  display: flex;
-  gap: 0.5rem;
-  align-items: center;
-  margin-top: 0.7rem;
-  color: var(--allow);
-  font-size: 0.92rem;
-}
-.scan-sum {
-  margin-top: 0.9rem;
-  padding: 0.8rem 1rem;
-  border-radius: 12px;
-  background: var(--raise);
-  border: 1px solid var(--line);
+.sc-cmd {
+  grid-column: 1 / -1;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
   font-size: 0.8rem;
-  color: var(--soft);
-  overflow-x: auto;
+  line-height: 1.5;
+  color: var(--deny-soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
-@media (max-width: 399px) {
-  /* The summary lines are a little wider than the narrowest phones. Wrapping beats a sideways scroll here. */
-  .scan-sum {
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
-  }
+.sc-why {
+  grid-column: 1 / -1;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--muted);
 }
+.sc-f.warn {
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+.sc-f.warn .sc-at .i,
+.sc-f.warn .sc-rule b {
+  color: var(--warn);
+}
+.sc-none {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  padding: 0.85rem 0.95rem;
+  border-radius: 10px;
+  border: 1px dashed rgb(61 220 151 / 0.4);
+  background: rgb(61 220 151 / 0.05);
+  font-size: 0.9rem;
+  color: var(--allow);
+}
+/* Other ways in: five icon cards, in a row on a wide screen. On a phone each card puts its icon beside its text. */
 .elsewhere {
   display: grid;
-  gap: 1px;
-  background: var(--line);
+  gap: 0.6rem;
 }
 .elsewhere li {
-  display: flex;
-  gap: 1rem;
-  padding: 1.1rem 1.2rem;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas: "i t" "i p" "i c";
+  align-content: start;
+  gap: 0.3rem 0.9rem;
+  padding: 0.95rem 1rem;
+  border-radius: 12px;
+  border: 1px solid var(--line);
   background: var(--raise);
 }
 .el-i {
-  width: 1.5rem;
-  height: 1.5rem;
-  margin-top: 0.15rem;
+  grid-area: i;
+  display: grid;
+  place-items: center;
+  width: 2.3rem;
+  height: 2.3rem;
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--chapter) 11%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--chapter) 32%, transparent);
   color: var(--chapter);
 }
+.el-i .i {
+  width: 1.2rem;
+  height: 1.2rem;
+}
 .elsewhere h4 {
-  font-size: 1.02rem;
+  grid-area: t;
+  align-self: center;
+  font-size: 0.98rem;
 }
 .elsewhere p {
-  margin-top: 0.25rem;
+  grid-area: p;
   color: var(--muted);
-  font-size: 0.93rem;
+  font-size: 0.86rem;
+  line-height: 1.5;
 }
-.elsewhere .el-cmd {
-  display: block;
+.el-cmd {
+  grid-area: c;
+  align-self: end;
   width: fit-content;
   max-width: 100%;
-  padding: 0.3rem 0.55rem;
+  margin-top: 0.35rem;
+  padding: 0.35rem 0.55rem;
   border-radius: 7px;
   border: 1px solid var(--line);
-  margin-top: 0.55rem;
-  font-size: 0.8rem;
-  color: var(--soft);
   background: #05070a;
+  font-size: 0.74rem;
+  line-height: 1.45;
+  color: var(--soft);
   overflow-wrap: anywhere;
-  white-space: normal;
 }
-@media (min-width: 900px) {
+@media (min-width: 640px) {
   .elsewhere {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .elsewhere li:last-child {
     grid-column: 1 / -1;
   }
 }
-.fig#fig-elsewhere .fig-body {
-  padding: 0;
-}
-/* This list runs to the figure's edges, so here the clip is what rounds its bottom corners. The figure has no scroll
-   box inside, so the clip costs nothing while scrolling. */
-.fig#fig-elsewhere {
-  overflow: hidden;
+@media (min-width: 1180px) {
+  .elsewhere {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .elsewhere li {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto 1fr auto;
+    grid-template-areas: "i" "t" "p" "c";
+    gap: 0.45rem;
+    padding: 1.05rem 1rem 1rem;
+  }
+  .elsewhere li:last-child {
+    grid-column: auto;
+  }
+  .el-i {
+    margin-bottom: 0.25rem;
+  }
 }
 
 /* ---------- Proof ---------- */

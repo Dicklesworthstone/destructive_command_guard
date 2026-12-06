@@ -107,10 +107,51 @@ try {
   assert(await page.locator('.pk-row[data-pack="infrastructure.terraform"]').isVisible(), "The filter hid Terraform.");
   assert(!(await page.locator('.pk-row[data-pack="database.redis"]').isVisible()), "The filter kept Redis.");
 
+  /* Builder, live: a ticked pack's command typed into the tester is blocked by the engine with that pack's rule.
+     Unticking the pack lets it run, and the tester's offer to tick it again blocks it without losing the command. */
+  const blockedBy = (fig: string, rule: string) =>
+    page.waitForFunction(
+      ([f, r]) => {
+        const out = document.querySelector(`${f} [data-t-out]`)!;
+        return !!out.querySelector(".verdict.deny") && !!out.querySelector(".lt-meta.live") && out.querySelector(".lt-verdict")!.textContent!.includes(r!);
+      },
+      [fig, rule],
+      { timeout: 20_000 },
+    );
+  await page.locator("[data-filter]").fill("");
+  await page.locator("#pk-database\\.redis").check();
+  await page.locator("#fig-builder [data-t-input]").fill("redis-cli FLUSHALL");
+  await blockedBy("#fig-builder", "database.redis:flushall");
+  assert((await page.locator("#fig-builder [data-t-out]").innerText()).includes("Untick Redis and dcg lets this run"), "The builder should show that the pack is what stops it.");
+  await page.locator("#pk-database\\.redis").uncheck();
+  await page.locator('#fig-builder [data-tick="database.redis"]').click({ timeout: 20_000 });
+  await blockedBy("#fig-builder", "database.redis:flushall");
+  assert(await page.locator("#pk-database\\.redis").isChecked(), "Tick Redis should tick the pack.");
+  assert.equal(await page.locator("#fig-builder [data-t-input]").inputValue(), "redis-cli FLUSHALL", "Ticking from the tester must keep the typed command.");
+
   /* Scan and install tabs switch. */
   await into(page, "#fig-scan");
   await page.getByRole("tab", { name: /Makefile/ }).click();
   assert(await page.locator("#scan-file-2").isVisible(), "The Makefile tab did not open.");
+
+  /* Scan, live: a command typed into the clean script is found and lit, an added file brings its finding, and Reset
+     puts the repository back. Each answer comes from the engine re-scanning every file in the browser. */
+  const scanText = () => page.locator("#fig-scan [data-list]").innerText();
+  await page.getByRole("tab", { name: /notes\.sh/ }).click();
+  const notes = page.locator("#scan-file-4 .sc-input");
+  await notes.click();
+  await notes.evaluate((t: HTMLTextAreaElement) => t.setSelectionRange(t.value.length, t.value.length));
+  await page.keyboard.type("\ngit stash clear");
+  await page.waitForFunction(() => document.querySelector("#fig-scan [data-list]")!.textContent!.includes("stash-clear"), null, { timeout: 20_000 });
+  assert.equal(await page.locator('#fig-scan [data-s="blocked"]').innerText(), "6", "The typed command should make six blocked.");
+  assert((await page.locator("#scan-file-4 .sc-l.hit").innerText()).includes("git stash clear"), "The typed line was not lit.");
+  assert((await page.locator("#scan-tab-4").innerText()).includes("1"), "The notes.sh tab should count one finding.");
+  await page.locator("#fig-scan").getByRole("button", { name: "GitLab CI", exact: true }).click();
+  await page.waitForFunction(() => document.querySelector("#fig-scan [data-list]")!.textContent!.includes("push-force-short"), null, { timeout: 10_000 });
+  assert(await page.locator("#fig-scan .scan-file.on .sc-l.hit").isVisible(), "The added .gitlab-ci.yml should open with its line lit.");
+  await page.locator("#fig-scan [data-reset]").click();
+  await page.waitForFunction(() => document.querySelector('#fig-scan [data-s="blocked"]')!.textContent === "5", null, { timeout: 10_000 });
+  assert(!(await scanText()).includes("stash-clear"), "Reset should drop the typed finding.");
   await into(page, "#fig-install");
   await page.getByRole("tab", { name: /Homebrew/ }).click();
   assert((await page.locator("#ipanel-brew").innerText()).includes("brew install"), "The Homebrew tab did not open.");
@@ -124,9 +165,25 @@ try {
   await page.goto(firstHit!);
   assert(await page.locator(".rl-name:target").isVisible(), "The rule link should land on its rule.");
 
+  /* A pack's page: the engine's worker starts only once the reader reaches for the tester. An example chip is then
+     blocked live with the pack's rule, a rule's "Try it" loads its own example, and the severity filter narrows. */
+  await page.goto("/packs/kubernetes.kubectl/");
+  await page.waitForTimeout(600);
+  assert.equal(page.workers().length, 0, "A pack page started the engine before anyone used its tester.");
+  await page.locator('.pp-try [data-ex][data-cmd="kubectl delete pvc data-postgres-0"]').click();
+  await blockedBy(".pp-try", "kubernetes.kubectl:delete-pvc");
+  assert(page.workers().length > 0, "The tester answered without the engine's worker.");
+  assert((await page.locator(".pp-try [data-t-out]").innerText()).includes("Without this pack, dcg lets this run"), "The pack page should show what the pack changes.");
+  const tryIt = page.locator(".rule-list [data-try]").first();
+  const tryCmd = (await tryIt.getAttribute("data-cmd"))!;
+  await tryIt.click();
+  await page.waitForFunction((c) => (document.querySelector(".pp-try [data-t-input]") as HTMLTextAreaElement).value === c, tryCmd);
+  await page.locator('[data-sev-filter] [data-v="critical"]').click();
+  assert.deepEqual([...new Set(await page.locator(".rule-list > li:not([hidden])").evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.sev)))], ["critical"], "The severity filter should show only critical rules.");
+
   /* Phones: no sideways scroll anywhere a visitor lands. */
   const phone = watch(await browser.newPage({ baseURL: base, viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }));
-  for (const path of ["/", "/packs/", "/packs/careful_company_running_windows.guardrails/", "/no-such-page/"]) {
+  for (const path of ["/", "/packs/", "/packs/careful_company_running_windows.guardrails/", "/packs/database.postgresql/", "/no-such-page/"]) {
     await phone.goto(path);
     await visitAll(phone);
     assert.equal(await sideways(phone), 0, `${path} scrolls sideways on a phone.`);
