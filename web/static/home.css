@@ -3577,6 +3577,160 @@ details.explain .panel-pre {
   font-size: 0.88rem;
   line-height: 1.5;
 }
+/* The live benchmark. */
+.bench {
+  display: grid;
+  gap: 1.2rem;
+}
+.bn-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow: hidden;
+  background: var(--line);
+}
+@media (min-width: 820px) {
+  .bn-stats {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+}
+.bn-stats div {
+  display: grid;
+  gap: 0.35rem;
+  padding: 1rem 1.15rem;
+  background: var(--raise);
+}
+.bn-stats div:first-child {
+  grid-column: 1 / -1;
+}
+@media (min-width: 820px) {
+  .bn-stats div:first-child {
+    grid-column: auto;
+  }
+}
+.bn-stats b {
+  font: 760 1.95rem/1 var(--sans);
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.bn-stats div:nth-child(2) b,
+.bn-stats div:nth-child(4) b {
+  color: var(--allow);
+}
+.bn-stats div:nth-child(5) b {
+  color: var(--deny);
+}
+.bn-stats span {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.bn-hist {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: clamp(0.3rem, 1vw, 0.7rem);
+  height: clamp(13rem, 24vw, 17rem);
+}
+.bn-bar {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 0.4rem;
+  text-align: center;
+  min-width: 0;
+}
+.bn-bar i {
+  display: block;
+  border-radius: 7px 7px 2px 2px;
+  background: linear-gradient(180deg, var(--bar, var(--allow)), color-mix(in oklab, var(--bar, var(--allow)) 30%, transparent));
+  box-shadow: 0 0 22px color-mix(in oklab, var(--bar, var(--allow)) 25%, transparent);
+  transform-origin: bottom;
+  transform: scaleY(max(var(--h), 0.008));
+  transition: transform 0.45s var(--ease);
+}
+.bn-bar:nth-child(n + 4) {
+  --bar: #9be37a;
+}
+.bn-bar:nth-child(n + 6) {
+  --bar: var(--warn);
+}
+.bn-bar:nth-child(n + 8) {
+  --bar: var(--high);
+}
+.bn-c {
+  font: 650 0.78rem/1.2 var(--mono);
+  color: var(--soft);
+  font-variant-numeric: tabular-nums;
+}
+.bn-l {
+  font-size: 0.72rem;
+  line-height: 1.25;
+  color: var(--faint);
+  border-top: 1px solid var(--line-2);
+  padding-top: 0.45rem;
+}
+.bn-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem 1rem;
+}
+.bn-progress {
+  flex: 1 1 100%;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+.bn-progress i {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, var(--allow), var(--brand-2));
+  transform-origin: left;
+  transform: scaleX(var(--p));
+  transition: transform 0.2s linear;
+}
+.bn-status {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+.bench[data-mode="live"] .bn-status {
+  color: var(--soft);
+}
+
+/* When dcg can't finish. */
+.failsafe {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15.5rem), 1fr));
+  gap: 0.6rem;
+}
+.failsafe li {
+  display: flex;
+  gap: 0.8rem;
+  padding: 1.05rem 1.15rem;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--raise);
+}
+.failsafe .i {
+  flex: none;
+  width: 1.35rem;
+  height: 1.35rem;
+  margin-top: 0.05rem;
+  color: var(--deny);
+}
+.failsafe h4 {
+  margin-bottom: 0.3rem;
+  font-size: 0.98rem;
+  color: var(--text);
+}
+.failsafe p {
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
 .failure th[scope="row"] {
   min-width: 13rem;
   font-weight: 580;

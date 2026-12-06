@@ -27,7 +27,10 @@ import type { Reply } from "./worker";
 export type * from "./types";
 
 /** The worker's and the module's addresses, content-hashed, written in by src/build.ts. */
-declare const __DCG_ENGINE__: { worker: string; wasm: string };
+declare const __DCG_ENGINE__: { worker: string; wasm: string; bench: string };
+
+/** web/data/bench.json's address (content-hashed by src/build.ts), for the benchmark figure to fetch on demand. */
+export const benchUrl = () => __DCG_ENGINE__.bench;
 
 /** The engine refused a request or could not start. `message` says why. */
 export class EngineError extends Error {

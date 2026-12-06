@@ -45,6 +45,10 @@ const engineWorker = await Bun.build({
 if (!engineWorker.success) throw new AggregateError(engineWorker.logs, "The engine's worker did not bundle");
 const workerOutput = engineWorker.outputs.find((o) => o.kind === "entry-point")!;
 emit(assetPath(workerOutput.path), new Uint8Array(await workerOutput.arrayBuffer()));
+// The in-browser benchmark's 3,000 corpus commands (src/engine-corpus.ts), fetched only when someone runs it.
+const bench = readFileSync(join(root, "data/bench.json"));
+const benchPath = `/assets/bench-${hash(bench)}.json`;
+emit(benchPath, bench);
 
 const bundle = await Bun.build({
   entrypoints: [join(root, "src/client/home.ts"), join(root, "src/client/packs.ts")],
@@ -54,7 +58,7 @@ const bundle = await Bun.build({
   minify: true,
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
   metafile: true,
-  define: { __DCG_ENGINE__: JSON.stringify({ worker: assetPath(workerOutput.path), wasm: wasmPath }) },
+  define: { __DCG_ENGINE__: JSON.stringify({ worker: assetPath(workerOutput.path), wasm: wasmPath, bench: benchPath }) },
 });
 if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");
 /** Each page script's output, by the script's name ("home", "packs"), as the bundler names it in its metafile. */
@@ -179,8 +183,11 @@ emit("robots.txt", `User-agent: *\nAllow: /\nSitemap: ${origin}/sitemap.xml\n`);
 // Read by hosts that take a headers file. Files under /assets/ have a content hash in their names, so they never
 // change. The fonts keep stable names (the stylesheet and the preload links point at them), so they are cached for a
 // week and then revalidated, which picks up a new version after a dependency update.
+// Every page is cross-origin isolated (src/serve.ts sends the same two headers). The site loads nothing from other
+// origins, so this costs nothing, and it lets the browser time the live demos to 5 µs instead of 100 µs: without it,
+// Chrome rounds performance.now(), which the engine's clock reads, and the benchmark's fast bins come out empty.
 emit(
   "_headers",
-  "/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/fonts/*\n  Cache-Control: public, max-age=604800\n",
+  "/*\n  Cross-Origin-Opener-Policy: same-origin\n  Cross-Origin-Embedder-Policy: require-corp\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n/fonts/*\n  Cache-Control: public, max-age=604800\n",
 );
 console.log(`Built ${urls.length} pages from dcg ${release.version}: ${totals.packs} packs, ${totals.destructive} rules.`);
