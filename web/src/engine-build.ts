@@ -1,6 +1,7 @@
 /**
  * Builds the in-browser engine: dcg's own library compiled to WebAssembly (web/engine/), shrunk with wasm-opt and
- * written to web/engine/pkg/dcg.wasm, which `bun run build` then publishes under a content hash.
+ * written to web/engine/pkg/dcg.wasm, which `bun run build` then publishes under a content hash. It also writes the
+ * benchmark corpus, web/data/bench.json (engine-corpus.ts).
  *
  *   bun run engine
  *
@@ -12,6 +13,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
+import { benchCorpus } from "./engine-corpus";
 
 const web = resolve(import.meta.dir, "..");
 const crate = join(web, "engine");
@@ -75,3 +77,8 @@ writeFileSync(join(crate, "pkg", "sizes.json"), JSON.stringify(sizes, null, 2) +
 console.log(
   `dcg.wasm: ${mb(sizes.raw)} raw (${mb(sizes.unoptimized)} before wasm-opt), ${mb(gz)} gzip, ${mb(br)} brotli. cargo ${cargoTime}s, wasm-opt ${optTime}s.`,
 );
+
+// The benchmark corpus the page runs through the engine (see engine-corpus.ts).
+const corpus = benchCorpus();
+writeFileSync(join(web, "data", "bench.json"), corpus.json + "\n");
+console.log(`data/bench.json: ${corpus.count} commands, ${(Buffer.byteLength(corpus.json) / 1024).toFixed(1)} KB.`);

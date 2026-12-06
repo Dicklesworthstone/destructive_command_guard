@@ -150,6 +150,100 @@ export interface PacksResult extends Timed {
   total_count: number;
 }
 
+/**
+ * `xray`: how dcg reads a command, for a view that colours each character. Not a CLI command; every view is the
+ * output of a public library function the evaluator itself calls. All offsets are UTF-16 code units, which is how JS
+ * strings index, so `command.slice(start, end)` is the text; `verdict.matched_span` alone stays in UTF-8 bytes, as
+ * `dcg test` prints it, with `verdict.span16` beside it. The views are POSIX readings; for "ps" and "cmd" a `note`
+ * says where dcg's own dialect overlays (not public) differ.
+ */
+export interface XrayResult extends Timed {
+  command: string;
+  dialect: Dialect;
+  /** The command's length in UTF-16 code units (`command.length`). */
+  length: number;
+  /** Exactly `test`'s answer for the command, plus `span16`. */
+  verdict: Omit<TestResult, "elapsed_us"> & { span16?: [number, number] };
+  /** The keyword gate passed the command without reading it against any pack: it names no tool a pack covers. */
+  quick_rejected: boolean;
+  /** classify_command: what the shell would execute and what is data. Gaps (whitespace) have no span. */
+  spans: { start: number; end: number; kind: SpanKind }[];
+  /**
+   * sanitize_for_pattern_matching: the text the regex packs are run on. Inert data is replaced by ASCII spaces, one
+   * per UTF-8 byte, so `text` has the command's byte length, not always its JS length; colour with `masked`, which is
+   * in the command's own offsets.
+   */
+  matched: { text: string; masked: Range16[]; note?: string };
+  /** strip_wrapper_prefixes: the wrappers dcg looks through (sudo, env, command, NAME=value, a leading backslash). */
+  wrappers: {
+    normalized: string;
+    stripped: { kind: string; text: string; start?: number; end?: number }[];
+    limit_reached: boolean;
+    note?: string;
+  };
+  /** normalize_command_in_dialect: wrappers stripped and command words reduced to their names (/usr/bin/git → git). */
+  normalized: string;
+  /** The simple commands between `&&`, `||`, `;`, `|`, `&`, parentheses and newlines (heredoc bodies excluded). */
+  segments: Range16[];
+  separators: { start: number; end: number; op: string }[];
+  /** check_triggers + extract_content: heredocs, here-strings and inline programs (`python -c`, `node -e`, …). */
+  embedded: {
+    triggered: boolean;
+    status: "none" | "no_content" | "extracted" | "partial" | "skipped" | "failed";
+    items: EmbeddedScript[];
+    skipped?: string[];
+    error?: string;
+  };
+}
+
+export type SpanKind = "executed" | "argument" | "inline_code" | "data" | "heredoc_body" | "unknown" | "comment";
+
+export interface Range16 {
+  start: number;
+  end: number;
+}
+
+export interface EmbeddedScript {
+  kind: "heredoc" | "herestring" | "inline";
+  language: "bash" | "go" | "php" | "python" | "ruby" | "perl" | "javascript" | "typescript" | "unknown";
+  delimiter?: string;
+  quoted: boolean;
+  /** The program that receives the text, when dcg knows it ("python3", "bash", …). */
+  target?: string;
+  /** The whole construct, operator to terminator. */
+  start: number;
+  end: number;
+  /** The body as it sits in the command, when it does verbatim. */
+  body_start?: number;
+  body_end?: number;
+  body: string;
+}
+
+/** One command for `batch`. */
+export interface BatchItem {
+  cmd: string;
+  dialect?: Dialect;
+  packs?: string[];
+}
+
+/** One `batch` answer: `test`'s verdict fields, the span in UTF-16 too, and the command's own evaluation time. */
+export interface BatchResult {
+  decision: Decision;
+  rule_id?: string;
+  severity?: Severity;
+  matched_span?: [number, number];
+  span16?: [number, number];
+  elapsed_us: number;
+}
+
+export interface BatchProgress {
+  /** Commands answered so far, of `total`. */
+  done: number;
+  total: number;
+  /** The answers for the commands just finished, in order: items `done - results.length` to `done - 1`. */
+  results: BatchResult[];
+}
+
 /** How long the engine took to start, measured in the worker. All values are milliseconds. */
 export interface EngineTimings {
   /** From the start of the request for dcg.wasm to its last byte. */

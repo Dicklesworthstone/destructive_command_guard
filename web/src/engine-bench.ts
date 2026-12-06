@@ -12,6 +12,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { chromium } from "playwright-core";
+import { benchItems } from "./engine/client";
 
 const web = resolve(import.meta.dir, "..");
 const assets = join(web, "out/assets");
@@ -47,6 +48,7 @@ function corpus(): string[] {
   return [...new Set(all.filter((c): c is string => typeof c === "string" && c.length > 0))].slice(0, 400);
 }
 const commands = corpus();
+const bench = benchItems(JSON.parse(readFileSync(join(web, "data/bench.json"), "utf8")));
 
 let server: ReturnType<typeof Bun.spawn> | undefined;
 let base = process.argv[2];
@@ -86,7 +88,7 @@ try {
     await page.goto("/", { waitUntil: "load" });
     await page.waitForTimeout(2000);
 
-    const result = await page.evaluate(async (commands) => {
+    const result = await page.evaluate(async ({ commands, benchItems }) => {
       const longTasks: { start: number; duration: number }[] = [];
       const observer = new PerformanceObserver((list) => {
         for (const e of list.getEntries()) longTasks.push({ start: e.startTime, duration: e.duration });
@@ -134,6 +136,23 @@ try {
         { path: ".github/workflows/ci.yml", content: "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: rm -rf /\n" },
       ]);
       const scanMs = performance.now() - scanStart;
+      const xrayStart = performance.now();
+      const xray = await m.engine.xray("sudo env /usr/bin/git reset --hard && echo 'rm -rf /'");
+      const xrayMs = performance.now() - xrayStart;
+      // The benchmark corpus, once in a single call and once in chunks that report progress.
+      const wholeStart = performance.now();
+      const whole = await m.engine.batch(benchItems);
+      const wholeMs = performance.now() - wholeStart;
+      let events = 0;
+      let firstProgress = 0;
+      const chunkedStart = performance.now();
+      const chunked = await m.engine.batch(benchItems, {
+        chunk: 100,
+        onProgress: () => {
+          if (!events++) firstProgress = performance.now() - chunkedStart;
+        },
+      });
+      const chunkedMs = performance.now() - chunkedStart;
       scrolling = false;
       observer.disconnect();
       const engineTasks = longTasks.filter((t) => t.start >= marks.engineStart);
@@ -147,6 +166,17 @@ try {
         inside,
         explain: { ms: explainMs, rule: explain.match?.rule_id },
         scan: { ms: scanMs, findings: scan.findings.length },
+        xray: { ms: xrayMs, segments: xray.segments.length },
+        batch: {
+          count: whole.results.length,
+          wholeMs,
+          insideMs: whole.elapsed_us / 1000,
+          chunkedMs,
+          events,
+          firstProgress,
+          same: JSON.stringify(whole.results.map((r) => [r.decision, r.rule_id])) === JSON.stringify(chunked.results.map((r) => [r.decision, r.rule_id])),
+          denied: whole.results.filter((r) => r.decision === "deny").length,
+        },
         baseline: { longTasks: baselineTasks, frames: baselineFrames },
         engineWindowMs: performance.now() - marks.engineStart,
         engineLongTasks: engineTasks,
@@ -156,7 +186,7 @@ try {
           over34: engineFrames.filter((f) => f > 34).length,
         },
       };
-    }, commands);
+    }, { commands, benchItems: bench });
 
     const pct = (xs: number[], p: number) => [...xs].sort((a, b) => a - b)[Math.min(xs.length - 1, Math.floor((xs.length * p) / 100))]!;
     const ms = (n: number) => `${n.toFixed(1)} ms`;
@@ -169,7 +199,13 @@ try {
     console.log(
       `  ${result.roundTrips.length} corpus commands: round trip p50 ${ms(pct(result.roundTrips, 50))}, p95 ${ms(pct(result.roundTrips, 95))}, max ${ms(Math.max(...result.roundTrips))}; inside the engine p50 ${ms(pct(result.inside, 50))}, p95 ${ms(pct(result.inside, 95))}`,
     );
-    console.log(`  explain ${ms(result.explain.ms)} (${result.explain.rule}); scan of 2 files ${ms(result.scan.ms)} (${result.scan.findings} findings)`);
+    console.log(
+      `  explain ${ms(result.explain.ms)} (${result.explain.rule}); scan of 2 files ${ms(result.scan.ms)} (${result.scan.findings} findings); xray ${ms(result.xray.ms)}`,
+    );
+    const b = result.batch;
+    console.log(
+      `  batch of ${b.count} (data/bench.json, ${b.denied} denied): one call ${ms(b.wholeMs)} (${ms(b.insideMs)} inside the engine); in chunks of 100 with progress ${ms(b.chunkedMs)}, ${b.events} progress events, the first after ${ms(b.firstProgress)}; same answers: ${b.same}`,
+    );
     console.log(
       `  main thread over ${ms(result.engineWindowMs)} with the engine starting and working, page scrolling: ${result.engineLongTasks.length} long tasks${result.engineLongTasks.length ? ` (${result.engineLongTasks.map((l) => ms(l.duration)).join(", ")})` : ""}; ${result.engineFrames.count} frames, longest ${ms(result.engineFrames.maxGap)}, ${result.engineFrames.over34} over 34 ms. Before the engine: ${result.baseline.longTasks} long tasks in 3 s.`,
     );

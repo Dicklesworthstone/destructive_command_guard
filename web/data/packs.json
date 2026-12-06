@@ -1,10 +1,10 @@
 {
  "dcg": {
-  "version": "0.18.0",
-  "tag": "v0.18.0",
-  "sha": "e232f3aa6444112235ba64fc9a7053c592523973",
+  "version": "0.18.1",
+  "tag": "v0.18.1",
+  "sha": "64d9921f3d172d449ed624fd193bafa97b45c1db",
   "tagDate": "2026-12-05",
-  "recorded": "2026-12-05"
+  "recorded": "2026-12-06"
  },
  "packs": [
   {

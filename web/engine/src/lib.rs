@@ -19,11 +19,16 @@
 //!   `dcg scan --format json --paths .` run in `root`, a directory the host
 //!   has filled through its WASI file system;
 //! * `{"op":"packs","packs":[…]}` answers `dcg packs --format json`;
-//! * `{"op":"version"}` names the dcg release this module was built from.
+//! * `{"op":"version"}` names the dcg release this module was built from;
+//! * `{"op":"xray", …same fields as test}` shows how dcg reads the command
+//!   (see xray.rs), with `test`'s verdict;
+//! * `{"op":"batch","items":[{"cmd":"…","dialect":"…","packs":[…]}]}`
+//!   evaluates many commands in one call and answers each compactly.
 //!
 //! Every answer is the CLI's JSON object with one more key, `elapsed_us`: the
 //! time the request took inside the module. A request that cannot be answered
-//! gets `{"error":"…"}`.
+//! gets `{"error":"…"}`. The last two have no CLI counterpart; their verdicts
+//! are `test`'s, field for field.
 //!
 //! The handlers below follow `src/cli.rs` step for step and call the same
 //! library functions, because the CLI module itself is built only natively
@@ -31,19 +36,22 @@
 //! in `cli.rs` are mirrored here field for field; `web/src/engine-parity.ts`
 //! compares this module's JSON with the native binary's to keep them equal.
 
+mod xray;
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use destructive_command_guard::agent::{DetectionMethod, detect_agent_with_details};
-use destructive_command_guard::config::Config;
+use destructive_command_guard::config::{CompiledOverrides, Config, HeredocSettings};
 use destructive_command_guard::evaluator::{
     EvaluationDecision, EvaluationResult, MatchSource, PatternMatch,
     evaluate_command_with_pack_order_deadline_at_path_in_dialect,
 };
 use destructive_command_guard::normalize::ShellDialect;
 use destructive_command_guard::packs::{
-    DecisionMode, ExternalPackStore, REGISTRY, Severity, get_external_packs, load_external_packs,
+    DecisionMode, EnabledKeywordIndex, ExternalPackStore, REGISTRY, Severity, get_external_packs,
+    load_external_packs,
 };
 use destructive_command_guard::scan::{
     ScanEvalContext, ScanFailOn, ScanFormat, ScanOptions, ScanRedactMode, scan_paths,
@@ -134,12 +142,31 @@ enum Request {
         packs: Vec<String>,
     },
     Version,
+    Xray {
+        command: String,
+        dialect: Dialect,
+        #[serde(default)]
+        packs: Vec<String>,
+    },
+    Batch {
+        items: Vec<BatchItem>,
+    },
+}
+
+#[derive(Deserialize)]
+struct BatchItem {
+    #[serde(alias = "command")]
+    cmd: String,
+    #[serde(default)]
+    dialect: Option<Dialect>,
+    #[serde(default)]
+    packs: Vec<String>,
 }
 
 /// `cli::DialectArg` without `unknown`: the site always knows which shell a
 /// command is for, as the hook does, and the all-dialect union exists only to
 /// diagnose commands whose shell nobody named.
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 enum Dialect {
     #[serde(alias = "bash", alias = "sh")]
     #[serde(rename = "posix")]
@@ -162,6 +189,14 @@ impl Dialect {
             Self::Posix => ShellDialect::Posix,
             Self::Ps => ShellDialect::PowerShell,
             Self::Cmd => ShellDialect::Cmd,
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Posix => "posix",
+            Self::Ps => "ps",
+            Self::Cmd => "cmd",
         }
     }
 }
@@ -222,6 +257,12 @@ fn answer(request: Request, started: Instant) -> Result<String, String> {
         Request::Version => timed(to_value(VersionOutput {
             dcg_version: DCG_VERSION,
         })),
+        Request::Xray {
+            command,
+            dialect,
+            packs,
+        } => timed(to_value(xray::xray(config, &command, packs, dialect))),
+        Request::Batch { items } => timed(to_value(batch(config, items))),
     }
 }
 
@@ -318,84 +359,199 @@ struct AgentInfo {
     detection_method: String,
 }
 
+/// What `cli::test_command` derives from the configuration before it
+/// evaluates anything. A `test` request builds one; a `batch` builds one per
+/// distinct pack list and shell, because none of it depends on the command.
+struct Prepared {
+    config: Config,
+    dialect: Dialect,
+    heredoc_settings: HeredocSettings,
+    compiled_overrides: CompiledOverrides,
+    allowlists: LayeredAllowlist,
+    enabled_keywords: Vec<&'static str>,
+    ordered_packs: Vec<String>,
+    keyword_index: Option<EnabledKeywordIndex>,
+    agent_info: AgentInfo,
+    project_path: Option<PathBuf>,
+}
+
+impl Prepared {
+    fn new(config: &Config, packs: Vec<String>, dialect: Dialect) -> Self {
+        let cli_extra_packs = packs.clone();
+        let effective_config = with_packs(config, packs);
+        let heredoc_settings = effective_config.heredoc_settings();
+        let compiled_overrides = effective_config.overrides.compile();
+        let external_paths = effective_config.packs.expand_custom_paths();
+        let external_store = load_external_packs(&external_paths);
+
+        let detection = detect_agent_with_details();
+        let trust_level = effective_config.trust_level_for_agent(&detection.agent);
+        let agent_info = AgentInfo {
+            detected: detection.agent.config_key().to_string(),
+            trust_level: format!("{trust_level:?}").to_lowercase(),
+            detection_method: match detection.method {
+                DetectionMethod::Environment => "environment_variable",
+                DetectionMethod::Explicit => "explicit",
+                DetectionMethod::Process => "process",
+                DetectionMethod::None => "none",
+            }
+            .to_string(),
+        };
+
+        let mut enabled_packs = effective_config
+            .enabled_pack_ids_for_agent_and_payload(&detection.agent, dialect.is_windows_payload());
+        let allowlists = effective_config
+            .apply_agent_allowlist_profile(&detection.agent, load_default_allowlists());
+        enabled_packs.extend(
+            effective_config.enabled_external_pack_ids(external_store, Some(&detection.agent)),
+        );
+        enabled_packs.extend(cli_extra_packs);
+
+        let mut enabled_keywords = REGISTRY.collect_enabled_keywords(&enabled_packs);
+        let mut ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
+        let has_external_packs = external_store.extend_evaluation(
+            &enabled_packs,
+            &mut enabled_keywords,
+            &mut ordered_packs,
+        );
+        let keyword_index = if has_external_packs {
+            None
+        } else {
+            REGISTRY.build_enabled_keyword_index(&ordered_packs)
+        };
+
+        Self {
+            config: effective_config,
+            dialect,
+            heredoc_settings,
+            compiled_overrides,
+            allowlists,
+            enabled_keywords,
+            ordered_packs,
+            keyword_index,
+            agent_info,
+            project_path: std::env::current_dir().ok(),
+        }
+    }
+
+    /// The evaluation `dcg test` runs, with the policy mode it resolves.
+    fn evaluate(&self, command: &str) -> (EvaluationResult, Option<DecisionMode>) {
+        let evaluate = |command: &str, allowlists: &LayeredAllowlist| {
+            evaluate_command_with_pack_order_deadline_at_path_in_dialect(
+                command,
+                &self.enabled_keywords,
+                &self.ordered_packs,
+                self.keyword_index.as_ref(),
+                &self.compiled_overrides,
+                allowlists,
+                &self.heredoc_settings,
+                None,
+                self.project_path.as_deref(),
+                None,
+                self.dialect.shell(),
+            )
+        };
+        let mut result = destructive_command_guard::evaluator::escalate_masked_findings(
+            &self.config,
+            command,
+            &self.allowlists,
+            evaluate(command, &self.allowlists),
+            evaluate,
+        );
+        result.record_and_graduate(command, &self.config.response);
+        let resolved_mode = destructive_command_guard::evaluator::resolve_effective_mode(
+            &self.config,
+            command,
+            &result,
+        );
+        // The CLI exits after one command; here the next request must not see
+        // this one's notes about configured target exemptions.
+        drop(destructive_command_guard::config::take_rule_target_suppressions());
+        (result, resolved_mode)
+    }
+}
+
 fn test_command(
     config: &Config,
     command: &str,
     packs: Vec<String>,
     dialect: Dialect,
 ) -> TestOutput {
-    let cli_extra_packs = packs.clone();
-    let effective_config = with_packs(config, packs);
-    let heredoc_settings = effective_config.heredoc_settings();
-    let compiled_overrides = effective_config.overrides.compile();
-    let external_paths = effective_config.packs.expand_custom_paths();
-    let external_store = load_external_packs(&external_paths);
+    let prepared = Prepared::new(config, packs, dialect);
+    let (result, resolved_mode) = prepared.evaluate(command);
+    test_output(command, &result, resolved_mode, &prepared.agent_info)
+}
 
-    let detection = detect_agent_with_details();
-    let trust_level = effective_config.trust_level_for_agent(&detection.agent);
-    let agent_info = AgentInfo {
-        detected: detection.agent.config_key().to_string(),
-        trust_level: format!("{trust_level:?}").to_lowercase(),
-        detection_method: match detection.method {
-            DetectionMethod::Environment => "environment_variable",
-            DetectionMethod::Explicit => "explicit",
-            DetectionMethod::Process => "process",
-            DetectionMethod::None => "none",
-        }
-        .to_string(),
-    };
+// ---------------------------------------------------------------------------
+// batch: many `test` requests in one call, answered compactly.
+// ---------------------------------------------------------------------------
 
-    let mut enabled_packs = effective_config
-        .enabled_pack_ids_for_agent_and_payload(&detection.agent, dialect.is_windows_payload());
-    let allowlists =
-        effective_config.apply_agent_allowlist_profile(&detection.agent, load_default_allowlists());
-    enabled_packs
-        .extend(effective_config.enabled_external_pack_ids(external_store, Some(&detection.agent)));
-    enabled_packs.extend(cli_extra_packs);
+/// One command's verdict: `test`'s fields that a gauntlet or a histogram
+/// needs, plus the span in UTF-16 code units and the command's own time.
+#[derive(Serialize)]
+struct BatchResult {
+    decision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    severity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    matched_span: Option<(usize, usize)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    span16: Option<(usize, usize)>,
+    elapsed_us: u64,
+}
 
-    let mut enabled_keywords = REGISTRY.collect_enabled_keywords(&enabled_packs);
-    let mut ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
-    let has_external_packs =
-        external_store.extend_evaluation(&enabled_packs, &mut enabled_keywords, &mut ordered_packs);
-    let keyword_index = if has_external_packs {
-        None
-    } else {
-        REGISTRY.build_enabled_keyword_index(&ordered_packs)
-    };
+#[derive(Serialize)]
+struct BatchOutput {
+    results: Vec<BatchResult>,
+}
 
-    let project_path = std::env::current_dir().ok();
-    let evaluate = |command: &str, allowlists: &LayeredAllowlist| {
-        evaluate_command_with_pack_order_deadline_at_path_in_dialect(
-            command,
-            &enabled_keywords,
-            &ordered_packs,
-            keyword_index.as_ref(),
-            &compiled_overrides,
-            allowlists,
-            &heredoc_settings,
-            None,
-            project_path.as_deref(),
-            None,
-            dialect.shell(),
-        )
-    };
-    let mut result = destructive_command_guard::evaluator::escalate_masked_findings(
-        &effective_config,
-        command,
-        &allowlists,
-        evaluate(command, &allowlists),
-        evaluate,
-    );
-    result.record_and_graduate(command, &effective_config.response);
-    let resolved_mode = destructive_command_guard::evaluator::resolve_effective_mode(
-        &effective_config,
-        command,
-        &result,
-    );
-    // The CLI exits after one command; here the next request must not see
-    // this one's notes about configured target exemptions.
-    drop(destructive_command_guard::config::take_rule_target_suppressions());
+/// Each item is evaluated exactly as `test` evaluates it; only the setup that
+/// does not depend on the command is shared between items with the same packs
+/// and shell.
+fn batch(config: &Config, items: Vec<BatchItem>) -> BatchOutput {
+    let mut prepared: Vec<(Vec<String>, Dialect, Prepared)> = Vec::new();
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        let dialect = item.dialect.unwrap_or(Dialect::Posix);
+        let index = match prepared
+            .iter()
+            .position(|(packs, d, _)| *d == dialect && *packs == item.packs)
+        {
+            Some(index) => index,
+            None => {
+                let ready = Prepared::new(config, item.packs.clone(), dialect);
+                prepared.push((item.packs, dialect, ready));
+                prepared.len() - 1
+            }
+        };
+        let context = &prepared[index].2;
+        // Timed from here, so the shared setup is not charged to whichever
+        // command happened to need it first.
+        let started = Instant::now();
+        let (result, resolved_mode) = context.evaluate(&item.cmd);
+        let output = test_output(&item.cmd, &result, resolved_mode, &context.agent_info);
+        let utf16 = xray::Utf16::new(&item.cmd);
+        results.push(BatchResult {
+            decision: output.decision,
+            rule_id: output.rule_id,
+            severity: output.severity,
+            span16: output.matched_span.map(|(s, e)| utf16.range(s, e)),
+            matched_span: output.matched_span,
+            elapsed_us: u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        });
+    }
+    BatchOutput { results }
+}
 
+/// The JSON `cli::test_command` prints for an evaluated command.
+fn test_output(
+    command: &str,
+    result: &EvaluationResult,
+    resolved_mode: Option<DecisionMode>,
+    agent_info: &AgentInfo,
+) -> TestOutput {
     let base = |decision: String| TestOutput {
         schema_version: TEST_OUTPUT_SCHEMA_VERSION,
         dcg_version: DCG_VERSION.to_string(),
@@ -454,12 +610,12 @@ fn test_command(
             output
         }
         EvaluationDecision::Indeterminate => TestOutput {
-            reason: Some(indeterminate_reason(&result)),
+            reason: Some(indeterminate_reason(result)),
             explanation: Some(
                 "Execution is blocked because DCG could not complete safety analysis.".to_string(),
             ),
             source: Some(
-                if indeterminate_stage(&result).is_some() {
+                if indeterminate_stage(result).is_some() {
                     "analysis_incomplete"
                 } else {
                     "analysis_budget"

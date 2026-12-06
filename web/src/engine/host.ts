@@ -2,7 +2,7 @@
  * Runs dcg.wasm: the machine the module sees, the request and response plumbing, and recovery after a crash.
  * The browser's worker (worker.ts) and the parity check (src/engine-parity.ts) both drive the engine through this.
  */
-import type { ScanFile } from "./types";
+import type { BatchItem, ScanFile } from "./types";
 import { dir, ProcExit, Wasi, type Node } from "./wasi";
 
 /**
@@ -80,6 +80,7 @@ export const WARMUP: EngineRequest[] = [
   { op: "test", command: "Remove-Item -Recurse -Force C:\\build", dialect: "ps" },
   { op: "test", command: "rd /s /q C:\\build", dialect: "cmd" },
   { op: "explain", command: "git reset --hard HEAD~3", dialect: "posix" },
+  { op: "xray", command: "sudo env /usr/bin/git reset --hard && echo 'rm -rf /'", dialect: "posix" },
 ];
 
 interface Exports {
@@ -92,9 +93,10 @@ interface Exports {
 
 /** A request as the engine takes it, plus `files` for a scan, which the host writes into the scan directory. */
 export type EngineRequest =
-  | { op: "test" | "explain"; command: string; dialect: string; packs?: string[] }
+  | { op: "test" | "explain" | "xray"; command: string; dialect: string; packs?: string[] }
   | { op: "scan"; files: ScanFile[]; packs?: string[] }
   | { op: "packs"; packs?: string[] }
+  | { op: "batch"; items: BatchItem[] }
   | { op: "version" };
 
 export class EngineHost {

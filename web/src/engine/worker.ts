@@ -2,14 +2,14 @@
  * The engine's own thread. It downloads and compiles dcg.wasm, starts it, warms it up, and answers requests one at a
  * time, so that compiling a 12 MB module and evaluating commands never touch the page's main thread.
  *
- * Messages in:  { id, start: wasmUrl }  once, then { id, request }.
- * Messages out: { id, value } or { id, error }.
+ * Messages in:  { id, start: wasmUrl }  once, then { id, request, chunk? }.
+ * Messages out: { id, value } or { id, error }, and for a batch first { id, progress } after each chunk.
  */
 import { EngineHost, type EngineRequest } from "./host";
-import type { EngineInfo } from "./types";
+import type { BatchItem, BatchProgress, BatchResult, EngineInfo } from "./types";
 
-type Incoming = { id: number; start: string } | { id: number; request: EngineRequest };
-export type Reply = { id: number; value: unknown } | { id: number; error: string };
+type Incoming = { id: number; start: string } | { id: number; request: EngineRequest; chunk?: number };
+export type Reply = { id: number; value: unknown } | { id: number; error: string } | { id: number; progress: BatchProgress };
 
 // The project's TypeScript library is the DOM's, where `self` is a window; in a worker it is the worker's scope.
 const scope = self as unknown as { onmessage: ((e: MessageEvent<Incoming>) => void) | null; postMessage(reply: Reply): void };
@@ -53,6 +53,24 @@ async function boot(url: string): Promise<EngineHost> {
   return engine;
 }
 
+/**
+ * A batch, `chunk` commands per call into the module, with the answers posted after each call so the page can draw
+ * them as they come. Resolves with every answer, as one call would.
+ */
+async function batch(engine: EngineHost, id: number, items: BatchItem[], chunk: number) {
+  const results: BatchResult[] = [];
+  let elapsed = 0;
+  for (let at = 0; at < items.length || at === 0; at += chunk) {
+    const answer = await engine.call({ op: "batch", items: items.slice(at, at + chunk) });
+    if (typeof answer.error === "string") throw new Error(answer.error);
+    const part = answer.results as BatchResult[];
+    results.push(...part);
+    elapsed += answer.elapsed_us as number;
+    if (chunk < items.length) scope.postMessage({ id, progress: { done: results.length, total: items.length, results: part } });
+  }
+  return { results, elapsed_us: elapsed };
+}
+
 scope.onmessage = (e) => {
   const message = e.data;
   const reply = (work: () => Promise<unknown>) => {
@@ -72,7 +90,10 @@ scope.onmessage = (e) => {
   } else {
     reply(async () => {
       if (!host) throw new Error("The engine was asked a question before it was started.");
-      return (await host).call(message.request);
+      const engine = await host;
+      const { request } = message;
+      if (request.op === "batch") return batch(engine, message.id, request.items, Math.max(1, message.chunk ?? request.items.length));
+      return engine.call(request);
     });
   }
 };
