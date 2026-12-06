@@ -6,6 +6,7 @@ import { home, homeNav } from "./home";
 import { escape, origin, shell, type Shell } from "./layout";
 import { packPage, packsIndex } from "./packsPages";
 import { fmt, icon } from "./parts";
+import { shareCards } from "./shareCards";
 
 const root = resolve(import.meta.dir, "..");
 const out = join(root, "out");
@@ -92,18 +93,25 @@ function withImports(outputs: string[]) {
 }
 
 /* ---------- Pages ---------- */
-function share(): Shell["share"] {
-  const path = "/media/share/home.jpg";
-  const disk = join(root, path);
-  return {
-    src: existsSync(disk) ? `${path}?v=${hash(readFileSync(disk))}` : path,
-    alt: "dcg. Stop the commands you can’t undo. Agent commands flow toward a barrier; git reset --hard is stopped with its rule ID while git status passes.",
+const cards = new Map(shareCards().map((c) => [c.file, c]));
+/** A page's share card (src/shareCards.ts, drawn by `bun run stills`), with a content hash so platforms refetch it
+ * when it changes, and its 2:1 version for X where there is one. */
+function share(file = "home"): Shell["share"] {
+  const url = (name: string) => {
+    const path = `/media/share/${name}.jpg`;
+    const disk = join(root, path);
+    if (!existsSync(disk)) throw new Error(`${disk} is missing. Draw the share cards with \`bun run stills\`.`);
+    return `${path}?v=${hash(readFileSync(disk))}`;
   };
+  const card = cards.get(file);
+  if (!card) throw new Error(`src/shareCards.ts has no card named ${file}.`);
+  return { src: url(file), alt: card.alt, x: cards.has(`${file}-x`) ? url(`${file}-x`) : undefined };
 }
 const rel = { version: release.version, date: release.tagDate };
 /** A pack's one-line description as a sentence, for a meta description that goes on after it. */
 const sentence = (s: string) => (/[.!?]$/.test(s.trim()) ? s.trim() : `${s.trim()}.`);
-const page = (o: Omit<Shell, "version" | "share" | "release">) => emit(`${o.path}index.html`.replace(/^\//, ""), shell({ ...o, share: share(), version: asset, release: rel }));
+const page = (o: Omit<Shell, "version" | "share" | "release">, card?: string) =>
+  emit(`${o.path}index.html`.replace(/^\//, ""), shell({ ...o, share: share(card), version: asset, release: rel }));
 // The class is set before the first paint, so content waits for its entrance only where scripts run. Module scripts
 // run before DOMContentLoaded, so if the page's module has not marked the page "ready" by then (it failed, was
 // blocked, or the browser has no modules) the class comes off and everything is shown as plain HTML. A slow network
@@ -134,7 +142,7 @@ page({
   description: `All ${fmt(totals.packs)} dcg packs and their ${fmt(totals.destructive)} blocking rules: git, filesystems, disks, databases, Kubernetes, Docker, cloud CLIs, Terraform, secrets managers and more. Recorded from release ${release.version}.`,
   body: packsIndex(),
   head: `${js}<link rel="stylesheet" href="${asset("/packs.css")}">${script("packs")}`,
-});
+}, "packs");
 packs.forEach((p) =>
   page({
     path: packUrl(p.id),
@@ -144,7 +152,7 @@ packs.forEach((p) =>
     // The pack index's script also runs each pack's live tester. It loads the tester's code when the page runs and
     // the engine itself (src/engine/) only when a reader reaches for the tester.
     head: `${js}<link rel="stylesheet" href="${asset("/packs.css")}">${script("packs")}`,
-  }),
+  }, `packs/${p.id}`),
 );
 emit(
   "404.html",
@@ -163,9 +171,9 @@ emit(
 /* ---------- Files ---------- */
 const notFinderJunk = (f: string) => !/(^|\/)(\.DS_Store|\._[^/]*)$/.test(f);
 cpSync(join(root, "static"), out, { recursive: true, filter: notFinderJunk });
-// The share card's facts file is for src/check.ts, not for visitors.
+// The share cards' manifest (cards.json) and the old card's facts file are for src/check.ts, not for visitors.
 if (existsSync(join(root, "media")))
-  cpSync(join(root, "media"), join(out, "media"), { recursive: true, filter: (f) => notFinderJunk(f) && !f.endsWith(".card.json") });
+  cpSync(join(root, "media"), join(out, "media"), { recursive: true, filter: (f) => notFinderJunk(f) && !/(\.card|\/cards)\.json$/.test(f) });
 for (const [font, pkg, file] of [
   ["inter-latin", "inter", "inter-latin-opsz-normal"],
   ["mono-latin", "jetbrains-mono", "jetbrains-mono-latin-wght-normal"],

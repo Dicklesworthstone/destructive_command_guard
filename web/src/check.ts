@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { agents } from "./agents";
-import { cardFacts } from "./card";
 import { examples } from "./corpus";
+import { cardHash, shareCards } from "./shareCards";
 import { recipe, release, totals } from "./data";
 import { host, origin } from "./layout";
 
@@ -99,9 +99,9 @@ const duelText = unescape(duelRows.replace(/<[^>]+>/g, ""));
 for (const x of examples.filter((e) => e.tags.includes("disguised") && !e.packs && !e.shell))
   assert(duelText.includes(x.cmd.split("\n")[0]!), `The duel lost "${x.cmd}".`);
 
-/* The share card was drawn from the same data. */
-const card = JSON.parse(readFileSync(join(root, "media/share/home.card.json"), "utf8"));
-assert.deepEqual(card, cardFacts, "The share card shows other numbers than the data. Run `bun run stills`.");
+/* Every share card on disk was drawn from what src/shareCards.ts describes now. */
+const drawn = JSON.parse(readFileSync(join(root, "media/share/cards.json"), "utf8")) as Record<string, string>;
+for (const c of shareCards()) assert.equal(drawn[c.file], cardHash(c), `The share card ${c.file}.jpg shows other content than the data. Run \`bun run stills\`.`);
 assert.equal(pages.size, 3 + totals.packs, "Expected the home page, the pack index, the 404 page and one page per pack.");
 const search = JSON.parse(readFileSync(join(out, "pagefind/pagefind-entry.json"), "utf8")) as { languages: Record<string, { page_count: number }> };
 assert.equal(search.languages.en?.page_count, totals.packs, "The rule search should index exactly one page per pack.");
