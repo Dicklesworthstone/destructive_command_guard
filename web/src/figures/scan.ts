@@ -104,7 +104,8 @@ export function findingsHtml(findings: ScanFinding[], indexOf: (path: string) =>
       const cut = rule.indexOf(":") + 1;
       const deny = f.decision === "deny";
       return (
-        `<li><button type="button" class="sc-f${deny ? "" : " warn"}" data-file="${indexOf(path)}" data-line="${f.line}" aria-label="${esc(`${path} line ${f.line}: ${f.extracted_command}`)}">` +
+        // No aria-label: the card's own text (file, line, rule, command and reason) is its name, as a sighted reader sees it.
+        `<li><button type="button" class="sc-f${deny ? "" : " warn"}" data-file="${indexOf(path)}" data-line="${f.line}">` +
         `<span class="sc-at">${deny ? SCAN_ICON.stop : SCAN_ICON.warn}<span>${esc(baseName(path))}</span><b>:${f.line}</b></span>` +
         `<span class="sc-rule">${esc(rule.slice(0, cut))}<b>${esc(rule.slice(cut))}</b></span>` +
         `<code class="sc-cmd">${esc(f.extracted_command)}</code><span class="sc-why">${esc(gist(f.reason))}</span></button></li>`
