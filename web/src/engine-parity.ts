@@ -14,7 +14,10 @@
  *      config, no history), against a corpus of a few thousand commands from tests/: the regression corpus in every
  *      dialect, the cross-pack corpus with every pack on, the pack fixtures with their pack, the Python provenance
  *      fixtures as heredocs, and a set of quoting, wrapper, heredoc, PowerShell and cmd shapes written here. The
- *      whole JSON answer must match, not just the verdict; only timings are left out.
+ *      whole JSON answer must match, not just the verdict; only timings are left out. The engine's own `batch` and
+ *      `xray` requests have no CLI counterpart; each case is also asked through both, and their verdicts must be the
+ *      binary's `test` answer, with every xray offset inside the command and every UTF-16 span matching
+ *      `utf8SpanToUtf16` of the byte span.
  *
  * A mismatch where either side ran out of analysis budget (rule `*:incomplete-analysis`, an indeterminate verdict)
  * is timing, not logic: both are re-run, and the case counts as explained if they then agree. Anything else is a
@@ -23,6 +26,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { utf8SpanToUtf16 } from "./engine/client";
 import { EngineHost, WARMUP, type EngineRequest } from "./engine/host";
 import type { Dialect, ScanFile } from "./engine/types";
 
@@ -343,7 +347,7 @@ for (const [dialect, command] of shapes) cases.push({ source: "engine-parity.ts 
 for (const r of WARMUP) if (r.op === "test") cases.push({ source: "host.ts WARMUP", command: r.command, dialect: r.dialect as Dialect, packs: [] });
 
 interface Outcome {
-  kind: "test" | "explain" | "scan" | "packs";
+  kind: "test" | "batch" | "xray" | "explain" | "scan" | "packs";
   c: Case;
   ok: boolean;
   /** Agreed only after re-running, because one side first ran out of analysis budget. */
@@ -361,6 +365,59 @@ for (let i = 0; i < cases.length; i++) {
   if (typeof w.elapsed_us === "number") wasmTimes.push(w.elapsed_us);
   outcomes.push({ kind: "test", c, ok: same(w, nativeAnswers[i]!), wasm: w, native: nativeAnswers[i]! });
 }
+
+/* batch and xray have no CLI counterpart; their verdicts must be the binary's `test` answer. */
+/** The fields a batch answer carries, from a `test` answer, with the span converted as the page would. */
+const compact = (t: Json, command: string): Json => ({
+  decision: t.decision,
+  rule_id: t.rule_id,
+  severity: t.severity,
+  matched_span: t.matched_span,
+  span16: t.matched_span ? utf8SpanToUtf16(command, t.matched_span) : undefined,
+});
+const batchFields = (r: Json): Json => ({ decision: r.decision, rule_id: r.rule_id, severity: r.severity, matched_span: r.matched_span, span16: r.span16 });
+/** Problems with an xray answer's offsets: each range must lie inside the command, in UTF-16 code units. */
+function xrayProblems(x: Json, command: string): string[] {
+  if (typeof x.error === "string") return [x.error];
+  const len = command.length;
+  const out: string[] = [];
+  if (x.length !== len) out.push(`length ${x.length}, command.length ${len}`);
+  const ranges: Json[] = [
+    ...x.spans,
+    ...x.matched.masked,
+    ...x.segments,
+    ...x.separators,
+    ...x.embedded.items,
+    ...x.embedded.items.filter((i: Json) => i.body_start !== undefined).map((i: Json) => ({ start: i.body_start, end: i.body_end })),
+    ...x.wrappers.stripped.filter((w: Json) => w.start !== undefined),
+  ];
+  for (const r of ranges) if (!(r.start >= 0 && r.end >= r.start && r.end <= len)) out.push(`range ${JSON.stringify(r).slice(0, 100)}`);
+  const v = x.verdict;
+  if (v.matched_span && JSON.stringify(v.span16) !== JSON.stringify(utf8SpanToUtf16(command, v.matched_span))) out.push(`span16 ${v.span16}`);
+  return out;
+}
+const xrayVerdict = (x: Json, command: string): Json => {
+  const problems = xrayProblems(x, command);
+  if (problems.length) return { problems };
+  const { span16: _, ...verdict } = x.verdict;
+  return verdict;
+};
+{
+  const batch = await ask({ op: "batch", items: cases.map((c) => ({ cmd: c.command, dialect: c.dialect, packs: c.packs })) });
+  const results = (batch.results ?? []) as Json[];
+  for (let i = 0; i < cases.length; i++) {
+    const c = cases[i]!;
+    const got = results[i] ? batchFields(results[i]!) : { error: batch.error ?? "no answer" };
+    const want = compact(nativeAnswers[i]!, c.command);
+    outcomes.push({ kind: "batch", c, ok: JSON.stringify(got) === JSON.stringify(want), wasm: got, native: want });
+  }
+}
+for (let i = 0; i < cases.length; i++) {
+  const c = cases[i]!;
+  const got = xrayVerdict(await ask({ op: "xray", command: c.command, dialect: c.dialect, packs: c.packs }), c.command);
+  outcomes.push({ kind: "xray", c, ok: same(got, nativeAnswers[i]!), wasm: got, native: nativeAnswers[i]! });
+}
+
 // Explain on every recorded example, every shape, and every fifth corpus case.
 const explainCases = [
   ...Object.values<Json>(verdicts.examples).map((x) => ({ source: "verdicts.json", command: x.cmd, dialect: x.dialect, packs: x.packs }) as Case),
@@ -408,12 +465,20 @@ for (const packs of [[], ["database.postgresql", "kubernetes"]]) {
 
 // Budget-bound disagreements: ask both again, up to three times.
 for (const o of outcomes) {
-  if (o.ok || !(budgetBound(o.wasm!) || budgetBound(o.native!)) || (o.kind !== "test" && o.kind !== "explain")) continue;
+  if (o.ok || !(budgetBound(o.wasm!) || budgetBound(o.native!)) || o.kind === "scan" || o.kind === "packs") continue;
+  const { command, dialect, packs } = o.c;
   for (let attempt = 0; attempt < 3 && !o.ok; attempt++) {
-    const request = { op: o.kind, command: o.c.command, dialect: o.c.dialect, packs: o.c.packs } as EngineRequest;
-    o.wasm = await ask(request);
-    o.native = o.kind === "test" ? await nativeTest(o.c) : await nativeExplain(o.c);
-    o.ok = same(o.wasm, o.native);
+    if (o.kind === "batch") {
+      const answer = await ask({ op: "batch", items: [{ cmd: command, dialect, packs }] });
+      o.wasm = answer.results?.[0] ? batchFields(answer.results[0]) : answer;
+      o.native = compact(await nativeTest(o.c), command);
+      o.ok = JSON.stringify(o.wasm) === JSON.stringify(o.native);
+    } else {
+      const wasmAnswer = await ask({ op: o.kind, command, dialect, packs });
+      o.wasm = o.kind === "xray" ? xrayVerdict(wasmAnswer, command) : wasmAnswer;
+      o.native = o.kind === "explain" ? await nativeExplain(o.c) : await nativeTest(o.c);
+      o.ok = same(o.wasm, o.native);
+    }
     o.retried = o.ok;
   }
 }
@@ -431,7 +496,7 @@ console.log(`\n(a) Recorded data (web/data, dcg ${verdicts.dcg?.version}): ${rec
 for (const r of recorded.filter((r) => !r.ok)) console.log(`  MISMATCH ${r.what}\n    ${r.detail}`);
 
 console.log(`\n(b) Against the native binary:`);
-for (const kind of ["test", "explain", "scan", "packs"] as const) {
+for (const kind of ["test", "batch", "xray", "explain", "scan", "packs"] as const) {
   const of = outcomes.filter((o) => o.kind === kind);
   const retried = of.filter((o) => o.retried).length;
   console.log(`  ${kind}: ${of.filter((o) => o.ok).length}/${of.length} identical${retried ? ` (${retried} after a re-run: one side first ran out of analysis budget)` : ""}`);
