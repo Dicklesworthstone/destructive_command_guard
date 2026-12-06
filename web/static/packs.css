@@ -17,9 +17,39 @@
 .page-head .lede code {
   font-size: 0.85em;
 }
+
+/* ---------- The index ---------- */
+.px-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-top: 1.8rem;
+}
+.px-stats li {
+  display: grid;
+  align-content: center;
+  gap: 0.2rem;
+  min-width: 7.5rem;
+  padding: 0.75rem 1rem;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--raise);
+}
+.px-stats b {
+  font: 700 1.55rem/1.1 var(--mono);
+  letter-spacing: -0.02em;
+}
+.px-stats span {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.px-stats .px-sev {
+  flex: 1 1 20rem;
+  gap: 0.65rem;
+}
 .pk-filter.big {
   max-width: 40rem;
-  margin-top: 2rem;
+  margin-top: 1.6rem;
 }
 .cat-nav {
   display: flex;
@@ -28,20 +58,49 @@
   margin-top: 1.4rem;
 }
 .cat-nav a {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.4rem;
   padding: 0.35rem 0.75rem;
   border-radius: 999px;
   border: 1px solid var(--line-2);
   font-size: 0.84rem;
   color: var(--soft);
 }
+.cat-nav a span {
+  font: 600 0.7rem/1 var(--mono);
+  color: var(--faint);
+}
 .cat-nav a:hover {
   border-color: var(--line-3);
   color: var(--text);
 }
+.cat-nav a[hidden] {
+  display: none;
+}
+/* On a phone the categories are one row that scrolls sideways, and each card's description one line, so the packs
+   start on the first screen and the list stays quick to scan. */
+@media (max-width: 639px) {
+  .cat-nav {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    margin-inline: calc(-1 * var(--gutter));
+    padding-inline: var(--gutter);
+    mask-image: linear-gradient(90deg, transparent, #000 var(--gutter), #000 calc(100% - 2.5rem), transparent);
+  }
+  .cat-nav::-webkit-scrollbar {
+    display: none;
+  }
+  .cat-nav a {
+    flex: none;
+  }
+}
 .packs-list {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 2.5rem;
+  gap: 2.25rem;
   padding-bottom: 2rem;
 }
 .cat[hidden] {
@@ -49,21 +108,23 @@
 }
 .cat-t {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: 0.7rem;
+  gap: 0.3rem 0.8rem;
   font-size: 1.35rem;
   letter-spacing: -0.02em;
-  margin-bottom: 1rem;
+  margin-bottom: 0.9rem;
   scroll-margin-top: 6rem;
 }
 .cat-t span {
-  font: 600 0.8rem/1 var(--mono);
+  font: 600 0.78rem/1 var(--mono);
+  letter-spacing: 0;
   color: var(--faint);
 }
 .pack-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(18rem, 100%), 1fr));
-  gap: 0.75rem;
+  grid-template-columns: repeat(auto-fill, minmax(min(17.5rem, 100%), 1fr));
+  gap: 0.7rem;
 }
 .pack-cards li[hidden] {
   display: none;
@@ -73,11 +134,11 @@
   overflow-wrap: anywhere;
 }
 .pack-cards a {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.35rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
   height: 100%;
-  padding: 1.05rem 1.15rem;
+  padding: 0.95rem 1.05rem;
   border-radius: 14px;
   border: 1px solid var(--line);
   background: var(--raise);
@@ -88,6 +149,11 @@
   background: var(--panel);
   transform: translateY(-2px);
 }
+@media (prefers-reduced-motion: reduce) {
+  .pack-cards a:hover {
+    transform: none;
+  }
+}
 .pc-top {
   display: flex;
   align-items: center;
@@ -95,7 +161,7 @@
   gap: 0.6rem;
 }
 .pc-top b {
-  font-size: 1.02rem;
+  font-size: 1rem;
   font-weight: 650;
 }
 .pack-cards code,
@@ -104,20 +170,68 @@
 .pc-top b {
   overflow-wrap: anywhere;
 }
-.pack-cards code {
-  font-size: 0.76rem;
+.pack-cards .pc-id {
+  margin-top: -0.2rem;
+  font-size: 0.74rem;
   color: var(--faint);
 }
+/* Two lines of the description: the example below says the rest faster. */
 .pc-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
   color: var(--muted);
-  font-size: 0.9rem;
-  line-height: 1.55;
+  font-size: 0.86rem;
+  line-height: 1.5;
+}
+@media (max-width: 639px) {
+  .pc-desc {
+    -webkit-line-clamp: 1;
+    line-clamp: 1;
+  }
+}
+.pc-eg {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.4rem 0.55rem;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #05070a;
+}
+.pc-eg .i {
+  flex: none;
+  width: 0.9rem;
+  height: 0.9rem;
+  color: var(--deny);
+}
+.pack-cards .pc-eg code {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.75rem;
+  color: var(--soft);
+}
+.pc-foot {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  margin-top: auto;
+  padding-top: 0.25rem;
+}
+.pc-foot .sevbar {
+  flex: 1;
 }
 .pc-n {
-  margin-top: auto;
-  padding-top: 0.4rem;
-  font-size: 0.8rem;
+  font-size: 0.76rem;
   color: var(--faint);
+  white-space: nowrap;
 }
 .pc-n b {
   font-family: var(--mono);
@@ -127,7 +241,92 @@
   color: var(--muted);
 }
 
+/* ---------- Severity, as a bar and its key ---------- */
+.sevbar {
+  display: flex;
+  gap: 2px;
+  height: 0.5rem;
+  min-width: 4rem;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--panel-3);
+}
+.sevbar.wide {
+  height: 0.65rem;
+}
+.sevbar i {
+  min-width: 3px;
+}
+.sevbar .critical,
+.sev-key .critical,
+.sev-filter .critical {
+  background: var(--critical);
+}
+.sevbar .high,
+.sev-key .high,
+.sev-filter .high {
+  background: var(--high);
+}
+.sevbar .medium,
+.sev-key .medium,
+.sev-filter .medium {
+  background: var(--medium);
+}
+.sevbar .low,
+.sev-key .low,
+.sev-filter .low {
+  background: var(--low);
+}
+.sev-key {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 1rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.sev-key span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+.sev-key i,
+.sev-filter i {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 2px;
+}
+.sev-key b {
+  font: 650 0.82rem/1 var(--mono);
+  color: var(--text);
+}
+
 /* ---------- A pack ---------- */
+/* Wide screens: the pack's name and facts on the left, the live tester on the right. Phones read them in order:
+   name, tester, facts. */
+.pp-grid {
+  display: grid;
+  gap: 1.6rem;
+}
+@media (min-width: 1000px) {
+  .pp-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 35rem);
+    grid-template-rows: auto 1fr;
+    grid-template-areas:
+      "main try"
+      "side try";
+    gap: 1.6rem clamp(2rem, 4vw, 3.5rem);
+    align-items: start;
+  }
+  .pp-main {
+    grid-area: main;
+  }
+  .pp-try {
+    grid-area: try;
+  }
+  .pp-side {
+    grid-area: side;
+  }
+}
 .crumbs {
   display: flex;
   gap: 0.5rem;
@@ -161,46 +360,63 @@
   display: grid;
   gap: 0.8rem;
 }
-.pp-facts {
+.pp-side {
+  display: grid;
+  gap: 1.3rem;
+  align-content: start;
+}
+.pp-stats {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.6rem;
-  margin-top: 1.5rem;
+  align-items: flex-end;
+  gap: 1rem 1.8rem;
 }
-.pp-facts li {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  padding: 0.5rem 0.85rem;
-  border-radius: 10px;
-  border: 1px solid var(--line);
-  background: var(--raise);
-  font-size: 0.86rem;
+.pp-stats > p {
+  display: grid;
+  gap: 0.25rem;
+}
+.pp-stats > p b {
+  font: 700 2rem/1 var(--mono);
+  letter-spacing: -0.03em;
+}
+.pp-stats > p span {
+  font-size: 0.82rem;
   color: var(--muted);
 }
-.pp-facts b {
-  font: 700 1rem/1 var(--mono);
-  color: var(--text);
+.pp-sev {
+  display: grid;
+  gap: 0.55rem;
+  flex: 1 1 14rem;
+  max-width: 26rem;
+  padding-bottom: 0.15rem;
 }
 .pp-enable {
-  margin-top: 1.5rem;
   max-width: 34rem;
 }
 .pp-note {
   display: flex;
   gap: 0.5rem;
-  align-items: center;
+  align-items: flex-start;
   color: var(--soft);
   margin-bottom: 0.6rem;
 }
 .pp-note .i {
+  flex: none;
+  margin-top: 0.2rem;
   color: var(--allow);
 }
 .pp-wakes {
-  margin-top: 1rem;
-  color: var(--faint);
-  font-size: 0.9rem;
-  line-height: 1.9;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.85rem;
+}
+.pp-wakes .micro {
+  margin-right: 0.35rem;
+}
+.pp-wakes code {
+  font-size: 0.78rem;
 }
 .pp-body {
   display: grid;
@@ -208,24 +424,64 @@
   gap: 2.5rem;
   padding-top: 1rem;
 }
+.pp-sec-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem 1.5rem;
+}
+.pp-count {
+  margin-left: 0.35rem;
+  font: 600 0.95rem/1 var(--mono);
+  color: var(--faint);
+}
 .pp-sub {
-  margin: 0.4rem 0 1rem;
+  margin: 0.6rem 0 1rem;
   color: var(--muted);
   font-size: 0.93rem;
 }
-.pp-sec > h2 + .mini-verdicts {
-  margin-top: 1rem;
+.sev-filter button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  min-height: 2.2rem;
+  padding: 0 0.8rem;
+  font-size: 0.85rem;
 }
+.sev-filter b {
+  font: 600 0.8rem/1 var(--mono);
+  color: var(--faint);
+}
+.sev-filter button[aria-pressed="true"] b {
+  color: var(--text);
+}
+/* Rule cards, two across on wide screens, each edged in its severity's colour. */
 .rule-list {
   display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(27rem, 100%), 1fr));
+  align-items: start;
   gap: 0.6rem;
 }
 .rule-list > li {
-  padding: 0.95rem 1.1rem;
+  padding: 0.9rem 1.05rem 0.95rem 1.1rem;
   border-radius: 13px;
   border: 1px solid var(--line);
+  border-left: 3px solid var(--low);
   background: var(--raise);
   scroll-margin-top: 6rem;
+}
+.rule-list > li[hidden] {
+  display: none;
+}
+.rule-list > li.critical {
+  border-left-color: var(--critical);
+}
+.rule-list > li.high {
+  border-left-color: var(--high);
+}
+.rule-list > li.medium {
+  border-left-color: var(--medium);
 }
 .rule-list > li:has(.rl-name:target) {
   border-color: var(--brand);
@@ -236,6 +492,89 @@
   font-weight: inherit;
   line-height: inherit;
   scroll-margin-top: 6rem;
+}
+.rl-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.rl-head code {
+  font-size: 0.88rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.rl-reason {
+  margin-top: 0.45rem;
+  color: var(--soft);
+  font-size: 0.93rem;
+}
+.rl-eg {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.65rem;
+  margin-top: 0.65rem;
+  padding: 0.45rem 0.5rem 0.45rem 0.7rem;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: #05070a;
+}
+.rl-eg .micro {
+  color: var(--deny);
+}
+.rl-eg code {
+  flex: 1 1 12rem;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 0.8rem;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.rl-try {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-height: 2rem;
+  padding: 0 0.65rem;
+  border-radius: 7px;
+  border: 1px solid rgb(255 138 61 / 0.45);
+  background: rgb(255 138 61 / 0.08);
+  font: 600 0.78rem/1 var(--sans);
+  color: var(--brand-2);
+  transition: background 0.2s, border-color 0.2s;
+}
+.rl-try:hover {
+  border-color: rgb(255 138 61 / 0.8);
+  background: rgb(255 138 61 / 0.16);
+}
+.rl-try .i {
+  width: 0.9rem;
+  height: 0.9rem;
+}
+.rule-list details {
+  margin-top: 0.6rem;
+}
+.rule-list summary {
+  cursor: pointer;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--brand-2);
+  width: max-content;
+}
+.rl-expl {
+  margin-top: 0.6rem;
+  padding: 0.85rem 1rem;
+  border-radius: 10px;
+  background: #05070a;
+  border: 1px solid var(--line);
+  font: 0.82rem/1.65 var(--mono);
+  color: #c9d2de;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .rule-hits {
   margin-top: 1.4rem;
@@ -281,44 +620,6 @@
   background: rgb(255 192 105 / 0.18);
   color: #ffe3bd;
   box-shadow: none;
-}
-.rl-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem;
-}
-.rl-head code {
-  font-size: 0.88rem;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-.rl-reason {
-  margin-top: 0.45rem;
-  color: var(--soft);
-  font-size: 0.95rem;
-}
-.rule-list details {
-  margin-top: 0.6rem;
-}
-.rule-list summary {
-  cursor: pointer;
-  font-size: 0.85rem;
-  font-weight: 600;
-  color: var(--brand-2);
-  width: max-content;
-}
-.rl-expl {
-  margin-top: 0.6rem;
-  padding: 0.85rem 1rem;
-  border-radius: 10px;
-  background: #05070a;
-  border: 1px solid var(--line);
-  font: 0.82rem/1.65 var(--mono);
-  color: #c9d2de;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 .safe-list {
   display: flex;
@@ -376,4 +677,265 @@
 }
 .missing .lede {
   margin-top: 1.2rem;
+}
+
+/* ---------- The live tester ---------- */
+/* src/figures/packTester.ts. The home page's builder carries the same rules in home.css, which these pages do not
+   load. */
+/* One column as wide as the box: a long example must shorten with an ellipsis, not widen the tester. */
+.lt {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.8rem;
+  align-content: start;
+  min-width: 0;
+  padding: clamp(1rem, 2vw, 1.25rem);
+  border-radius: 16px;
+  border: 1px solid var(--line-2);
+  background: linear-gradient(180deg, rgb(21 27 36 / 0.94), rgb(10 13 17 / 0.97));
+  box-shadow:
+    0 24px 60px -30px rgb(0 0 0 / 0.7),
+    inset 0 1px 0 rgb(255 255 255 / 0.05);
+}
+.lt-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.3rem 1rem;
+}
+.lt-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.55rem;
+  color: var(--brand-2);
+}
+.lt-engine {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--faint);
+}
+.lt.live .lt-engine {
+  color: var(--soft);
+}
+.lt-field {
+  display: flex;
+  gap: 0.7rem;
+  align-items: flex-start;
+  padding: 0.8rem 0.95rem;
+  border-radius: 12px;
+  background: #05070a;
+  border: 1px solid var(--line-2);
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.lt-field:focus-within {
+  border-color: rgb(255 138 61 / 0.6);
+  box-shadow: 0 0 0 3px rgb(255 138 61 / 0.14);
+}
+.lt-ps1 {
+  font: 600 0.82rem/1.5rem var(--mono);
+  color: var(--brand);
+  white-space: nowrap;
+}
+/* The textarea and its twin share one grid cell; the twin, drawn underneath, carries the highlight and sets the
+   height, so the field grows with a heredoc without a script measuring it. 1rem keeps phones from zooming in. */
+.lt-edit {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.lt-mirror,
+.lt-edit textarea {
+  grid-area: 1 / 1;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font: 500 1rem/1.5 var(--mono);
+  letter-spacing: normal;
+  tab-size: 8;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.lt-mirror {
+  color: var(--text);
+  visibility: hidden;
+  pointer-events: none;
+}
+.lt-edit textarea {
+  width: 100%;
+  height: 100%;
+  resize: none;
+  overflow: hidden;
+  background: transparent;
+  color: var(--text);
+  caret-color: var(--brand);
+  outline: none;
+}
+.lt.editable .lt-mirror {
+  visibility: visible;
+}
+.lt.editable .lt-edit textarea {
+  color: transparent;
+}
+.lt.editable .lt-edit textarea::selection {
+  color: transparent;
+  background: rgb(108 180 255 / 0.35);
+}
+.lt-mirror mark {
+  color: var(--deny-soft);
+  background: rgb(255 107 107 / 0.2);
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px rgb(255 107 107 / 0.5);
+}
+/* A pack page has at most four examples, so they wrap rather than scroll. */
+.lt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+.lt-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  max-width: 100%;
+  min-height: 2.2rem;
+  padding: 0 0.75rem;
+  border-radius: 999px;
+  border: 1px solid var(--line-2);
+  background: var(--panel-2);
+  font: 500 0.76rem/1 var(--mono);
+  color: var(--soft);
+  white-space: nowrap;
+  transition: border-color 0.2s, color 0.2s, background 0.2s;
+}
+.lt-chip-t {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.lt-chip:hover {
+  border-color: var(--line-3);
+  color: var(--text);
+}
+.lt-chip[aria-pressed="true"] {
+  border-color: rgb(255 138 61 / 0.65);
+  background: rgb(255 138 61 / 0.12);
+  color: var(--text);
+}
+.lt-dot {
+  flex: none;
+  width: 0.5rem;
+  height: 0.5rem;
+  border-radius: 2px;
+  background: var(--allow);
+}
+.lt-dot.deny {
+  background: var(--deny);
+  box-shadow: 0 0 8px rgb(255 107 107 / 0.55);
+}
+/* Tall enough for a blocked verdict with its reason and proof line, so answers of different lengths do not move
+   what sits below. */
+.lt-out {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 0.55rem;
+  min-height: 10.5rem;
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--line);
+  transition: opacity 0.2s;
+}
+.lt-out.waiting {
+  opacity: 0.55;
+  transition-delay: 0.15s;
+}
+.lt-verdict {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.65rem;
+}
+.lt-verdict .verdict {
+  font-size: 0.9rem;
+  padding: 0.45rem 0.85rem 0.45rem 0.7rem;
+}
+.lt .verdict.warn {
+  color: var(--warn);
+  background: rgb(246 195 68 / 0.1);
+  box-shadow: inset 0 0 0 1px rgb(246 195 68 / 0.35);
+}
+.lt-verdict .rule {
+  font-size: 0.86rem;
+}
+.lt-none {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+.lt-reason {
+  color: var(--soft);
+  font-size: 0.93rem;
+  line-height: 1.55;
+}
+.lt-proof {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  font-size: 0.88rem;
+  color: var(--soft);
+}
+.lt-proof .i {
+  flex: none;
+  width: 1.05rem;
+  height: 1.05rem;
+  margin-top: 0.1rem;
+  color: var(--allow);
+}
+.lt-proof.still .i {
+  color: var(--deny);
+}
+.lt-proof code {
+  font-size: 0.82em;
+}
+.lt-hint {
+  display: grid;
+  justify-items: start;
+  gap: 0.55rem;
+  width: 100%;
+  padding: 0.7rem 0.85rem;
+  border-radius: 10px;
+  border: 1px dashed rgb(108 180 255 / 0.45);
+  background: rgb(108 180 255 / 0.06);
+  font-size: 0.88rem;
+  color: var(--soft);
+}
+.lt-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--faint);
+}
+.lt-meta b {
+  font: 650 0.8rem/1 var(--mono);
+  color: var(--allow);
+}
+.lt-packs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.55rem;
+  font-size: 0.78rem;
+  color: var(--faint);
+}
+.lt-packs .micro {
+  margin-right: 0.2rem;
+}
+.lt-packs code.on {
+  border-color: rgb(61 220 151 / 0.35);
+  background: rgb(61 220 151 / 0.08);
+  color: #b8f5d6;
+  font-size: 0.74rem;
 }

@@ -1,6 +1,11 @@
 /**
- * The pack index: typing filters the pack cards at once and, from two letters on, searches the text of every rule
- * through the Pagefind index the build writes. Without scripts every pack is listed.
+ * The pack pages' behaviour.
+ *
+ * The index: typing filters the pack cards at once and, from two letters on, searches the text of every rule through
+ * the Pagefind index the build writes. Without scripts every pack is listed.
+ *
+ * A pack's page: the live tester at the top (src/figures/packTester.ts, loaded only on pages that have one, and the
+ * engine only once a reader reaches for it), the severity filter over the rules, and each rule's "Try it".
  */
 interface Sub {
   title: string;
@@ -19,6 +24,9 @@ interface Pagefind {
 }
 
 document.documentElement.classList.add("js", "ready");
+const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+
+/* ---------- The index ---------- */
 const input = document.querySelector<HTMLInputElement>("[data-pack-filter]");
 const count = document.querySelector<HTMLElement>("[data-pack-count]");
 const none = document.querySelector<HTMLElement>("[data-no-match]");
@@ -34,7 +42,6 @@ const say = (rules?: number) => {
   // The rule list is capped, so it names how many are shown, not how many exist.
   count.textContent = packLine && rules ? `${packLine}. ${rules === 1 ? "One matching rule" : `${rules} matching rules`} shown below.` : packLine;
 };
-const esc = (s: string) => s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 
 let pagefind: Promise<Pagefind> | undefined;
 const load = () => {
@@ -109,4 +116,59 @@ if (input && count) {
   input.addEventListener("input", run);
   input.addEventListener("focus", () => void load(), { once: true });
   if (input.value) run();
+}
+
+/* ---------- A pack's page ---------- */
+const sevFilter = document.querySelector<HTMLElement>("[data-sev-filter]");
+if (sevFilter) {
+  const rules = [...document.querySelectorAll<HTMLElement>(".rule-list > li")];
+  sevFilter.addEventListener("click", (e) => {
+    const b = e.target instanceof Element ? e.target.closest<HTMLButtonElement>("button[data-v]") : null;
+    if (!b) return;
+    for (const o of sevFilter.querySelectorAll("button")) o.setAttribute("aria-pressed", String(o === b));
+    for (const r of rules) r.hidden = b.dataset.v !== "all" && r.dataset.sev !== b.dataset.v;
+  });
+}
+
+const testerRoot = document.querySelector<HTMLElement>("[data-tester]");
+if (testerRoot) void mountPackTester(testerRoot);
+
+interface TesterData {
+  version: string;
+  pack: string;
+  on: boolean;
+  core: boolean;
+  suggestable: string[];
+}
+async function mountPackTester(root: HTMLElement) {
+  const data = JSON.parse(root.querySelector('script[data-for="tester"]')!.textContent!) as TesterData;
+  // Loaded here rather than with the page: the index never needs it, and a pack page needs it only to run.
+  const { mountTester, noteHtml, proofHtml } = await import("../figures/packTester");
+  const name = (id: string, text = id) => `<a class="txt" href="/packs/${encodeURIComponent(id)}/">${esc(text)}</a>`;
+  const tester = mountTester(root, data.version, {
+    packs: () => [data.pack],
+    follow: async (v, ask) => {
+      if (v.decision === "deny" && v.pack_id === data.pack) {
+        if (data.on) return noteHtml(`This pack is on in every install${data.core ? "" : " by default"}.`);
+        return proofHtml("Without this pack,", await ask([]));
+      }
+      if (v.decision === "deny" && v.pack_id) return noteHtml(`Blocked by ${name(v.pack_id)}, one of the packs on by default.`);
+      if (v.decision === "allow") {
+        // Another pack may cover this tool: say which rule would stop it, and link to that pack.
+        const wide = await ask([data.pack, ...data.suggestable]);
+        if (wide.decision === "deny" && wide.pack_id && wide.pack_id !== data.pack)
+          return `<div class="lt-hint"><p>Another pack stops this one: ${name(wide.pack_id, wide.rule_id ?? wide.pack_id)}.</p></div>`;
+      }
+      return "";
+    },
+  });
+  // A rule's "Try it" puts its example in the tester and brings the tester into view.
+  document.addEventListener("click", (e) => {
+    const b = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-try]") : null;
+    if (!b) return;
+    tester.load(b.dataset.cmd!, (b.dataset.dialect as "posix" | "ps" | "cmd" | undefined) ?? "posix");
+    const box = root.getBoundingClientRect();
+    if (box.top < 0 || box.bottom > innerHeight)
+      root.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  });
 }

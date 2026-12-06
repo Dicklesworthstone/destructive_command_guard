@@ -137,7 +137,9 @@ packs.forEach((p) =>
     title: `${p.name} pack (${p.id})`,
     description: `${sentence(p.description.split("\n")[0]!)} ${p.destructive} blocking rules and ${p.safe} safe patterns in dcg’s ${p.id} pack.`,
     body: packPage(p),
-    head: `<link rel="stylesheet" href="${asset("/packs.css")}">`,
+    // The pack index's script also runs each pack's live tester. It loads the tester's code when the page runs and
+    // the engine itself (src/engine/) only when a reader reaches for the tester.
+    head: `${js}<link rel="stylesheet" href="${asset("/packs.css")}">${script("packs")}`,
   }),
 );
 emit(
