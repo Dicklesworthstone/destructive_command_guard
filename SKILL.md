@@ -217,8 +217,8 @@ dcg_install() (
     *) printf '%s\n' 'Usage: dcg_install [--easy-mode|--system]' >&2; exit 1 ;;
   esac
 
-  readonly dcg_tag='v0.18.0'
-  readonly dcg_sha256='e3d07c85e4db0c2fb29c97d92d0d711831c5724b4e4436510d45391b9c77fb12'
+  readonly dcg_tag='v0.18.1'
+  readonly dcg_sha256='055b7c97c9add6184cbd8d2e2d512ba8d9722a78f655290d59946f7275e59742'
   readonly dcg_key='RWSoYi6NXJWzaRs1mJmOwwXrZfPWcq6MXnQlNMLBYKzlIQTLwuVQG6uO'
   dcg_minisign=$(type -P minisign) || {
     printf '%s\n' 'Install minisign with your trusted OS package manager first.' >&2

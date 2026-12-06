@@ -16,7 +16,7 @@ independent maintainer channel. Do not download a replacement key beside the
 installer and assume it is trusted.
 
 Paste this function into **native Windows PowerShell**. It downloads the
-`v0.18.0` installer and signature into a fresh directory readable only by your
+`v0.18.1` installer and signature into a fresh directory readable only by your
 Windows account, verifies the pinned Minisign key and fixed installer SHA256,
 then invokes the authenticated local script. No downloaded script executes
 before both checks succeed. The binary archive must then pass its own Minisign
@@ -29,7 +29,7 @@ function Install-DcgRelease {
     param([ValidateSet('Normal', 'Easy')][string]$Mode = 'Easy')
 
     $ErrorActionPreference = 'Stop'
-    $tag = 'v0.18.0'
+    $tag = 'v0.18.1'
     $expectedHash = '1b74f3e139f040b6505aad568dc3077bd1d12a7858b1da6fa116c51d8d5cd7c5'
     $key = 'RWSoYi6NXJWzaRs1mJmOwwXrZfPWcq6MXnQlNMLBYKzlIQTLwuVQG6uO'
     $verifier = (Get-Command minisign -CommandType Application -ErrorAction Stop).Source
@@ -136,7 +136,7 @@ Minisign signature**, verified against the embedded release key (key ID
 `69B3955C8D2E62A8`). The installer independently verifies a
 **Sigstore/cosign** signature against the pinned local-release key or GitHub
 Actions OIDC identity when a patched `cosign` and trusted bundle are available;
-`v0.18.0` publishes Minisign signatures without Sigstore bundles.
+`v0.18.1` publishes Minisign signatures without Sigstore bundles.
 The retired minisign key `36B847D11BA5A0D0` is accepted only for v0.6.7. A
 missing verifier, unavailable signature, or invalid signature is fatal under
 the `-RequireMinisign` mode used above. Run the recipe as your normal user;
@@ -187,7 +187,7 @@ Use `dcg uninstall` to remove hooks with the binary already installed (see
 
 `uninstall.ps1` removes `dcg.exe`, the exact User `PATH` entry the installer
 added, dcg-owned Claude Code and Codex hooks, and dcg config/history directories.
-The `v0.18.0` release does not publish signed uninstaller assets. Do not execute
+The `v0.18.1` release does not publish signed uninstaller assets. Do not execute
 an uninstaller downloaded from a mutable branch.
 
 ## File locations on Windows
@@ -397,7 +397,7 @@ PowerShell ports of the shell E2E suites run on `windows-latest` CI (and locally
   It exercises both `powershell` and `pwsh` when available;
   `DCG_TEST_POWERSHELL` can select an additional executable. Unix runs explicitly
   omit Windows ACL/`Unblock-File` checks. On a native Windows release host, set
-  `DCG_TEST_NATIVE_WINDOWS_INSTALL=1` to also qualify the real public `v0.18.0`
+  `DCG_TEST_NATIVE_WINDOWS_INSTALL=1` to also qualify the real public `v0.18.1`
   installer in Normal mode with a scratch destination, `-NoConfigure`, and
   self-healing disabled. An explicitly requested native check fails when
   Windows or PowerShell is unavailable. Without that opt-in, published release

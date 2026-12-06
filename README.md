@@ -1095,7 +1095,7 @@ same evaluator-side budget outside a live hook.
 
 Install `minisign` through your trusted OS package manager first (for example,
 `apt install minisign` or `brew install minisign`). Then paste this function into
-**Bash**. It authenticates the `v0.18.0` installer with the project's pinned
+**Bash**. It authenticates the `v0.18.1` installer with the project's pinned
 Minisign key and checks its fixed SHA256 identity before executing any downloaded
 code. Establish the key from a trusted copy of this documentation or an
 independent maintainer channel, not from the same download as the installer.
@@ -1116,8 +1116,8 @@ dcg_install() (
     *) printf '%s\n' 'Usage: dcg_install [--easy-mode|--system]' >&2; exit 1 ;;
   esac
 
-  readonly dcg_tag='v0.18.0'
-  readonly dcg_sha256='e3d07c85e4db0c2fb29c97d92d0d711831c5724b4e4436510d45391b9c77fb12'
+  readonly dcg_tag='v0.18.1'
+  readonly dcg_sha256='055b7c97c9add6184cbd8d2e2d512ba8d9722a78f655290d59946f7275e59742'
   readonly dcg_key='RWSoYi6NXJWzaRs1mJmOwwXrZfPWcq6MXnQlNMLBYKzlIQTLwuVQG6uO'
   dcg_minisign=$(type -P minisign) || {
     printf '%s\n' 'Install minisign with your trusted OS package manager first.' >&2
@@ -1228,7 +1228,7 @@ the trusted public key documented under [Prebuilt Binaries](#prebuilt-binaries),
 as well as its SHA256 checksum. Stop on any missing asset or failed check before
 extracting, installing, or executing anything. A checksum downloaded beside the
 archive alone does not authenticate its publisher. Sigstore bundles are optional
-release assets; `v0.18.0` publishes Minisign signatures without Sigstore bundles.
+release assets; `v0.18.1` publishes Minisign signatures without Sigstore bundles.
 
 > **Note:** If you have [gum](https://github.com/charmbracelet/gum) installed, the installer will use it for fancy terminal formatting.
 
@@ -1320,7 +1320,7 @@ dcg update
 Optional flags mirror the installer scripts (examples):
 
 ```bash
-dcg update --version v0.18.0
+dcg update --version v0.18.1
 dcg update --system
 dcg update --verify
 dcg update --verify --no-configure  # binary only; preserve existing hook wiring
@@ -1408,7 +1408,7 @@ require the per-artifact SHA256 checksum.
 To remove hooks using your already installed binary, run `dcg uninstall` (see
 `dcg uninstall --help` for agent selection). For full removal, review
 `uninstall.sh` or `uninstall.ps1` in a local checkout whose provenance you trust,
-then run that local file. The `v0.18.0` release does not publish signed
+then run that local file. The `v0.18.1` release does not publish signed
 uninstaller assets; do not download an uninstaller from `main` and execute it.
 
 From your reviewed local checkout on Unix:
