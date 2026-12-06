@@ -1105,6 +1105,10 @@
   grid-template-columns: 1fr 1fr;
   gap: 0.75rem;
 }
+/* The score of the group a phone opens on, shown only before duel.ts runs (below, and see precision.ts). */
+.duel-score.phone-score {
+  display: none;
+}
 .score {
   display: grid;
   grid-template-columns: auto 1fr;
@@ -1228,6 +1232,12 @@
   /* The group duel.ts opens with on a phone, shown before it runs (see precision.ts). */
   .js .duel.phone-start .duel-table tr:not([data-group="disguised"]) {
     display: none;
+  }
+  .js .duel.phone-start .duel-score {
+    display: none;
+  }
+  .js .duel.phone-start .duel-score.phone-score {
+    display: grid;
   }
   .duel-table td {
     padding: 0;
