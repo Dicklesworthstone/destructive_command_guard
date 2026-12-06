@@ -193,7 +193,10 @@ export default function mount(root: HTMLElement) {
   };
 
   // Start the engine as soon as someone shows interest, so the first typed command answers quickly.
+  let interested = false;
   const interest = () => {
+    if (interested) return;
+    interested = true;
     void warm().then(
       (info) => {
         live = true;
@@ -205,8 +208,11 @@ export default function mount(root: HTMLElement) {
       () => (status.textContent = FAILED),
     );
   };
-  root.addEventListener("pointerenter", interest, { once: true });
+  // A mouse coming over it, a tap or focus. A touch also sends pointerenter when a finger starts a scroll on the
+  // console, and the live answer that follows would redraw the console under the moving page.
+  root.addEventListener("pointerenter", (e) => e.pointerType === "mouse" && interest());
   root.addEventListener("focusin", interest, { once: true });
+  root.addEventListener("click", interest, { once: true });
   // On a wide screen with a fast connection the engine starts on its own a moment after the page settles.
   const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
   if (matchMedia("(pointer: fine)").matches && !conn?.saveData && (!conn?.effectiveType || conn.effectiveType === "4g")) {

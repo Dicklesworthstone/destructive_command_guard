@@ -54,7 +54,8 @@ export function whenSeen(root: HTMLElement, fn: () => void) {
   };
   const seen = new IntersectionObserver((entries) => entries.some((e) => e.isIntersecting) && once(), { threshold: 0.15 });
   seen.observe(root);
-  root.addEventListener("pointerdown", once, { once: true });
+  // A tap or focus, not pointerdown, which a finger starting a scroll over the figure also sends.
+  root.addEventListener("click", once, { once: true });
   root.addEventListener("focusin", once, { once: true });
 }
 

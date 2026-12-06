@@ -164,6 +164,9 @@ export default function mount(root: HTMLElement) {
   });
   // Reaching for the list means a tick, and a question for the engine, is close.
   filter.addEventListener("focus", tester.wake, { once: true });
-  root.querySelector("[data-groups]")!.addEventListener("pointerenter", tester.wake, { once: true, passive: true });
+  // A mouse over the list, or a tap; not a finger starting a scroll, which also sends pointerenter.
+  const list = root.querySelector("[data-groups]")!;
+  list.addEventListener("pointerenter", (e) => (e as PointerEvent).pointerType === "mouse" && tester.wake(), { passive: true });
+  list.addEventListener("click", tester.wake, { once: true });
   update();
 }

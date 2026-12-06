@@ -203,7 +203,11 @@ export function mountTester(root: HTMLElement, version: string, hooks: Hooks, o:
       if (status) status.textContent = FAILED;
     });
   };
-  for (const ev of ["pointerenter", "focusin", "pointerdown"]) root.addEventListener(ev, wake, { once: true, passive: true });
+  // A mouse coming over it, a tap, or focus. Not pointerdown: a finger that starts a scroll on the tester presses it
+  // too, and waking then redrew the tester's status under the moving page.
+  root.addEventListener("pointerenter", (e) => e.pointerType === "mouse" && wake(), { passive: true });
+  root.addEventListener("focusin", wake);
+  root.addEventListener("click", wake);
   if (o.warmWhenNear && "IntersectionObserver" in window) {
     const near = new IntersectionObserver(
       (entries) => {
