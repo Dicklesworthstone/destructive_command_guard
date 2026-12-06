@@ -642,7 +642,12 @@
   border-radius: var(--radius);
   border: 1px solid var(--line-2);
   background: linear-gradient(180deg, rgb(14 18 23 / 0.9), rgb(10 13 17 / 0.95));
-  overflow: hidden;
+  /* No overflow clip: nothing inside a figure reaches its rounded corners, so a clip would draw the same pixels, and
+     it costs a flash while scrolling. Chrome gives a rounded clip around a figure's own scroll boxes (the duel table,
+     the builder list, code panels) a separate drawing surface, and paints nothing in that surface before it is on
+     screen, so each of those boxes entered with a band missing for a frame. The minimums are what the clip set. */
+  min-width: 0;
+  min-height: 0;
 }
 .fig-head {
   display: flex;
