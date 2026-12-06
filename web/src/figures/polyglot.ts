@@ -4,7 +4,7 @@
  * matched call is marked in the editor.
  */
 import { engine, utf8SpanToUtf16, warm } from "../engine/client";
-import { badge, dataFor, esc } from "./tabs";
+import { afterPause, badge, dataFor, esc, whenSeen } from "./tabs";
 
 interface Lang {
   lang: string;
@@ -23,6 +23,14 @@ export default function mount(root: HTMLElement) {
   const grammar = root.querySelector<HTMLElement>("[data-p-grammar]")!;
   const langButtons = [...root.querySelectorAll<HTMLButtonElement>('[data-seg="lang"] button')];
   const variantButtons = [...root.querySelectorAll<HTMLButtonElement>('[data-seg="variant"] button')];
+  // The verdict panel is redrawn on every keystroke, so it is not a live region; this line is, and changes only with
+  // the verdict.
+  const said = root.querySelector<HTMLElement>("[data-said]")!;
+  const say = (sentence: string) => {
+    if (said.textContent !== sentence) said.textContent = sentence;
+  };
+  // The build's verdict on the first program, shown again if the engine cannot start and the field holds that program.
+  const built = { text: input.value, html: out.innerHTML, mirror: mirror.innerHTML };
   let lang = langs[0]!;
   let variant: "bad" | "good" = "bad";
   let asked = 0;
@@ -48,8 +56,17 @@ export default function mount(root: HTMLElement) {
         v.decision === "deny"
           ? `<div class="try-verdict">${badge(true)}${v.severity ? `<span class="sev ${esc(v.severity)}">${esc(SEVERITY[v.severity] ?? v.severity)}</span>` : ""}</div><code class="rule">${esc(v.rule_id ?? "")}</code><p class="try-reason">${esc(v.reason ?? "")}</p>${time}`
           : `<div class="try-verdict">${badge(false)}</div><p class="try-reason">Parsed, and nothing in it destroys work, so it runs.</p>${time}`;
+      say(v.decision === "deny" ? `Blocked by ${v.rule_id ?? "a rule"}.` : "Allowed.");
     } catch {
-      if (n === asked) out.insertAdjacentHTML("beforeend", `<p class="try-meta">The live engine didn’t start here; this is the verdict from when the page was built.</p>`);
+      if (n !== asked) return;
+      // Never leave another program's verdict beside this one.
+      if (text === built.text) {
+        out.innerHTML = built.html;
+        mirror.innerHTML = built.mirror;
+      } else {
+        out.innerHTML = `<p class="try-reason">The live engine didn’t start in this browser, so only the first program has a verdict here.</p>`;
+        say("No verdict: the live engine didn’t start in this browser.");
+      }
     } finally {
       if (n === asked) out.classList.remove("waiting");
     }
@@ -59,7 +76,8 @@ export default function mount(root: HTMLElement) {
     const text = lang[variant];
     input.value = text;
     paint(text, null);
-    grammar.textContent = `Parsed with ${lang.grammar}`;
+    // As readWith in src/chapters/precision.ts: a grammar parses, Perl's patterns only match.
+    grammar.textContent = lang.grammar.startsWith("tree-sitter") ? `Parsed with ${lang.grammar}` : `Matched by ${lang.grammar}`;
     for (const b of langButtons) b.setAttribute("aria-pressed", String(b.dataset.v === lang.lang));
     for (const b of variantButtons) b.setAttribute("aria-pressed", String(b.dataset.v === variant));
     void judge(text);
@@ -67,7 +85,7 @@ export default function mount(root: HTMLElement) {
 
   input.readOnly = false;
   root.querySelector(".poly")!.classList.add("editable");
-  void warm().catch(() => {});
+  whenSeen(root, () => void warm().catch(() => {}));
   for (const b of langButtons)
     b.addEventListener("click", () => {
       lang = langs.find((l) => l.lang === b.dataset.v)!;
@@ -78,8 +96,9 @@ export default function mount(root: HTMLElement) {
       variant = b.dataset.v === "good" ? "good" : "bad";
       load();
     });
+  const judgeSoon = afterPause((text: string) => void judge(text));
   input.addEventListener("input", () => {
     paint(input.value, null);
-    void judge(input.value);
+    judgeSoon(input.value);
   });
 }

@@ -129,7 +129,7 @@ const hero = () => {
 <div class="hero-copy">
 <p class="pill"><span class="lamp-dot on" aria-hidden="true"></span>Open-source guard for AI coding agents<i aria-hidden="true"></i><a href="${repo}/releases/tag/${escape(release.tag)}">v${escape(release.version)}</a></p>
 <h1 class="d1" id="hero-title"><span>Stop the</span> <span>commands you</span> <span><em class="g">can’t undo.</em></span></h1>
-<p class="lede">dcg sits between your coding agent and the shell. It reads every command the way the shell will, stops the few that destroy work, like <code>git reset --hard</code>, and hands the agent a safer one. Everything else runs untouched, in under a millisecond.</p>
+<p class="lede">dcg sits between your coding agent and the shell. It reads every command the way the shell will, stops the few that destroy work, like <code>git reset --hard</code>, and hands the agent a safer one. Everything else runs untouched, after a check that typically takes a fraction of a millisecond.</p>
 <div class="cta"><a class="btn go" href="#install">Install dcg${icon("down")}</a><a class="btn" href="#try">${icon("terminal")}Try it live</a><p class="hero-agents">${icon("plug")}<span>Works with Claude Code, Codex, Gemini CLI, Copilot, Cursor and ${spell(agents.length - 5)} more agents.</span></p></div>
 </div>
 <figure class="stream" id="fig-stream" data-fig="stream" aria-labelledby="stream-cap">
@@ -153,7 +153,8 @@ const hero = () => {
 <div class="try-presets needs-js" role="group" aria-label="Examples">${PRESETS.map(([id, label]) => `<button type="button" data-preset="${id}"${id === first ? ' aria-pressed="true"' : ' aria-pressed="false"'}>${escape(label)}</button>`).join("")}</div>
 <p class="try-packs needs-js" data-packs><span class="micro">Packs</span><span class="pk base">core.git, core.filesystem, system.disk</span></p>
 </div>
-<div class="try-out" data-c-out aria-live="polite">${tryOut(answerOf(first), [])}</div>
+<div class="try-out" data-c-out>${tryOut(answerOf(first), [])}</div>
+<p class="sr-only" data-said aria-live="polite"></p>
 <script type="application/json" data-for="console">${jsonForHtml(consoleData)}</script>
 </div>
 </div>

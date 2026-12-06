@@ -86,7 +86,8 @@ function builderFigure() {
 <div class="lt-top"><p class="micro lt-title" id="pk-try-t"><span class="lamp-dot on" aria-hidden="true"></span>Try a command with your packs</p><p class="lt-engine" data-engine>dcg ${escape(release.version)} runs right here, in WebAssembly</p></div>
 <div class="lt-field"><span class="lt-ps1" aria-hidden="true" data-ps1>${PROMPT.posix}</span><div class="lt-edit"><pre class="lt-mirror" aria-hidden="true" data-mirror>${cmd(first.cmd, first.span)}\n</pre><textarea data-t-input rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="A command for dcg to judge with the packs you ticked" readonly>${escape(first.cmd)}</textarea></div></div>
 <div class="lt-chips" role="group" aria-label="Examples from the packs you ticked" data-chips>${chips}</div>
-<div class="lt-out" data-t-out aria-live="polite">${out}</div>
+<div class="lt-out" data-t-out>${out}</div>
+<p class="sr-only" data-t-said aria-live="polite"></p>
 </div>
 <div class="pk-pick-col"><label class="pk-filter">${icon("search")}<span class="sr-only">Filter packs</span><input type="search" placeholder="Filter: kubectl, terraform, redis…" data-filter autocomplete="off" spellcheck="false"></label><p class="pk-count" data-count aria-live="polite">${fmt(totals.packs)} packs</p><ul class="pk-groups" data-groups>${groups}</ul></div>
 <div class="pk-side"><div class="pk-detail" data-detail>${detailHtml(list.find((p) => p.id === START)!)}</div><p class="sr-only" data-said aria-live="polite"></p>

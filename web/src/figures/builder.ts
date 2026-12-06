@@ -5,7 +5,7 @@
 import type { Dialect, TestResult } from "../engine/client";
 import { configToml } from "../packConfig";
 import { chipHtml, mountTester, noteHtml, proofHtml, sevBarHtml } from "./packTester";
-import { dataFor, esc } from "./tabs";
+import { dataFor, esc, ticks } from "./tabs";
 
 /** A pack as the build describes it to the builder (src/chapters/packs.ts). */
 export interface BuilderPack {
@@ -34,7 +34,7 @@ const ARROW =
 
 /** The detail panel for one pack. The build renders the first one with this too. */
 export const detailHtml = (p: Pick<BuilderPack, "id" | "name" | "cat" | "desc" | "n" | "safe" | "sev">) =>
-  `<p class="pk-d-cat">${esc(p.cat)}</p><div class="pk-d-name"><h4>${esc(p.name)}</h4><code>${esc(p.id)}</code></div><p class="pk-d-desc">${esc(p.desc)}</p><div class="pk-d-stats">${sevBarHtml(p.sev)}<span class="pk-d-n"><b>${p.n}</b> rules · <b>${p.safe}</b> safe</span><a class="more" href="/packs/${encodeURIComponent(p.id)}/">All rules${ARROW}</a></div>`;
+  `<p class="pk-d-cat">${esc(p.cat)}</p><div class="pk-d-name"><h4>${esc(p.name)}</h4><code>${esc(p.id)}</code></div><p class="pk-d-desc">${ticks(p.desc)}</p><div class="pk-d-stats">${sevBarHtml(p.sev)}<span class="pk-d-n"><b>${p.n}</b> rules · <b>${p.safe}</b> safe</span><a class="more" href="/packs/${encodeURIComponent(p.id)}/">All rules${ARROW}</a></div>`;
 
 /** Chips shown at most, two per pack, newest ticks first: a row that stays easy to scan. */
 const MAX_PACKS = 6;
@@ -146,6 +146,9 @@ export default function mount(root: HTMLElement) {
         input.dispatchEvent(new Event("change", { bubbles: true }));
         fromHint = false;
       }
+      // The button goes when the verdict is redrawn. A keyboard press (detail 0) keeps its place in the tester's
+      // field; a tap there would raise a phone's keyboard.
+      if (e.detail === 0) root.querySelector<HTMLElement>("[data-t-input]")?.focus();
     }
   });
   filter.addEventListener("input", () => {

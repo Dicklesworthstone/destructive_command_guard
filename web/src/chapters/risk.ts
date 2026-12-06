@@ -129,7 +129,8 @@ function posturesFigure() {
       cells: [["dcg, before it runs", "good"], ["Runs", "good"], ["Stops with a reason and a safer command", "good"], ["Attention only when something would be destroyed", "good"], ["Yes", "good"]],
     },
   ];
-  const mark = { bad: icon("cross"), good: icon("check") };
+  // The icons are hidden from assistive technology, so the judgement is also said in words.
+  const mark = { bad: `${icon("cross")}<span class="sr-only">Drawback: </span>`, good: `${icon("check")}<span class="sr-only">Strength: </span>` };
   return figure({
     name: "postures",
     todo: "The same five questions, under each way of running an agent.",

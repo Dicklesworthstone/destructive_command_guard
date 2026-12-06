@@ -49,8 +49,11 @@ try {
   await page.locator("#fig-console[data-ready]").waitFor();
   const field = page.locator("[data-c-input]");
   await field.fill("rm -r'f' ~/src");
-  await page.locator("#fig-console .try-meta b").waitFor({ timeout: 20_000 });
-  assert((await page.locator("#fig-console [data-c-out]").innerText()).includes("core.filesystem:rm-rf-root-home"), "The engine did not block a typed rm -rf.");
+  // Typed input is judged once typing pauses, and the previous answer stays up meanwhile, so wait for this one's rule.
+  await page
+    .waitForFunction(() => document.querySelector("#fig-console [data-c-out]")!.textContent!.includes("core.filesystem:rm-rf-root-home"), null, { timeout: 20_000 })
+    .catch(() => assert.fail("The engine did not block a typed rm -rf."));
+  await page.locator("#fig-console .try-meta b").waitFor();
   assert((await page.locator("#fig-console [data-mirror] mark").innerText()).length > 0, "The console did not mark the matched text.");
   await page.locator('#fig-console [data-preset="kubectl-ns"]').click();
   await page.waitForFunction(() => document.querySelector("#fig-console [data-c-out]")!.textContent!.includes("kubernetes.kubectl:delete-namespace"));

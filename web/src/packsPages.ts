@@ -3,6 +3,7 @@ import { judge } from "./engineAtBuild";
 import { builtMeta, chipHtml, noteHtml, PROMPT, proofHtml, sevBarHtml, verdictHtml } from "./figures/packTester";
 import { anchorExamples, dialectOf, packExamples, severityCounts, suggestable } from "./packExamples";
 import { packs, release, totals, type Pack } from "./data";
+import { ticks } from "./figures/tabs";
 import { escape } from "./layout";
 import { cmd, code, copyButton, fmt, icon, jsonForHtml, SEVERITY, spell } from "./parts";
 
@@ -11,7 +12,7 @@ const paras = (s: string) =>
   s
     .trim()
     .split(/\n{2,}/)
-    .map((p) => `<p>${escape(p.replace(/\s*\n\s*/g, " "))}</p>`)
+    .map((p) => `<p>${ticks(p.replace(/\s*\n\s*/g, " "))}</p>`)
     .join("");
 
 /** A pack's rules as one bar, a segment per severity. */
@@ -66,7 +67,8 @@ function tester(p: Pack) {
 <div class="lt-top"><p class="micro lt-title" id="pp-try-t"><span class="lamp-dot on" aria-hidden="true"></span>Try it live</p><p class="lt-engine" data-engine>dcg ${escape(release.version)} runs right here, in WebAssembly</p></div>
 <div class="lt-field"><span class="lt-ps1" aria-hidden="true" data-ps1>${PROMPT[first.dialect]}</span><div class="lt-edit"><pre class="lt-mirror" aria-hidden="true" data-mirror>${cmd(first.cmd, first.span)}\n</pre><textarea data-t-input rows="1" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" aria-label="A command for dcg to judge with the ${escape(p.name)} pack on" readonly>${escape(first.cmd)}</textarea></div></div>
 ${ex.length ? `<div class="lt-chips" role="group" aria-label="Examples" data-chips>${ex.map((x) => chipHtml(x.cmd, x.decision, x.dialect, x.cmd === first.cmd)).join("")}</div>` : ""}
-<div class="lt-out" data-t-out aria-live="polite">${out}</div>
+<div class="lt-out" data-t-out>${out}</div>
+<p class="sr-only" data-t-said aria-live="polite"></p>
 <p class="lt-packs"><span class="micro">Packs on</span><code class="on">${escape(p.id)}</code><span>${p.enabled ? `and the other ${spell(defaultPacks.length - 1)} defaults` : `+ the ${spell(defaultPacks.length)} defaults`}</span></p>
 <script type="application/json" data-for="tester">${jsonForHtml(data)}</script>
 </div>`;
@@ -118,11 +120,11 @@ ${tester(p)}
 <ol class="rule-list">${rules
     .map((r) => {
       const eg = byRule.get(r.name);
-      return `<li class="rl ${r.severity}" data-sev="${r.severity}"><div class="rl-head"><h3 class="rl-name" id="${escape(anchors.get(r)!)}"><code>${escape(r.name)}</code></h3><span class="sev ${r.severity}">${SEVERITY[r.severity] ?? r.severity}</span></div><p class="rl-reason">${escape(r.reason)}</p>${
+      return `<li class="rl ${r.severity}" data-sev="${r.severity}"><div class="rl-head"><h3 class="rl-name" id="${escape(anchors.get(r)!)}"><code>${escape(r.name)}</code></h3><span class="sev ${r.severity}">${SEVERITY[r.severity] ?? r.severity}</span></div><p class="rl-reason">${ticks(r.reason)}</p>${
         eg
           ? `<p class="rl-eg"><span class="micro">Blocks</span><code>${escape(eg.cmd)}</code><button type="button" class="rl-try needs-js" data-try data-cmd="${escape(eg.cmd)}" data-dialect="${eg.dialect}">Try it${icon("right")}</button></p>`
           : ""
-      }${r.explanation ? `<details><summary>Explanation</summary><div class="rl-expl">${escape(r.explanation)}</div></details>` : ""}</li>`;
+      }${r.explanation ? `<details><summary>Explanation</summary><div class="rl-expl">${ticks(r.explanation)}</div></details>` : ""}</li>`;
     })
     .join("")}</ol></section>
 ${p.safeNames.length ? `<section class="pp-sec" aria-labelledby="pp-safe"><h2 id="pp-safe" class="d4">Safe patterns <span class="pp-count">${p.safeNames.length}</span></h2><p class="pp-sub">Checked first. A command that matches one is never blocked by this pack.</p><ul class="safe-list">${p.safeNames.map((s) => `<li><code>${escape(s)}</code></li>`).join("")}</ul></section>` : ""}

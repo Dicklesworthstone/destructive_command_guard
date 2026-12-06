@@ -1815,6 +1815,12 @@ code.xr-hit {
   font: 500 0.88rem/1 var(--mono);
   color: var(--brand-2);
 }
+/* A phone zooms the page into a field whose text is under 16px as it takes focus. */
+@media (pointer: coarse) {
+  .duel-input input {
+    font-size: 1rem;
+  }
+}
 .duel-input input:focus {
   outline: 0;
   border-color: var(--brand);
@@ -3304,6 +3310,12 @@ details.explain .panel-pre {
 .js .sc-ed {
   min-height: calc(var(--rows, 9) * 1.75em + 1.6rem);
 }
+/* A phone zooms the page into a field whose text is under 16px as it takes focus. */
+@media (pointer: coarse) {
+  .sc-ed {
+    font-size: 1rem;
+  }
+}
 .sc-mirror,
 .sc-input {
   grid-area: 1 / 1;
@@ -3706,6 +3718,14 @@ details.explain .panel-pre {
   transform-origin: left;
   transform: scaleX(var(--p));
   transition: transform 0.2s linear;
+}
+/* The run starts on its own as the figure scrolls in; with reduced motion the bars change once, at its end
+   (bench.ts), and without a transition. */
+@media (prefers-reduced-motion: reduce) {
+  .bn-bar i,
+  .bn-progress i {
+    transition: none;
+  }
 }
 /* Two lines are kept for the status whatever it says, so its changes during a run never move the page. */
 .bn-status {

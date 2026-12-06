@@ -65,6 +65,14 @@ async function batch(engine: EngineHost, id: number, items: BatchItem[], chunk: 
   let done = 0;
   let elapsed = 0;
   for (let at = 0; at < items.length || at === 0; at += chunk) {
+    // A batch in chunks runs beside the queue (see onmessage): before each chunk it lets messages that arrived meanwhile
+    // be read, then waits for every request already queued, so someone typing in the console during a 3,000-command
+    // benchmark waits for one chunk at most, not for the whole run. Each call into the engine runs to its end before
+    // anything else can, so a chunk and a queued request never overlap.
+    if (streamed) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await queue;
+    }
     const answer = await engine.call({ op: "batch", items: items.slice(at, at + chunk) });
     if (typeof answer.error === "string") throw new Error(answer.error);
     const part = answer.results as BatchResult[];
@@ -92,6 +100,17 @@ scope.onmessage = (e) => {
       await host;
       return info;
     });
+  } else if (message.request.op === "batch" && Math.max(1, message.chunk ?? message.request.items.length) < message.request.items.length) {
+    // A chunked batch does not join the queue, so it never holds up the requests behind it (see batch()).
+    const { items } = message.request;
+    const chunk = Math.max(1, message.chunk!);
+    (async () => {
+      if (!host) throw new Error("The engine was asked a question before it was started.");
+      return batch(await host, message.id, items, chunk);
+    })().then(
+      (value) => scope.postMessage({ id: message.id, value }),
+      (error: unknown) => scope.postMessage({ id: message.id, error: error instanceof Error ? error.message : String(error) }),
+    );
   } else {
     reply(async () => {
       if (!host) throw new Error("The engine was asked a question before it was started.");
