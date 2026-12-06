@@ -6,12 +6,15 @@
 //! new exemption, changes literal-path policy, or resolves the host filesystem.
 
 use super::{PatternMatch, ScriptLanguage, Severity};
+#[cfg(target_family = "wasm")]
+use crate::perf::inline_worker as thread;
 use ast_grep_core::{AstGrep, Doc, Node};
 use ast_grep_language::SupportLang;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
+#[cfg(not(target_family = "wasm"))]
 use std::thread;
 use std::time::{Duration, Instant};
 

@@ -1,5 +1,8 @@
 // Forbid unsafe code in production, but allow in tests for env var manipulation
 #![cfg_attr(not(test), forbid(unsafe_code))]
+// Some crate-private helpers serve only the native-only `cli` module, so the
+// wasm build (web/engine/) would report them unused. Native builds still do.
+#![cfg_attr(target_family = "wasm", allow(dead_code))]
 //! Destructive Command Guard (dcg) library.
 //!
 //! This library provides the core functionality for blocking destructive commands
@@ -63,6 +66,10 @@
 pub mod agent;
 pub mod allowlist;
 pub mod ast_matcher;
+// The command line, MCP server, self-update and SQLite history are native-only:
+// their dependencies cannot build for wasm32, where the website runs the rest
+// of this library as its browser engine (web/engine/).
+#[cfg(not(target_family = "wasm"))]
 pub mod cli;
 pub mod confidence;
 pub mod config;
@@ -73,10 +80,12 @@ pub mod exit_codes;
 pub mod git;
 pub mod heredoc;
 pub mod highlight;
+#[cfg(not(target_family = "wasm"))]
 pub mod history;
 pub mod hook;
 pub mod interactive;
 pub mod logging;
+#[cfg(not(target_family = "wasm"))]
 pub mod mcp;
 pub mod normalize;
 pub mod output;
@@ -93,6 +102,7 @@ pub mod stats;
 pub mod suggest;
 pub mod suggestions;
 pub mod trace;
+#[cfg(not(target_family = "wasm"))]
 pub mod update;
 
 // #442 regressions against the real ast-grep bash parser. The declaration belongs
@@ -219,6 +229,7 @@ pub use confidence::{
 };
 
 // Re-export history types for command tracking
+#[cfg(not(target_family = "wasm"))]
 pub use history::{
     AgentStat, BackupResult, CURRENT_SCHEMA_VERSION, CheckResult, CommandEntry,
     DEFAULT_DB_FILENAME, ENV_HISTORY_DB_PATH, ENV_HISTORY_DISABLED, HistoryDb, HistoryError,
@@ -253,6 +264,7 @@ pub use output::{
 };
 
 // Re-export update types for self-update version check
+#[cfg(not(target_family = "wasm"))]
 pub use update::{
     CACHE_DURATION, VersionCheckError, VersionCheckResult, check_for_update, clear_cache,
     current_version, format_check_result, format_check_result_json,

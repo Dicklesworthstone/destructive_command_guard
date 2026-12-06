@@ -6,6 +6,7 @@
 //! - Fail-closed for invalid grants (corrupt or out-of-policy lines are skipped)
 
 use chrono::{DateTime, Duration, Utc};
+#[cfg(not(target_family = "wasm"))]
 use fs2::FileExt;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,27 @@ use crate::config::resolve_config_path_value;
 use crate::logging::{
     RedactionConfig, RedactionMode, redact_command, redact_metadata, redact_reason,
 };
+
+/// wasm32-wasip1 has no advisory file locks, so fs2 cannot build there. The
+/// browser engine never opens this store, but the module must still compile;
+/// a lock that is never granted makes any attempt degrade as it does under
+/// contention, never write unlocked.
+#[cfg(target_family = "wasm")]
+trait FileExt {
+    fn lock_exclusive(&self) -> io::Result<()>;
+    fn try_lock_exclusive(&self) -> io::Result<()>;
+}
+
+#[cfg(target_family = "wasm")]
+impl FileExt for File {
+    fn lock_exclusive(&self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    fn try_lock_exclusive(&self) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
 
 /// Environment override for pending exceptions file path.
 pub const ENV_PENDING_EXCEPTIONS_PATH: &str = "DCG_PENDING_EXCEPTIONS_PATH";

@@ -15,9 +15,12 @@ pub use pattern_engine::*;
 
 use crate::heredoc::ScriptLanguage;
 use crate::packs::core::credential_files;
+#[cfg(target_family = "wasm")]
+use crate::perf::inline_worker as thread;
 use pattern_engine as engine;
 use std::ops::Deref;
 use std::sync::{LazyLock, mpsc};
+#[cfg(not(target_family = "wasm"))]
 use std::thread;
 use std::time::{Duration, Instant};
 

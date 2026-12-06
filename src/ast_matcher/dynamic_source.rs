@@ -18,8 +18,11 @@
 use super::MatchError;
 use super::source_analysis::static_interpreter_literal;
 use crate::heredoc::ScriptLanguage;
+#[cfg(target_family = "wasm")]
+use crate::perf::inline_worker as thread;
 use regex::Regex;
 use std::sync::{LazyLock, mpsc};
+#[cfg(not(target_family = "wasm"))]
 use std::thread;
 use std::time::{Duration, Instant};
 

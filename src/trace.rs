@@ -788,6 +788,7 @@ impl ExplainTrace {
             // #289: filled in by the `dcg explain` CLI path, which owns the
             // dialect the evaluation ran under. The trace itself does not
             // re-evaluate.
+            #[cfg(not(target_family = "wasm"))]
             dialect_divergence: None,
         }
     }
@@ -847,6 +848,9 @@ pub struct ExplainJsonOutput {
     /// Dialect-divergence metadata (#289): present only when the command was
     /// evaluated under the default all-dialect (`unknown`) analysis and that
     /// analysis denied it. Additive field — absent means "not checked".
+    /// The wasm build has no `cli` and never evaluates the `unknown`
+    /// dialect, so the field would always be absent there.
+    #[cfg(not(target_family = "wasm"))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dialect_divergence: Option<crate::cli::DialectDivergence>,
 }

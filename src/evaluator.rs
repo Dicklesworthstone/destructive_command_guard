@@ -1628,6 +1628,7 @@ impl EvaluationResult {
     /// `config.history_window`, then apply graduation. On any history
     /// query error, falls back to session-only graduation (fail-open) so
     /// the hot path never errors out.
+    #[cfg(not(target_family = "wasm"))] // SQLite history is native-only
     pub fn apply_graduation_with_history_db(
         &mut self,
         command: &str,
@@ -21982,7 +21983,11 @@ fn run_documentation_mask_worker<T: Send + 'static>(
     budget: std::time::Duration,
     analyze: impl FnOnce() -> Option<T> + Send + 'static,
 ) -> Option<T> {
+    #[cfg(target_family = "wasm")]
+    use crate::perf::inline_worker as thread;
     use std::sync::atomic::Ordering;
+    #[cfg(not(target_family = "wasm"))]
+    use std::thread;
     let _phase = phase(ProfilePhase::AstMatch);
     let started = std::time::Instant::now();
     if budget.is_zero()
@@ -22001,7 +22006,7 @@ fn run_documentation_mask_worker<T: Send + 'static>(
     let permit = Permit(active);
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
     let profile = crate::perf::capture_profile();
-    let _worker = std::thread::Builder::new()
+    let _worker = thread::Builder::new()
         .name("dcg-documentation-proof".into())
         .spawn(move || {
             let result = {

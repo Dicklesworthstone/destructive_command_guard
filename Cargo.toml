@@ -59,9 +59,6 @@ once_cell = "1.19"
 # Keep the scalar engine: logs and encoded-command analysis do not justify the
 # default SIMD feature, which is base64's only unsafe-code surface.
 base64 = { version = "0.23", default-features = false, features = ["std"] }
-async-trait = "0.1.89"
-rust-mcp-sdk = { version = "1.0.1", default-features = false, features = ["server", "stdio", "macros"] }
-tokio = { version = "1.52", features = ["rt-multi-thread"] }
 rayon = { version = "1.11", optional = true }
 
 # AST-based pattern matching for heredoc/inline-script content
@@ -92,21 +89,15 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sha2 = "0.11"
 hmac = "0.13"  # HMAC for optional short-code hardening (ksk.1.10)
-fs2 = "0.4"
-rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }  # Stable bundled SQLite for history telemetry
-ctrlc = "3.5.1"
 flate2 = "1.0"  # Gzip compression for history export
 
 # Update checking dependencies
-self_update = { version = "1.1.0", default-features = false, features = ["reqwest", "rustls", "github"] }
 semver = "1.0"  # Semantic version comparison for update checks
 
 # TUI/CLI visual polish dependencies (advk epic)
-ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 indicatif = "0.18"
 console = "0.16"
-inquire = "0.9"
-rand = { version = "0.10", default-features = false, features = ["std", "thread_rng"] }
+rand ={ version = "0.10", default-features = false, features = ["std", "thread_rng"] }
 # TOON output for `dcg test --format toon`. The library alone (plus serde_json
 # conversions) is all dcg needs; the CLI feature would pull clap twice.
 tru = { version = "0.3.0", default-features = false, features = ["serde"] }
@@ -115,6 +106,28 @@ tru = { version = "0.3.0", default-features = false, features = ["serde"] }
 # Markdown renderer used by dcg; the syntax feature pulls in an obsolete parser
 # stack and the regex renderer below already has a purpose-built highlighter.
 rich_rust = { version = "0.2.2", features = ["markdown"], optional = true }
+
+# Dependencies of the native command line only. The library also builds for
+# wasm32-wasip1 so the website can run this evaluator in a browser
+# (web/engine/), and these crates either cannot compile there (it has no
+# threads, sockets, terminal or file locks) or serve modules that are built
+# only natively: `cli`, `mcp`, `update` and `history`. A target table, unlike a
+# cargo feature, leaves every native build's dependency graph exactly as it was.
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+async-trait = "0.1.89"
+rust-mcp-sdk = { version = "1.0.1", default-features = false, features = ["server", "stdio", "macros"] }
+tokio = { version = "1.52", features = ["rt-multi-thread"] }
+fs2 = "0.4"
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }  # Stable bundled SQLite for history telemetry
+ctrlc = "3.5.1"
+self_update = { version = "1.1.0", default-features = false, features = ["reqwest", "rustls", "github"] }
+ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+inquire = "0.9"
+
+# The wasm build keeps the `ratatui::style::Color` that the output theme types
+# use, without the crossterm terminal backend, which cannot compile there.
+[target.'cfg(target_family = "wasm")'.dependencies]
+ratatui = { version = "0.30", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 # Safe `gethostname()` for the history `hostname` column (#514), and safe

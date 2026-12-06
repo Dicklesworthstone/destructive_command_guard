@@ -1,0 +1,7 @@
+# The evaluator recurses through nested shells, heredocs and parse trees. A
+# native dcg runs that on an 8 MiB main-thread stack; wasm32-wasip1 defaults to
+# 1 MiB, which a deeply nested command could overflow where the binary does
+# not. The stack sits below the heap (the linker's stack-first layout), so an
+# overflow traps instead of overwriting data.
+[target.wasm32-wasip1]
+rustflags = ["-C", "link-arg=-zstack-size=8388608"]

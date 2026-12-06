@@ -14921,6 +14921,11 @@ fn run_file_data_proof(
     budget: Duration,
     analyze: impl FnOnce() -> Vec<ProvenFileDataConsumer> + Send + 'static,
 ) -> Vec<ProvenFileDataConsumer> {
+    #[cfg(target_family = "wasm")]
+    use crate::perf::inline_worker as thread;
+    #[cfg(not(target_family = "wasm"))]
+    use std::thread;
+
     if started.elapsed() >= budget
         || busy
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -14930,7 +14935,7 @@ fn run_file_data_proof(
     }
     let permit = FileDataProofPermit(busy);
     let (sender, receiver) = mpsc::sync_channel(1);
-    if std::thread::Builder::new()
+    if thread::Builder::new()
         .name("dcg-file-data-proof".into())
         .spawn(move || {
             let result = if started.elapsed() < budget {

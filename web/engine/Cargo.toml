@@ -1,0 +1,38 @@
+[package]
+name = "dcg-engine"
+version = "0.0.0"
+edition = "2024"
+license-file = "../../LICENSE"
+repository = "https://github.com/Dicklesworthstone/destructive_command_guard"
+description = "The website's in-browser engine: dcg's own evaluator, compiled to a wasm32-wasip1 reactor that answers JSON requests with the JSON the dcg CLI prints. It exists to show the real code running in a browser; it is not a product surface."
+publish = false
+
+# A workspace of its own: the site's engine is not a member of the product
+# crate's build, its gates or its release, and it builds only for wasm32-wasip1.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+# The product library itself. Its default feature only adds the rich terminal
+# renderer, which needs a terminal and so cannot build for wasm; nothing that
+# decides a verdict depends on it.
+destructive_command_guard = { path = "../..", default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints.rust]
+# The exported ABI hands raw pointers across the wasm boundary; that is the
+# only unsafe code here, and every block says what it relies on.
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.release]
+# Size over speed: the module is downloaded by every visitor who reaches a
+# demo, and one evaluation is far below a frame even at this level.
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

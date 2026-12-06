@@ -567,6 +567,42 @@ impl Drop for WorkerProfileGuard {
     }
 }
 
+/// Bounded analysis workers on a target without threads.
+///
+/// wasm32-wasip1 cannot start a thread, so on the browser build every bounded
+/// AST worker would fail to spawn and report its analysis as unavailable. The
+/// modules that start those workers import this in place of `std::thread`
+/// there, and the worker body runs on the calling thread before `spawn`
+/// returns. Each caller hands the result over a buffered channel and then
+/// compares the elapsed time with its budget, so a body that finishes late is
+/// still treated as a timeout, as when a native worker misses its deadline. The
+/// one difference is that a late body runs to its end instead of being
+/// abandoned when the deadline passes.
+#[cfg(target_family = "wasm")]
+pub mod inline_worker {
+    /// Mirrors the part of `std::thread::Builder` the worker sites use.
+    pub struct Builder;
+
+    impl Builder {
+        #[must_use]
+        pub const fn new() -> Self {
+            Self
+        }
+
+        /// Thread names exist only for native diagnostics.
+        #[must_use]
+        pub fn name(self, _name: String) -> Self {
+            self
+        }
+
+        /// Run the worker body to completion on this thread.
+        pub fn spawn<F: FnOnce() + Send + 'static>(self, body: F) -> std::io::Result<()> {
+            body();
+            Ok(())
+        }
+    }
+}
+
 /// Opt-in, one-invocation hook diagnostics (`DCG_PROFILE=1`).
 ///
 /// Start after CLI dispatch. On return, emit one `DCG_PROFILE `-prefixed JSON

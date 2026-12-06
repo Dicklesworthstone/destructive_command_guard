@@ -1054,9 +1054,24 @@ pub(crate) fn system_config_dir() -> PathBuf {
 
 /// The user's home directory: `HOME` on POSIX, `USERPROFILE` on Windows,
 /// falling back to the platform lookup when the variable is unset.
+#[cfg(not(target_family = "wasm"))]
 #[must_use]
 pub fn home_dir() -> Option<PathBuf> {
     std::env::home_dir().filter(|path| !path.as_os_str().is_empty())
+}
+
+/// The user's home directory on wasm32-wasip1: `HOME`, as on POSIX.
+///
+/// std reports no home directory on WASI at all, which would switch off every
+/// rule that consults the home tree (the new-file-under-home redirect proof,
+/// moves into the home Trash). The browser engine (web/engine/) sets `HOME` to
+/// an empty directory, like the empty home its verdicts are recorded against.
+#[cfg(target_family = "wasm")]
+#[must_use]
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
 }
 
 /// A Windows AppData directory: the environment variable when set, else the
