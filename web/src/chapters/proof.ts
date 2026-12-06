@@ -95,7 +95,7 @@ function render() {
       id: "numbers",
       eyebrow: "The test suite",
       title: "Tested like it sits *in front of your work*.",
-      kicker: "Every command that once slipped through, or was stopped by mistake, comes back as a regression test, so the same mistake can’t return unnoticed.",
+      kicker: "Every new spelling and edge case dcg learns becomes a permanent regression test, so its coverage only ever grows.",
       body: numbersFigure(),
     }) +
     section({

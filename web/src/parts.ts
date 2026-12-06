@@ -53,7 +53,7 @@ export interface Chapter {
 
 export const chapterOpen = (c: Chapter) => `
 <div class="chapter" data-chapter="${c.id}" style="--chapter:${c.colour}">
-<section class="opener" aria-labelledby="${c.id}-title"><div class="wrap" id="${c.id}"><div class="reveal">
+<section class="opener" aria-labelledby="${c.id}-title"><div class="wrap" id="${c.id}"><span class="opener-num" aria-hidden="true">${c.number}</span><div class="reveal">
 <p class="kick"><span class="lamp-dot on" aria-hidden="true"></span><span class="kick-n">${c.number}</span>${escape(c.label)}</p>
 <h2 class="d2" id="${c.id}-title">${title(c.title)}</h2><p class="lede">${copy(c.thesis)}</p>
 ${c.sections.length ? `<ul class="opener-index">${c.sections.map(([id, label]) => `<li><a href="#${id}">${escape(label)}</a></li>`).join("")}</ul>` : ""}</div></div></section>`;

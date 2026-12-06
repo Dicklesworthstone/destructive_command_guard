@@ -1,7 +1,7 @@
 import { byId, incidents, replay } from "../corpus";
 import { shown, verdictOf } from "../data";
 import { escape } from "../layout";
-import { chapterClose, chapterOpen, cmd, copy, figure, icon, section, SEVERITY, verdict, type Chapter } from "../parts";
+import { chapterClose, chapterOpen, cmd, copy, figure, icon, section, SEVERITY, verdict, type Chapter, type IconName } from "../parts";
 
 const meta: Chapter = {
   id: "risk",
@@ -103,28 +103,44 @@ ${s.thought ? `<p class="t-thought"><span>Agent</span>${escape(s.thought)}</p>` 
 const firstLine = (text: string, prefix: string) => text.split("\n").find((l) => l.startsWith(prefix))?.slice(prefix.length) ?? "";
 
 function posturesFigure() {
-  const rows: [string, string, string, string][] = [
-    ["Who reads each command", "You, every time", "Nobody", "dcg, before it runs"],
-    ["`git status`", "Waits for your click", "Runs", "Runs"],
-    ["`git reset --hard`", "Looks like the 200 approvals before it", "Runs, and the work is gone", "Stops with a reason; you can approve it once"],
-    ["What it asks of you", "Attention on every command", "Nothing, until something is lost", "Attention only when something would be destroyed"],
-    ["Runs unattended", "No", "Yes", "Yes"],
+  // Each setup answers the same five questions; the bad and good answers are marked, never by colour alone.
+  type Cell = [text: string, tone?: "bad" | "good"];
+  const qs = ["Who reads each command", "`git status`", "`git reset --hard`", "What it asks of you", "Runs unattended"];
+  const cols: { name: string; sub: string; cls: string; icon: IconName; cells: Cell[] }[] = [
+    {
+      name: "Approve every command",
+      sub: "The default prompt",
+      cls: "slow",
+      icon: "eye",
+      cells: [["You, every time"], ["Waits for your click", "bad"], ["Looks like the 200 approvals before it", "bad"], ["Attention on every command", "bad"], ["No", "bad"]],
+    },
+    {
+      name: "Skip all approvals",
+      sub: "`--yolo`, `--dangerously-skip-permissions`",
+      cls: "risky",
+      icon: "warn",
+      cells: [["Nobody", "bad"], ["Runs"], ["Runs, and the work is gone", "bad"], ["Nothing, until something is lost", "bad"], ["Yes"]],
+    },
+    {
+      name: "With dcg",
+      sub: "Fast and guarded",
+      cls: "us",
+      icon: "check",
+      cells: [["dcg, before it runs", "good"], ["Runs", "good"], ["Stops with a reason and a safer command", "good"], ["Attention only when something would be destroyed", "good"], ["Yes", "good"]],
+    },
   ];
-  const mark = (s: string, col: number) => {
-    if (col === 3 && s.startsWith("Stops")) return `<span class="cell-good">${copy(s)}</span>`;
-    if (col === 2 && s.startsWith("Runs, and")) return `<span class="cell-bad">${copy(s)}</span>`;
-    return copy(s);
-  };
+  const mark = { bad: icon("cross"), good: icon("check") };
   return figure({
     name: "postures",
-    todo: "Compare where your attention goes under each setup.",
-    note: "Skipping approvals is a real setting: Claude Code’s `--dangerously-skip-permissions` and Gemini CLI’s `--yolo`, for example.",
-    body: `<div class="table-wrap"><table class="postures stack-sm"><thead><tr><th scope="col"><span class="sr-only">Question</span></th><th scope="col">Approve every command</th><th scope="col">Skip all approvals</th><th scope="col" class="us">With dcg</th></tr></thead><tbody>${rows
+    todo: "The same five questions, under each way of running an agent.",
+    body: `<div class="pcards">${cols
       .map(
-        ([q, a, b, c]) =>
-          `<tr><th scope="row">${copy(q)}</th><td data-label="Approve every command">${mark(a, 1)}</td><td data-label="Skip all approvals">${mark(b, 2)}</td><td class="us" data-label="With dcg">${mark(c, 3)}</td></tr>`,
+        (c) =>
+          `<article class="pcard ${c.cls}"><header>${icon(c.icon)}<div><h4>${escape(c.name)}</h4><p>${copy(c.sub)}</p></div></header><dl>${c.cells
+            .map(([t, tone], i) => `<div class="${tone ?? ""}"><dt>${copy(qs[i]!)}</dt><dd>${tone ? mark[tone] : ""}<span>${escape(t)}</span></dd></div>`)
+            .join("")}</dl></article>`,
       )
-      .join("")}</tbody></table></div>`,
+      .join("")}</div>`,
   });
 }
 
