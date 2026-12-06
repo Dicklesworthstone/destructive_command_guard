@@ -19,6 +19,8 @@ interface Chip {
   el: HTMLElement;
   lane: number;
   x: number;
+  /** The x its transform shows; NaN until the first write. */
+  drawn: number;
   w: number;
   state: "come" | "stop" | "drop" | "gone";
   since: number;
@@ -89,6 +91,32 @@ export default function mount(root: HTMLElement) {
   let warming = true;
   const speed = () => Math.max(70, Math.min(120, width / 6.2));
   const maxChars = () => (width < 420 ? 22 : width < 560 ? 26 : 32);
+  const spawnEvery = () => (width < 560 ? 1250 : 980);
+
+  const make = (item: Item) => {
+    const el = document.createElement("span");
+    el.className = "chip come";
+    el.innerHTML = esc(shorten(item.cmd, maxChars()));
+    el.addEventListener("click", () => inspect(item.id));
+    return el;
+  };
+  // Chips for the next items, made and measured together, in the order spawn() takes them. Only warm() fills this,
+  // and it empties it before it returns: a width read in one task can be stale in the next (a web font may land in
+  // between), while within the warm-up nothing that sizes a new chip changes.
+  let ahead: { el: HTMLElement; w: number }[] = [];
+  const measureAhead = (n: number) => {
+    const els = Array.from({ length: n }, (_, i) => make(items[(next + i) % items.length]!));
+    field.append(...els);
+    // One layout for all of them, where measuring each as it spawns would lay out the field once per chip.
+    ahead = els.map((el) => ({ el, w: el.offsetWidth }));
+    for (const el of els) el.remove();
+  };
+  /** Writes a chip's transform only when its x moved since the last write; nothing is written during the warm-up. */
+  const draw = (c: Chip) => {
+    if (warming || c.x === c.drawn) return;
+    c.drawn = c.x;
+    c.el.style.transform = `translate3d(${c.x}px,0,0)`;
+  };
 
   function spawn() {
     // The lane with the most room at its start, if any has room.
@@ -103,16 +131,14 @@ export default function mount(root: HTMLElement) {
     }
     if (best < 0 || room < 40) return;
     const item = items[next++ % items.length]!;
-    const el = document.createElement("span");
-    el.className = "chip come";
+    const made = ahead.shift();
+    const el = made?.el ?? make(item);
     el.style.setProperty("--lane", String(best));
-    el.innerHTML = esc(shorten(item.cmd, maxChars()));
     el.title = item.cmd;
-    el.addEventListener("click", () => inspect(item.id));
     field.append(el);
-    const w = el.offsetWidth;
-    const chip: Chip = { item, el, lane: best, x: -w - 8, w, state: "come", since: clock, counted: false };
-    el.style.transform = `translate3d(${chip.x}px,0,0)`;
+    const w = made?.w ?? el.offsetWidth;
+    const chip: Chip = { item, el, lane: best, x: -w - 8, drawn: NaN, w, state: "come", since: clock, counted: false };
+    draw(chip);
     chips.push(chip);
   }
 
@@ -122,7 +148,7 @@ export default function mount(root: HTMLElement) {
     last = now;
     clock += dt * 1000;
     sinceSpawn += dt * 1000;
-    if (sinceSpawn > (width < 560 ? 1250 : 980)) {
+    if (sinceSpawn > spawnEvery()) {
       spawn();
       sinceSpawn = 0;
     }
@@ -175,7 +201,9 @@ export default function mount(root: HTMLElement) {
           if (clock - c.since > DROP) c.state = "gone";
         }
         if (c.state !== "gone") limit = c.x;
-        c.el.style.transform = `translate3d(${c.x}px,0,0)`;
+        // Stopped chips, and those queued behind them, hold still for seconds: rewriting the same transform every frame
+        // would only cost a CSS parse.
+        draw(c);
       }
       arms[lane]?.classList.toggle("down", armDown);
     }
@@ -195,14 +223,23 @@ export default function mount(root: HTMLElement) {
     if (frame) cancelAnimationFrame(frame);
     frame = 0;
   };
-  /** Runs the stream ahead on a synthetic clock, so the field is busy at once. Nothing flashes meanwhile. */
+  /**
+   * Runs the stream ahead on a synthetic clock, so the field is busy at once. Nothing flashes meanwhile. All the steps
+   * run in one task, so nothing paints between them: the chips they will spawn are measured together first, and each
+   * chip's transform is written once, at the end.
+   */
   const warm = (steps: number) => {
     const wasRunning = frame !== 0;
     halt();
     warming = true;
     last = 0;
+    // A spawn takes at most one item, and the steps reach the spawn interval at most this many times (once more for
+    // the first step). Should that ever fall short, spawn() measures the chip itself.
+    measureAhead(Math.ceil((steps * 45) / spawnEvery()) + 1);
     for (let t = 0; t <= steps; t++) step(t * 45);
     warming = false;
+    ahead = [];
+    for (const c of chips) draw(c);
     last = 0;
     if (wasRunning) kick();
   };
