@@ -10,7 +10,10 @@
     "serve": "bun src/serve.ts",
     "stills": "bun src/stills.ts",
     "smoke": "bun src/smoke.ts",
-    "deploy": "bun run build && wrangler deploy"
+    "deploy": "bun run build && wrangler deploy",
+    "engine": "bun src/engine-build.ts",
+    "engine:parity": "bun src/engine-parity.ts",
+    "engine:bench": "bun src/engine-bench.ts"
   },
   "dependencies": {
     "@fontsource-variable/inter": "5.3.0",

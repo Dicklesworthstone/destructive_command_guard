@@ -26,6 +26,26 @@ function asset(file: string) {
 }
 
 /* ---------- Scripts ---------- */
+const assetPath = (output: string) => `/assets/${output.replace(/^\.?\//, "")}`;
+// The live demos run dcg's own evaluator: web/engine/pkg/dcg.wasm (`bun run engine`), driven by a worker. Both get
+// content-hashed names, and the page scripts learn them through the __DCG_ENGINE__ constant (src/engine/client.ts),
+// which is why they are built first. Nothing here loads them; a demo does, when it is first used.
+const wasmFile = join(root, "engine/pkg/dcg.wasm");
+if (!existsSync(wasmFile)) throw new Error(`${wasmFile} is missing. Build the engine with \`bun run engine\`.`);
+const wasm = readFileSync(wasmFile);
+const wasmPath = `/assets/dcg-${hash(wasm)}.wasm`;
+emit(wasmPath, wasm);
+const engineWorker = await Bun.build({
+  entrypoints: [join(root, "src/engine/worker.ts")],
+  target: "browser",
+  format: "esm",
+  minify: true,
+  naming: "engine-[hash].[ext]",
+});
+if (!engineWorker.success) throw new AggregateError(engineWorker.logs, "The engine's worker did not bundle");
+const workerOutput = engineWorker.outputs.find((o) => o.kind === "entry-point")!;
+emit(assetPath(workerOutput.path), new Uint8Array(await workerOutput.arrayBuffer()));
+
 const bundle = await Bun.build({
   entrypoints: [join(root, "src/client/home.ts"), join(root, "src/client/packs.ts")],
   target: "browser",
@@ -34,9 +54,9 @@ const bundle = await Bun.build({
   minify: true,
   naming: { entry: "[name]-[hash].[ext]", chunk: "[name]-[hash].[ext]" },
   metafile: true,
+  define: { __DCG_ENGINE__: JSON.stringify({ worker: assetPath(workerOutput.path), wasm: wasmPath }) },
 });
 if (!bundle.success) throw new AggregateError(bundle.logs, "The figures did not bundle");
-const assetPath = (output: string) => `/assets/${output.replace(/^\.?\//, "")}`;
 /** Each page script's output, by the script's name ("home", "packs"), as the bundler names it in its metafile. */
 const entry: Record<string, string> = {};
 for (const file of bundle.outputs) {

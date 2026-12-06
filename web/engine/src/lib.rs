@@ -48,9 +48,7 @@ use destructive_command_guard::packs::{
 use destructive_command_guard::scan::{
     ScanEvalContext, ScanFailOn, ScanFormat, ScanOptions, ScanRedactMode, scan_paths,
 };
-use destructive_command_guard::trace::{
-    AllowlistInfo, MatchInfo, TraceCollector, TraceDetails,
-};
+use destructive_command_guard::trace::{AllowlistInfo, MatchInfo, TraceCollector, TraceDetails};
 use destructive_command_guard::{allowlist::LayeredAllowlist, load_default_allowlists};
 use serde::{Deserialize, Serialize};
 
@@ -205,19 +203,25 @@ fn answer(request: Request, started: Instant) -> Result<String, String> {
         serde_json::to_string(&Timed { body, elapsed_us }).map_err(|e| e.to_string())
     };
     match request {
-        Request::Test { command, dialect, packs } => {
-            timed(to_value(test_command(config, &command, packs, dialect)))
-        }
-        Request::Explain { command, dialect, packs } => {
-            timed(to_value(explain_command(config, &command, packs, dialect)))
-        }
+        Request::Test {
+            command,
+            dialect,
+            packs,
+        } => timed(to_value(test_command(config, &command, packs, dialect))),
+        Request::Explain {
+            command,
+            dialect,
+            packs,
+        } => timed(to_value(explain_command(config, &command, packs, dialect))),
         Request::Scan { root, packs } => timed(scan_command(
             config,
             Path::new(root.as_deref().unwrap_or(DEFAULT_SCAN_ROOT)),
             packs,
         )),
         Request::Packs { packs } => timed(to_value(list_packs(config, packs))),
-        Request::Version => timed(to_value(VersionOutput { dcg_version: DCG_VERSION })),
+        Request::Version => timed(to_value(VersionOutput {
+            dcg_version: DCG_VERSION,
+        })),
     }
 }
 
@@ -314,7 +318,12 @@ struct AgentInfo {
     detection_method: String,
 }
 
-fn test_command(config: &Config, command: &str, packs: Vec<String>, dialect: Dialect) -> TestOutput {
+fn test_command(
+    config: &Config,
+    command: &str,
+    packs: Vec<String>,
+    dialect: Dialect,
+) -> TestOutput {
     let cli_extra_packs = packs.clone();
     let effective_config = with_packs(config, packs);
     let heredoc_settings = effective_config.heredoc_settings();
@@ -378,8 +387,11 @@ fn test_command(config: &Config, command: &str, packs: Vec<String>, dialect: Dia
         evaluate,
     );
     result.record_and_graduate(command, &effective_config.response);
-    let resolved_mode =
-        destructive_command_guard::evaluator::resolve_effective_mode(&effective_config, command, &result);
+    let resolved_mode = destructive_command_guard::evaluator::resolve_effective_mode(
+        &effective_config,
+        command,
+        &result,
+    );
     // The CLI exits after one command; here the next request must not see
     // this one's notes about configured target exemptions.
     drop(destructive_command_guard::config::take_rule_target_suppressions());
@@ -404,15 +416,24 @@ fn test_command(config: &Config, command: &str, packs: Vec<String>, dialect: Dia
     };
     match result.decision {
         EvaluationDecision::Allow => TestOutput {
-            allowlist: result.allowlist_override.as_ref().map(|info| AllowlistOverrideInfo {
-                layer: info.layer.label().to_string(),
-                reason: info.reason.clone(),
-            }),
+            allowlist: result
+                .allowlist_override
+                .as_ref()
+                .map(|info| AllowlistOverrideInfo {
+                    layer: info.layer.label().to_string(),
+                    reason: info.reason.clone(),
+                }),
             ..base("allow".to_string())
         },
         EvaluationDecision::Deny => {
-            let mode = resolved_mode.unwrap_or(DecisionMode::Deny).label().to_string();
-            let mut output = TestOutput { mode: Some(mode.clone()), ..base(mode) };
+            let mode = resolved_mode
+                .unwrap_or(DecisionMode::Deny)
+                .label()
+                .to_string();
+            let mut output = TestOutput {
+                mode: Some(mode.clone()),
+                ..base(mode)
+            };
             if let Some(info) = result.pattern_info.as_ref() {
                 output.rule_id = info
                     .pack_id
@@ -420,7 +441,11 @@ fn test_command(config: &Config, command: &str, packs: Vec<String>, dialect: Dia
                     .and_then(|p| info.pattern_name.as_ref().map(|n| format!("{p}:{n}")));
                 output.pack_id.clone_from(&info.pack_id);
                 output.pattern_name.clone_from(&info.pattern_name);
-                output.reason = Some(result.reason_with_incomplete_analysis(&info.reason).into_owned());
+                output.reason = Some(
+                    result
+                        .reason_with_incomplete_analysis(&info.reason)
+                        .into_owned(),
+                );
                 output.explanation.clone_from(&info.explanation);
                 output.source = Some(source_label(info.source).to_string());
                 output.matched_span = info.matched_span.as_ref().map(|s| (s.start, s.end));
@@ -466,7 +491,9 @@ const fn severity_label(severity: Severity) -> &'static str {
 
 /// `cli::indeterminate_stage`.
 fn indeterminate_stage(result: &EvaluationResult) -> Option<&'static str> {
-    result.incomplete_stage.filter(|_| !result.skipped_due_to_budget)
+    result
+        .incomplete_stage
+        .filter(|_| !result.skipped_due_to_budget)
 }
 
 /// `cli::indeterminate_reason`.
@@ -481,7 +508,9 @@ fn indeterminate_reason(result: &EvaluationResult) -> String {
     {
         return format!("Safety evaluation did not complete: {failure}; command was not verified");
     }
-    result.reason_with_incomplete_analysis(INDETERMINATE_REASON).into_owned()
+    result
+        .reason_with_incomplete_analysis(INDETERMINATE_REASON)
+        .into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -579,11 +608,13 @@ fn explain_command(
     }
 
     let mut trace = collector.finish(result.decision);
-    trace.set_effective_mode(destructive_command_guard::evaluator::resolve_effective_mode(
-        &effective_config,
-        command,
-        &result,
-    ));
+    trace.set_effective_mode(
+        destructive_command_guard::evaluator::resolve_effective_mode(
+            &effective_config,
+            command,
+            &result,
+        ),
+    );
     // The JSON form prints no target-exemption notes; drain them as the
     // process exit would.
     drop(destructive_command_guard::config::take_rule_target_suppressions());
@@ -595,7 +626,11 @@ fn explain_command(
 // at its default (no .dcg/hooks.toml, as in a fresh checkout).
 // ---------------------------------------------------------------------------
 
-fn scan_command(config: &Config, root: &Path, packs: Vec<String>) -> Result<serde_json::Value, String> {
+fn scan_command(
+    config: &Config,
+    root: &Path,
+    packs: Vec<String>,
+) -> Result<serde_json::Value, String> {
     let effective_config = with_packs(config, packs);
     let options = ScanOptions {
         format: ScanFormat::Json,
@@ -686,5 +721,9 @@ fn list_packs(config: &Config, packs: Vec<String>) -> PacksOutput {
     }
     let total_count = infos.len() + get_external_packs().map_or(0, ExternalPackStore::len);
     let enabled_count = pack_list.iter().filter(|p| p.enabled).count();
-    PacksOutput { packs: pack_list, enabled_count, total_count }
+    PacksOutput {
+        packs: pack_list,
+        enabled_count,
+        total_count,
+    }
 }

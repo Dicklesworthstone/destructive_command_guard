@@ -160,6 +160,9 @@ export class EngineHost {
       const said = [...this.log.slice(-5), this.wasi.takeUnfinished(2)].filter(Boolean).join("\n");
       this.restarts++;
       await this.start();
+      // A new instance is cold, and a cold analyser can miss its budget (see WARMUP). A module that crashes while
+      // warming would recurse here, so the warm-up is only retried a few times.
+      if (this.restarts <= 3) await this.warm();
       const why = e instanceof ProcExit ? e.message : `The engine crashed (${(e as Error).message})`;
       return { error: said ? `${why}:\n${said}` : why };
     } finally {

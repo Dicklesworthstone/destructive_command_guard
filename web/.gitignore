@@ -1,3 +1,6 @@
 node_modules/
 out/
 .wrangler/
+# `bun run engine` output: the cargo build and the optimized dcg.wasm (about 12 MB), rebuilt from source.
+engine/target/
+engine/pkg/
