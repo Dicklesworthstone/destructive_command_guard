@@ -40,7 +40,9 @@ fn run_dcg_with_home(
     home: &Path,
     extra_env: &[(&str, &Path)],
 ) -> Output {
-    dcg_command_with_home(args, cwd, home, extra_env).output().expect("run dcg")
+    dcg_command_with_home(args, cwd, home, extra_env)
+        .output()
+        .expect("run dcg")
 }
 
 fn dcg_command_with_home(

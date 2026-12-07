@@ -1811,7 +1811,8 @@ mod allow_once_flow_tests {
 
         fn cli_command(&self, args: &[&str]) -> Command {
             let mut command = Command::new(dcg_binary());
-            command.env_clear()
+            command
+                .env_clear()
                 .env("HOME", &self.home_dir)
                 .env("USERPROFILE", &self.home_dir)
                 .env("XDG_CONFIG_HOME", &self.xdg_config_dir)
@@ -1824,7 +1825,10 @@ mod allow_once_flow_tests {
         }
 
         fn run_cli(&self, args: &[&str]) -> std::process::Output {
-            self.cli_command(args).stdin(Stdio::null()).output().expect("run dcg cli")
+            self.cli_command(args)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run dcg cli")
         }
 
         fn review_grant(&self, args: &[&str]) -> std::process::Output {

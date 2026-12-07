@@ -678,8 +678,7 @@ Only the user should add a rule to the project allowlist, after reviewing its
 effect on future commands:
 
 ```bash
-dcg allowlist add <ruleId> --project
-# Example: dcg allowlist add core.git:reset-hard --project
+dcg allowlist add <ruleId> --project --reason "<reason for the exception>"
 ```
 
 Allowlist files (in priority order):

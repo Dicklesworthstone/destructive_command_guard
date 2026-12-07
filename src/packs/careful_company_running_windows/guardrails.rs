@@ -728,7 +728,11 @@ fn authorization_store_write_span_in_range(
                     .map_or_else(|| node.range().start, |owner| owner.range().start);
                 let words = bash_command_word_ranges(&node)
                     .into_iter()
-                    .map(|range| command.get(range.clone()).map(|raw| (raw.to_owned(), range)))
+                    .map(|range| {
+                        command
+                            .get(range.clone())
+                            .map(|raw| (raw.to_owned(), range))
+                    })
                     .collect::<Option<Vec<_>>>()?;
                 let scoped_stores = stores
                     .at_source_prefix(source.get(..source_base.checked_add(statement_start)?)?);
@@ -2227,7 +2231,11 @@ mod tests {
 
     #[test]
     fn only_grants_cross_the_agent_approval_boundary() {
-        for dialect in [ShellDialect::Posix, ShellDialect::Cmd, ShellDialect::PowerShell] {
+        for dialect in [
+            ShellDialect::Posix,
+            ShellDialect::Cmd,
+            ShellDialect::PowerShell,
+        ] {
             for command in [
                 "dcg --agent test allow-once 123456 --force --yes",
                 "dcg allow-once --agent list 123456",
@@ -2235,15 +2243,24 @@ mod tests {
                 "dcg allowlist add-command echo --reason reviewed",
                 "dcg suggest-allowlist --apply=1",
             ] {
-                assert!(agent_grant_span(command, dialect).is_some(), "{dialect:?}: {command}");
+                assert!(
+                    agent_grant_span(command, dialect).is_some(),
+                    "{dialect:?}: {command}"
+                );
             }
             for command in [
-                "dcg --agent allow-once explain foo", "dcg allowlist add --help",
-                "dcg allow-once --agent grant list", "dcg allow-once clear --all",
-                "dcg allow-once revoke 123456", "dcg allow-once --dry-run 123456",
+                "dcg --agent allow-once explain foo",
+                "dcg allowlist add --help",
+                "dcg allow-once --agent grant list",
+                "dcg allow-once clear --all",
+                "dcg allow-once revoke 123456",
+                "dcg allow-once --dry-run 123456",
                 "dcg suggest-allowlist --non-interactive",
             ] {
-                assert!(agent_grant_span(command, dialect).is_none(), "{dialect:?}: {command}");
+                assert!(
+                    agent_grant_span(command, dialect).is_none(),
+                    "{dialect:?}: {command}"
+                );
             }
         }
         for command in [
@@ -2252,7 +2269,10 @@ mod tests {
             "dcg explain 'dcg allow-once 123456'",
             "dcg allow-once 123456 > report --dry-run",
         ] {
-            assert!(agent_grant_span(command, ShellDialect::Posix).is_none(), "{command}");
+            assert!(
+                agent_grant_span(command, ShellDialect::Posix).is_none(),
+                "{command}"
+            );
         }
     }
 

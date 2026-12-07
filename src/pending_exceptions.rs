@@ -622,7 +622,9 @@ impl PendingExceptionStore {
                 "The reviewed request is no longer pending. Request a new code.",
             ));
         }
-        active.retain(|record| record != reviewed);
+        // Repeated denials of the same command in one second share a hash
+        // and are presented to the reviewer as one request.
+        active.retain(|record| record.full_hash != reviewed.full_hash);
         rewrite_records(&mut file, &active)
     }
 

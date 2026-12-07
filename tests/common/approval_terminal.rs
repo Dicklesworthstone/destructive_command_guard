@@ -122,8 +122,10 @@ pub fn run(command: &mut Command, reply: &str) -> Output {
     let mut child = pair.slave.spawn_command(launch).unwrap();
     drop(pair.slave);
 
-    let mut answer = Some(format!("{reply}\r"));
+    let answers = reply.to_owned();
     let transcript = std::thread::spawn(move || {
+        let mut answers = answers.lines();
+        let mut scanned = 0;
         let mut data = Vec::new();
         let mut buffer = [0; 4096];
         loop {
@@ -132,11 +134,22 @@ pub fn run(command: &mut Command, reply: &str) -> Output {
                 return data;
             }
             data.extend_from_slice(&buffer[..count]);
-            if data.ends_with(b"Proceed? [y/N]: ") || data.ends_with(b"Type 'FORCE' to confirm override: ") {
-                if let Some(reply) = answer.take() {
-                    input.write_all(reply.as_bytes()).unwrap();
-                    input.flush().unwrap();
-                }
+            let prompts: [&[u8]; 3] = [
+                b"Proceed? [y/N]:",
+                b"Type 'FORCE' to confirm override:",
+                b"[Q]uit:",
+            ];
+            let pending = &data[scanned..];
+            if prompts
+                .iter()
+                .any(|p| pending.windows(p.len()).any(|text| text == *p))
+            {
+                let response = answers
+                    .next()
+                    .expect("missing test response to a terminal prompt");
+                write!(input, "{response}\r").unwrap();
+                input.flush().unwrap();
+                scanned = data.len();
             }
         }
     });
@@ -163,8 +176,9 @@ pub fn run(command: &mut Command, reply: &str) -> Output {
         (dialog, redirected)
     };
     #[cfg(unix)]
-    let status =
-        <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw((code as i32) << 8);
+    let status = <ExitStatus as std::os::unix::process::ExitStatusExt>::from_raw(
+        i32::try_from(code).unwrap() << 8,
+    );
     #[cfg(windows)]
     let status = <ExitStatus as std::os::windows::process::ExitStatusExt>::from_raw(code);
     Output {

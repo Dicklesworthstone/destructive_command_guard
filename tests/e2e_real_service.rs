@@ -905,7 +905,12 @@ fn allow_once_short_code_round_trip_redeems_real_pending_exception() {
                 log.path.display()
             );
 
-            let redeem = review_grant(log, &env, env.cwd_path(), &["allow-once", &allow_code, "--yes"]);
+            let redeem = review_grant(
+                log,
+                &env,
+                env.cwd_path(),
+                &["allow-once", &allow_code, "--yes"],
+            );
             assert_eq!(
                 redeem.exit_code,
                 0,
@@ -1133,7 +1138,12 @@ fn allow_once_uses_request_cwd_instead_of_hook_process_cwd() {
             let code = output["hookSpecificOutput"]["allowOnceCode"]
                 .as_str()
                 .expect("out-of-scope denial should issue a code for request cwd");
-            let approval = review_grant(log, &env, env.cwd_path(), &["allow-once", code, "--yes", "--reusable"]);
+            let approval = review_grant(
+                log,
+                &env,
+                env.cwd_path(),
+                &["allow-once", code, "--yes", "--reusable"],
+            );
             assert_eq!(approval.exit_code, 0, "{}", approval.stderr);
             let allowed = run_dcg(log, &env, &[], Some(&request), &[]);
             assert_eq!(allowed.exit_code, 0);
@@ -1175,7 +1185,12 @@ fn allow_once_can_approve_exact_nested_cd_command_from_request_scope() {
             let code = output["hookSpecificOutput"]["allowOnceCode"]
                 .as_str()
                 .expect("blocked exact envelope should remain approvable");
-            let approval = review_grant(log, &env, env.cwd_path(), &["allow-once", code, "--yes", "--reusable"]);
+            let approval = review_grant(
+                log,
+                &env,
+                env.cwd_path(),
+                &["allow-once", code, "--yes", "--reusable"],
+            );
             assert_eq!(approval.exit_code, 0, "{}", approval.stderr);
             let allowed = run_hook(log, &env, Protocol::Claude, command, &[]);
             assert_eq!(allowed.exit_code, 0);
@@ -1224,7 +1239,8 @@ fn allow_once_redemption_rejects_unresolvable_pending_directories() {
                 malformed["cwd"] = cwd.clone();
                 fs::write(&pending_path, format!("{malformed}\n"))
                     .expect("write isolated malformed pending scope");
-                let redemption = review_grant(log, &env, env.cwd_path(), &["allow-once", code, "--yes"]);
+                let redemption =
+                    review_grant(log, &env, env.cwd_path(), &["allow-once", code, "--yes"]);
                 assert_ne!(
                     redemption.exit_code, 0,
                     "invalid pending cwd {cwd} must not be rebound to approval cwd"

@@ -25,7 +25,6 @@ use chrono::Utc;
 use common::db::TestCommand;
 use destructive_command_guard::history::{HistoryDb, Outcome};
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
@@ -136,39 +135,18 @@ database_path = "{}"
         args: &[&str],
         extra_env: &[(&str, &str)],
     ) -> std::process::Output {
-        self.suggest_command(args).envs(extra_env.iter().copied()).output().expect("failed to execute dcg")
+        self.suggest_command(args)
+            .envs(extra_env.iter().copied())
+            .output()
+            .expect("failed to execute dcg")
     }
 
-    /// Run dcg suggest-allowlist with stdin input (for interactive mode).
-    #[allow(dead_code)]
     fn run_suggest_allowlist_interactive(
         &self,
         args: &[&str],
-        stdin_input: &str,
+        answers: &str,
     ) -> std::process::Output {
-        let mut cmd = Command::new(dcg_binary());
-        cmd.env_clear()
-            .env("HOME", &self.home_dir)
-            .env("USERPROFILE", &self.home_dir)
-            .env("XDG_CONFIG_HOME", &self.xdg_config_dir)
-            .env("DCG_CONFIG", &self.config_path)
-            .env("DCG_PACKS", "core.git,core.filesystem,containers.docker")
-            .current_dir(self.temp_dir.path())
-            .arg("suggest-allowlist")
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd.spawn().expect("failed to spawn dcg");
-        {
-            let stdin = child.stdin.as_mut().expect("failed to open stdin");
-            stdin
-                .write_all(stdin_input.as_bytes())
-                .expect("failed to write stdin");
-        }
-
-        child.wait_with_output().expect("failed to wait for dcg")
+        approval_terminal::run(&mut self.suggest_command(args), answers)
     }
 
     /// Check if allowlist file exists.
@@ -1264,8 +1242,7 @@ fn apply_flag_refuses_require_confirmation_without_accept_risk() {
 fn apply_flag_writes_require_confirmation_with_accept_risk() {
     let env = TestEnv::new().with_history(&sensitive_path_fixtures());
 
-    let output =
-        env.review_suggestions(&["--apply", "1", "--accept-risk", "--min-frequency", "3"]);
+    let output = env.review_suggestions(&["--apply", "1", "--accept-risk", "--min-frequency", "3"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
