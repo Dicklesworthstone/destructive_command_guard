@@ -547,7 +547,7 @@ When a command is blocked, dcg outputs JSON to stdout:
   "hookSpecificOutput": {
     "hookEventName": "PreToolUse",
     "permissionDecision": "deny",
-    "permissionDecisionReason": "BLOCKED by dcg\n\nTip: dcg explain \"git reset --hard HEAD~5\"\n\nReason: git reset --hard destroys uncommitted changes\n\nExplanation: Rewrites history and discards uncommitted changes.\n\nRule: core.git:reset-hard\n\nIf a safer alternative reaches the same goal, use it instead. Do not reword, wrap, or split this command to get it past the guard. If no safer path reaches the goal, ask the user to approve this command.\n\nTo permit this single command once, the user can approve it with: dcg allow-once a1b2c3",
+    "permissionDecisionReason": "BLOCKED by dcg\n\nTip: dcg explain \"git reset --hard HEAD~5\"\n\nReason: git reset --hard destroys uncommitted changes\n\nExplanation: Rewrites history and discards uncommitted changes.\n\nRule: core.git:reset-hard\n\nIf a safer alternative reaches the same goal, use it instead. Do not reword, wrap, or split this command to get it past the guard. If no safer path reaches the goal, ask the user to approve this command.\n\nOnly the user may grant this approval. Ask them to review the blocked command in their own terminal with: dcg allow-once a1b2c3",
     "ruleId": "core.git:reset-hard",
     "packId": "core.git",
     "severity": "critical",
@@ -661,17 +661,21 @@ When errors are returned in JSON format, they follow this structure:
 
 ### Temporary Bypass (24-hour allow-once)
 
-When a command is blocked, the output includes an `allowOnceCode`. Use it:
+When a command is blocked, give the user the command, directory, reason,
+and `allowOnceCode`. The user reviews the pending request and confirms it
+in their own terminal:
 
 ```bash
 dcg allow-once <code>
 ```
 
-This allows the specific command for 24 hours in the current directory scope.
+The default grant allows one matching command in scope and expires after 24 hours.
+The agent can retry after the user confirms.
 
 ### Permanent Allowlist (by rule ID)
 
-Add a rule to the project allowlist:
+Only the user should add a rule to the project allowlist, after reviewing its
+effect on future commands:
 
 ```bash
 dcg allowlist add <ruleId> --project
@@ -685,7 +689,8 @@ Allowlist files (in priority order):
 
 ### Bypass Environment Variable
 
-For emergency bypass (use sparingly):
+An operator can disable protection for emergency maintenance. Agents must
+refer blocked requests to the user instead of setting this variable:
 
 ```bash
 DCG_BYPASS=1 <command>

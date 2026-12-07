@@ -3279,7 +3279,10 @@ fn publish_decisive_response(
             // emitted WITHOUT a code — the block always stands.
             let mut allow_once_info: Option<hook::AllowOnceInfo> = None;
             let remaining = ctx.deadline.remaining().unwrap_or(Duration::ZERO);
-            if let Some(allow_once_cwd) = allow_once_cwd.as_deref().filter(|_| !remaining.is_zero())
+            if info.source
+                != destructive_command_guard::evaluator::MatchSource::HumanApprovalBoundary
+                && let Some(allow_once_cwd) =
+                    allow_once_cwd.as_deref().filter(|_| !remaining.is_zero())
             {
                 let store_path = PendingExceptionStore::default_path(Some(allow_once_cwd));
                 let store = PendingExceptionStore::new(store_path);

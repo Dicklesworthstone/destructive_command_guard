@@ -1,6 +1,9 @@
 #![allow(clippy::uninlined_format_args)]
 //! Focused coverage for `dcg test` command behavior.
 
+#[path = "common/approval_terminal.rs"]
+mod approval_terminal;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -37,6 +40,15 @@ fn run_dcg_with_home(
     home: &Path,
     extra_env: &[(&str, &Path)],
 ) -> Output {
+    dcg_command_with_home(args, cwd, home, extra_env).output().expect("run dcg")
+}
+
+fn dcg_command_with_home(
+    args: &[&str],
+    cwd: Option<&Path>,
+    home: &Path,
+    extra_env: &[(&str, &Path)],
+) -> Command {
     let xdg = home.join("xdg");
     std::fs::create_dir_all(&xdg).expect("create xdg config dir");
 
@@ -58,7 +70,7 @@ fn run_dcg_with_home(
         cmd.current_dir(dir);
     }
 
-    cmd.output().expect("run dcg")
+    cmd
 }
 
 fn run_dcg_isolated_with_stdin(args: &[&str], input: &str) -> Output {
@@ -745,7 +757,7 @@ fn test_allowlist_add_defaults_to_user_and_untrusted_project_write_is_refused() 
     let home = tempfile::tempdir().expect("temp home");
     std::fs::create_dir_all(repo.path().join(".git")).expect("create .git marker");
 
-    let default_add = run_dcg_with_home(
+    let mut review = dcg_command_with_home(
         &[
             "allowlist",
             "add",
@@ -757,6 +769,7 @@ fn test_allowlist_add_defaults_to_user_and_untrusted_project_write_is_refused() 
         home.path(),
         &[],
     );
+    let default_add = approval_terminal::run(&mut review, "y");
     assert!(
         default_add.status.success(),
         "stdout: {}\nstderr: {}",
@@ -786,7 +799,7 @@ fn test_allowlist_add_defaults_to_user_and_untrusted_project_write_is_refused() 
     );
     assert_eq!(parse_json(&applied)["allowlist"]["layer"], "user");
 
-    let refused = run_dcg_with_home(
+    let mut review = dcg_command_with_home(
         &[
             "allowlist",
             "add",
@@ -799,6 +812,7 @@ fn test_allowlist_add_defaults_to_user_and_untrusted_project_write_is_refused() 
         home.path(),
         &[],
     );
+    let refused = approval_terminal::run(&mut review, "y");
     assert!(!refused.status.success());
     let refusal = format!("{}{}", stdout_text(&refused), stderr_text(&refused));
     assert!(refusal.contains("Project allowlists are inactive"));

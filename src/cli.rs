@@ -1492,7 +1492,7 @@ pub struct SuggestAllowlistCommand {
     #[arg(long)]
     pub undo: Option<u32>,
 
-    /// Apply suggestions by index (comma-separated, 1-based). Skips interactive prompts.
+    /// Review selected suggestions by index (comma-separated, 1-based) for approval.
     /// Example: --apply 1,3,5
     #[arg(long, value_delimiter = ',')]
     pub apply: Option<Vec<usize>>,
@@ -2339,7 +2339,7 @@ pub struct AllowOnceCommand {
     #[arg(value_name = "CODE")]
     pub code: Option<String>,
 
-    /// Automatically confirm (non-interactive)
+    /// Confirm management actions without a prompt. Grants always require a human.
     #[arg(long, short = 'y', global = true)]
     pub yes: bool,
 
@@ -2898,6 +2898,15 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Some(Command::Allowlist { action }) => {
+            if matches!(
+                &action,
+                AllowlistAction::Add { .. } | AllowlistAction::AddCommand { .. }
+            ) {
+                require_approval_terminal(
+                    robot_mode_enabled(cli.robot),
+                    std::io::stdout().is_terminal(),
+                )?;
+            }
             handle_allowlist_command(action, config.allowlist.auto_prune_expired)?;
         }
         Some(Command::Allow {
@@ -2908,6 +2917,10 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             temporary,
             expires,
         }) => {
+            require_approval_terminal(
+                robot_mode_enabled(cli.robot),
+                std::io::stdout().is_terminal(),
+            )?;
             // Shortcut for `allowlist add`
             let layer = resolve_layer(project, user);
 
@@ -2953,7 +2966,7 @@ pub fn run_command(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             allowlist_remove(&rule_id, layer)?;
         }
         Some(Command::AllowOnce(cmd)) => {
-            handle_allow_once_command(&config, &cmd)?;
+            handle_allow_once_command(&config, &cmd, robot_mode_enabled(cli.robot))?;
         }
         Some(Command::RebaseRecover { ttl }) => {
             handle_rebase_recover(ttl, robot_mode_enabled(cli.robot))?;
@@ -5574,6 +5587,7 @@ fn test_command(
                     |info| {
                         let source_str = match info.source {
                             MatchSource::ConfigOverride => "config_override",
+                            MatchSource::HumanApprovalBoundary => "human_approval_boundary",
                             MatchSource::LegacyPattern => "legacy_pattern",
                             MatchSource::Pack => "pack",
                             MatchSource::HeredocAst => "heredoc_ast",
@@ -5747,6 +5761,7 @@ fn test_command(
                 }
                 let source = match info.source {
                     MatchSource::ConfigOverride => "config override",
+                    MatchSource::HumanApprovalBoundary => "human_approval_boundary",
                     MatchSource::LegacyPattern => "legacy pattern",
                     MatchSource::Pack => "pack",
                     MatchSource::HeredocAst => "heredoc/inline script (AST)",
@@ -5772,6 +5787,12 @@ fn test_command(
                     DecisionMode::Log => {
                         result_line = "Result: LOG (policy allows)".to_string();
                     }
+                    DecisionMode::Deny
+                        if require_approval_terminal(
+                            robot_mode,
+                            std::io::stdout().is_terminal(),
+                        )
+                        .is_err() => {}
                     DecisionMode::Deny => {
                         // For critical/high severity, use security-aware prompt
                         // For medium/low severity, use simpler inquire-based prompt
@@ -9770,6 +9791,13 @@ fn handle_suggest_allowlist_command(
         return handle_suggest_allowlist_undo(minutes);
     }
 
+    if cmd.apply.is_some() {
+        require_approval_terminal(
+            robot_mode || cmd.non_interactive,
+            std::io::stdout().is_terminal(),
+        )?;
+    }
+
     // Parse the "since" duration
     let duration = parse_duration_string(&cmd.since)?;
     let since_time = Utc::now() - duration;
@@ -9897,10 +9925,9 @@ fn handle_suggest_allowlist_command(
         return Ok(());
     }
 
-    // --apply mode: apply specific suggestions by 1-based index, non-interactively
+    // --apply mode: review specific suggestions by 1-based index.
     if let Some(ref indices) = cmd.apply {
-        apply_suggestions_by_index(&suggestions, indices, &db, cmd.accept_risk);
-        return Ok(());
+        return apply_suggestions_by_index(&suggestions, indices, &db, cmd.accept_risk);
     }
 
     // Output based on format
@@ -9909,10 +9936,8 @@ fn handle_suggest_allowlist_command(
             output_suggestions_json(&suggestions)?;
         }
         SuggestFormat::Text => {
-            let force_non_interactive = robot_mode
-                || cmd.non_interactive
-                || std::env::var("DCG_NON_INTERACTIVE").is_ok()
-                || std::env::var("CI").is_ok();
+            let force_non_interactive = cmd.non_interactive
+                || require_approval_terminal(robot_mode, std::io::stdout().is_terminal()).is_err();
             if force_non_interactive {
                 // Non-interactive mode: no writes to database
                 output_suggestions_text(&suggestions);
@@ -10252,7 +10277,7 @@ fn output_suggestions_interactive(
     Ok(())
 }
 
-/// Apply suggestions by 1-based index without interactive prompts.
+/// Review and apply suggestions by 1-based index.
 ///
 /// `accept_risk` opts into writing suggestions whose `safety` decision is
 /// `RequireConfirmation`. Without it, those entries are skipped — interactive
@@ -10264,7 +10289,7 @@ fn apply_suggestions_by_index(
     indices: &[usize],
     db: &HistoryDb,
     accept_risk: bool,
-) {
+) -> Result<(), Box<dyn std::error::Error>> {
     let working_dir = std::env::current_dir()
         .ok()
         .map(|p| p.to_string_lossy().to_string());
@@ -10326,6 +10351,11 @@ fn apply_suggestions_by_index(
             suggestion.reason.description()
         );
 
+        println!(
+            "Add pattern {:?} to the user allowlist?",
+            cluster.proposed_pattern
+        );
+        confirm_grant(&mut std::io::stdout(), false)?;
         match allowlist_add_pattern(
             &cluster.proposed_pattern,
             &reason,
@@ -10377,6 +10407,7 @@ fn apply_suggestions_by_index(
 
     println!();
     println!("{applied} applied, {skipped} skipped");
+    Ok(())
 }
 
 /// Handle the `dcg history` command.
@@ -22844,9 +22875,56 @@ fn handle_rebase_recover(
     Ok(())
 }
 
+// A denial code identifies a pending command. Only an interactive operator
+// may turn that request into an exception. Agent detection also excludes
+// recognized agent sessions that allocate a pseudo-terminal.
+fn require_approval_terminal(
+    robot_mode: bool,
+    output_is_terminal: bool,
+) -> Result<(), &'static str> {
+    if !std::io::stdin().is_terminal()
+        || !output_is_terminal
+        || robot_mode
+        || std::env::var_os("DCG_NON_INTERACTIVE").is_some()
+        || std::env::var_os("CI").is_some()
+        // Codex injects these into tool subprocesses. Their parent may be
+        // an ordinary shell and the legacy CODEX_CLI marker may be absent.
+        || std::env::var_os("CODEX_THREAD_ID").is_some()
+        || std::env::var_os("CODEX_TOOL_CALL_ID").is_some()
+        || detect_agent_with_details().method != DetectionMethod::None
+    {
+        return Err(
+            "Granting an exception requires human confirmation. Ask the operator to review it in a separate interactive terminal.",
+        );
+    }
+    Ok(())
+}
+
+fn confirm_grant(output: &mut dyn std::io::Write, force: bool) -> std::io::Result<()> {
+    if force {
+        write!(output, "Type 'FORCE' to confirm override: ")?;
+    } else {
+        write!(output, "Proceed? [y/N]: ")?;
+    }
+    output.flush()?;
+    let mut response = String::new();
+    std::io::stdin().read_line(&mut response)?;
+    let answer = response.trim();
+    let approved = if force {
+        answer == "FORCE"
+    } else {
+        answer.eq_ignore_ascii_case("yes") || answer.eq_ignore_ascii_case("y")
+    };
+    if !approved {
+        return Err(std::io::Error::other("Aborted: no exception was granted."));
+    }
+    Ok(())
+}
+
 fn handle_allow_once_command(
     config: &Config,
     cmd: &AllowOnceCommand,
+    robot_mode: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::{self, Write};
 
@@ -22862,8 +22940,24 @@ fn handle_allow_once_command(
         return Err("Missing allow-once code. Usage: dcg allow-once <CODE>".into());
     };
 
+    // In JSON mode stdout carries only the final result. Keep the review
+    // and response on terminal streams even if stdout is redirected.
+    let mut review: Box<dyn Write> = if cmd.json {
+        Box::new(io::stderr())
+    } else {
+        Box::new(io::stdout())
+    };
+    if !cmd.dry_run {
+        let output_is_terminal = if cmd.json {
+            io::stderr().is_terminal()
+        } else {
+            io::stdout().is_terminal()
+        };
+        require_approval_terminal(robot_mode, output_is_terminal)?;
+    }
+
     let now = Utc::now();
-    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd = std::env::current_dir()?;
     let pending_path = PendingExceptionStore::default_path(Some(&cwd));
     let pending_store = PendingExceptionStore::new(pending_path);
 
@@ -22882,29 +22976,7 @@ fn handle_allow_once_command(
             "This denial came from your config blocklist; re-run with --force to override.".into(),
         );
     }
-    if cmd.json && !cmd.yes && !cmd.dry_run {
-        return Err("JSON output requires --yes or --dry-run to avoid prompts.".into());
-    }
-
-    // Confirmation needs a human, so establish that one can answer *before*
-    // printing anything that could be mistaken for a granted allowance. An
-    // agent-invoked `dcg allow-once <CODE>` inherits a closed stdin, so the
-    // prompt read hit EOF and aborted only after the confirmation block had
-    // already been printed — which read as a successful grant while the store
-    // was never written (#262).
-    let needs_prompt = !(cmd.yes || cmd.dry_run);
-    // "Allow once" means once (#378): a grant is consumed on first use unless
-    // `--reusable` asks for the old reuse-until-expiry behaviour.
     let single_use = !cmd.reusable;
-    if needs_prompt && !std::io::stdin().is_terminal() {
-        return Err(format!(
-            "Allow-once needs an interactive confirmation, but stdin is not a terminal, so the \
-             answer can never arrive. NOTHING was written and '{code}' is still pending. Re-run \
-             from a terminal, or confirm non-interactively with: dcg allow-once {code} --yes"
-        )
-        .into());
-    }
-
     let selected_cwd = std::path::Path::new(&selected.cwd);
     let (scope_kind, scope_path) = crate::pending_exceptions::resolve_allow_once_scope(selected_cwd)
     .ok_or("Cannot resolve a safe scope for the blocked command's directory; re-run the blocked command from an existing directory to obtain a new code.")?;
@@ -22920,7 +22992,27 @@ fn handle_allow_once_command(
         &config.logging.redaction,
     );
 
-    if cmd.json {
+    // Render the command that this grant will actually authorize, applying
+    // the current redaction policy to the raw bytes in both review modes.
+    let display_command = if cmd.show_raw {
+        &entry.command_raw
+    } else {
+        &entry.command_redacted
+    };
+    if !cmd.json || !cmd.dry_run {
+        writeln!(review, "Allow-once confirmation:")?;
+        writeln!(review, "  Command: {display_command:?}")?;
+        writeln!(review, "  CWD: {:?}", selected.cwd)?;
+        writeln!(review, "  Expires: {}", entry.expires_at)?;
+        writeln!(review, "  Scope: {scope_kind:?} ({scope_path_str:?})")?;
+        if single_use {
+            writeln!(review, "  Mode: single-use")?;
+        } else {
+            writeln!(review, "  Mode: reusable until expiry (--reusable)")?;
+        }
+    }
+
+    let print_json = || -> Result<(), serde_json::Error> {
         let output = serde_json::json!({
             "status": "ok",
             "code": code,
@@ -22929,61 +23021,30 @@ fn handle_allow_once_command(
             "force": entry.force_allow_config,
             "scope_kind": format!("{scope_kind:?}").to_lowercase(),
             "scope_path": scope_path_str,
-            "command": if cmd.show_raw { selected.command_raw.clone() } else { selected.command_redacted.clone() },
-            "cwd": selected.cwd.clone(),
+            "command": display_command,
+            "cwd": selected.cwd,
             "expires_at": entry.expires_at,
         });
         println!("{}", serde_json::to_string_pretty(&output)?);
-        if cmd.dry_run {
-            return Ok(());
-        }
-    } else {
-        let display_command = if cmd.show_raw {
-            selected.command_raw.as_str()
-        } else {
-            selected.command_redacted.as_str()
-        };
-        println!("Allow-once confirmation:");
-        println!("  Command: {display_command}");
-        println!("  CWD: {}", selected.cwd);
-        println!("  Expires: {}", entry.expires_at);
-        println!("  Scope: {scope_kind:?} ({scope_path_str})");
-        if single_use {
-            println!("  Mode: single-use");
-        } else {
-            println!("  Mode: reusable until expiry (--reusable)");
-        }
+        Ok(())
+    };
 
-        if needs_prompt {
-            if cmd.force && is_config_block {
-                print!("Type 'FORCE' to confirm override: ");
-                io::stdout().flush()?;
-                let mut response = String::new();
-                io::stdin().read_line(&mut response)?;
-                if response.trim() != "FORCE" {
-                    return Err("Aborted: no allow-once entry was written.".into());
-                }
-            } else {
-                print!("Proceed? [y/N]: ");
-                io::stdout().flush()?;
-                let mut response = String::new();
-                io::stdin().read_line(&mut response)?;
-                let response = response.trim().to_lowercase();
-                if response != "y" && response != "yes" {
-                    return Err("Aborted: no allow-once entry was written.".into());
-                }
-            }
-        }
-
-        if cmd.dry_run {
+    if cmd.dry_run {
+        if cmd.json {
+            print_json()?;
+        } else {
             println!("Dry-run: no allow-once entry written.");
-            return Ok(());
         }
+        return Ok(());
     }
 
+    confirm_grant(&mut review, entry.force_allow_config)?;
     let allow_once_path = AllowOnceStore::default_path(Some(selected_cwd));
     let allow_once_store = AllowOnceStore::new(allow_once_path.clone());
-    let _maintenance = allow_once_store.add_entry(&entry, now)?;
+    // Spend the reviewed request before publishing. If publication fails,
+    // the operator can review a fresh code without risking a second grant.
+    pending_store.claim_reviewed(selected)?;
+    let _maintenance = allow_once_store.add_entry(&entry, Utc::now())?;
 
     // Redeeming a code is the step that lifts a block — including a `--force`
     // over an explicit config block — so it is the one most worth auditing.
@@ -22996,13 +23057,9 @@ fn handle_allow_once_command(
         );
     }
 
-    // Remove the pending exception so it doesn't show up in lists anymore.
-    // This is best-effort (if it fails, the allowed command still works).
-    if let Err(e) = pending_store.remove_by_full_hash(&selected.full_hash, now) {
-        eprintln!("Warning: Failed to remove pending exception: {e}");
-    }
-
-    if !cmd.json {
+    if cmd.json {
+        print_json()?;
+    } else {
         println!("✓ Allow-once entry created");
         println!("  File: {}", allow_once_path.display());
     }
@@ -23476,6 +23533,24 @@ fn pack_id_is_known(pack_id: &str) -> bool {
     external.pack_ids().any(|id| id == pack_id)
 }
 
+fn confirm_allowlist_entry(
+    path: &std::path::Path,
+    entry: &toml_edit::Table,
+) -> std::io::Result<()> {
+    println!("Add this exception to {path:?}?");
+    if !entry.contains_key("paths") {
+        println!("  Path scope: all directories covered by this allowlist");
+    }
+    if !entry.contains_key("expires_at") {
+        println!("  Expires: never");
+    }
+    for (key, value) in entry.iter() {
+        // Keep fields on separate lines while escaping controls in untrusted values.
+        println!("  {key} = {}", value.to_string().escape_debug());
+    }
+    confirm_grant(&mut std::io::stdout(), false)
+}
+
 /// Add a rule to the allowlist with optional path scoping.
 fn allowlist_add_rule_with_paths(
     rule_id: &str,
@@ -23521,6 +23596,13 @@ fn allowlist_add_rule_with_paths(
     }
 
     let path = allowlist_path_for_layer(layer);
+    // Build entry
+    let entry = if paths.is_empty() {
+        build_rule_entry(&parsed_rule, reason, expires, conditions)
+    } else {
+        build_rule_entry_with_paths(&parsed_rule, reason, expires, conditions, paths)
+    };
+    confirm_allowlist_entry(&path, &entry)?;
     let mut doc = load_or_create_allowlist_doc(&path)?;
 
     // Check for duplicate
@@ -23534,12 +23616,6 @@ fn allowlist_add_rule_with_paths(
         return Ok(());
     }
 
-    // Build entry
-    let entry = if paths.is_empty() {
-        build_rule_entry(&parsed_rule, reason, expires, conditions)
-    } else {
-        build_rule_entry_with_paths(&parsed_rule, reason, expires, conditions, paths)
-    };
     append_entry(&mut doc, entry);
 
     // Write back
@@ -23614,6 +23690,13 @@ fn allowlist_add_command_with_paths(
     }
 
     let path = allowlist_path_for_layer(layer);
+    // Build entry
+    let entry = if paths.is_empty() {
+        build_command_entry(command, reason, expires)
+    } else {
+        build_command_entry_with_paths(command, reason, expires, paths)
+    };
+    confirm_allowlist_entry(&path, &entry)?;
     let mut doc = load_or_create_allowlist_doc(&path)?;
 
     // Check for duplicate
@@ -23626,12 +23709,6 @@ fn allowlist_add_command_with_paths(
         return Ok(());
     }
 
-    // Build entry
-    let entry = if paths.is_empty() {
-        build_command_entry(command, reason, expires)
-    } else {
-        build_command_entry_with_paths(command, reason, expires, paths)
-    };
     append_entry(&mut doc, entry);
 
     // Write back

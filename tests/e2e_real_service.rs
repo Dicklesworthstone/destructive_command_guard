@@ -12,6 +12,9 @@
     clippy::uninlined_format_args
 )]
 
+#[path = "common/approval_terminal.rs"]
+mod approval_terminal;
+
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -277,6 +280,22 @@ fn run_dcg_at(
     stdin: Option<&str>,
     extra_env: &[(&str, &str)],
 ) -> DcgRun {
+    run_dcg_process(log, env, cwd, args, stdin, extra_env, false)
+}
+
+fn review_grant(log: &TestLog, env: &RealServiceEnv, cwd: &Path, args: &[&str]) -> DcgRun {
+    run_dcg_process(log, env, cwd, args, None, &[], true)
+}
+
+fn run_dcg_process(
+    log: &TestLog,
+    env: &RealServiceEnv,
+    cwd: &Path,
+    args: &[&str],
+    stdin: Option<&str>,
+    extra_env: &[(&str, &str)],
+    in_terminal: bool,
+) -> DcgRun {
     let binary = dcg_binary();
     let system_path = std::env::var("PATH").unwrap_or_default();
 
@@ -324,31 +343,35 @@ fn run_dcg_at(
         cmd.env(key, value);
     }
 
-    let mut child = cmd.spawn().unwrap_or_else(|error| {
-        panic!(
-            "failed to spawn dcg binary at {}: {error}",
-            binary.display()
-        )
-    });
+    let output = if in_terminal {
+        approval_terminal::run(&mut cmd, "y")
+    } else {
+        let mut child = cmd.spawn().unwrap_or_else(|error| {
+            panic!(
+                "failed to spawn dcg binary at {}: {error}",
+                binary.display()
+            )
+        });
 
-    if let Some(input) = stdin {
-        let written = child
-            .stdin
-            .as_mut()
-            .expect("child stdin should be piped")
-            .write_all(input.as_bytes());
-        // A bypassed hook exits without reading its input, so the write can
-        // lose the race with that exit; the run's output is what is judged.
-        if let Err(error) = written {
-            assert_eq!(
-                error.kind(),
-                std::io::ErrorKind::BrokenPipe,
-                "failed to write hook JSON to stdin: {error}"
-            );
+        if let Some(input) = stdin {
+            let written = child
+                .stdin
+                .as_mut()
+                .expect("child stdin should be piped")
+                .write_all(input.as_bytes());
+            // A bypassed hook exits without reading its input, so the write can
+            // lose the race with that exit; the run's output is what is judged.
+            if let Err(error) = written {
+                assert_eq!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe,
+                    "failed to write hook JSON to stdin: {error}"
+                );
+            }
         }
-    }
 
-    let output = child.wait_with_output().expect("failed to wait for dcg");
+        child.wait_with_output().expect("failed to wait for dcg")
+    };
     let run = DcgRun {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -603,7 +626,7 @@ fn grant_allow_once(log: &TestLog, env: &RealServiceEnv, cwd: &Path, reusable: b
     if reusable {
         args.push("--reusable");
     }
-    let approved = run_dcg_at(log, env, cwd, &args, None, &[]);
+    let approved = review_grant(log, env, cwd, &args);
     assert_eq!(
         approved.exit_code, 0,
         "real pending-code redemption failed: {}\n{}",
@@ -882,7 +905,7 @@ fn allow_once_short_code_round_trip_redeems_real_pending_exception() {
                 log.path.display()
             );
 
-            let redeem = run_dcg(log, &env, &["allow-once", &allow_code, "--yes"], None, &[]);
+            let redeem = review_grant(log, &env, env.cwd_path(), &["allow-once", &allow_code, "--yes"]);
             assert_eq!(
                 redeem.exit_code,
                 0,
@@ -1110,13 +1133,7 @@ fn allow_once_uses_request_cwd_instead_of_hook_process_cwd() {
             let code = output["hookSpecificOutput"]["allowOnceCode"]
                 .as_str()
                 .expect("out-of-scope denial should issue a code for request cwd");
-            let approval = run_dcg(
-                log,
-                &env,
-                &["allow-once", code, "--yes", "--reusable"],
-                None,
-                &[],
-            );
+            let approval = review_grant(log, &env, env.cwd_path(), &["allow-once", code, "--yes", "--reusable"]);
             assert_eq!(approval.exit_code, 0, "{}", approval.stderr);
             let allowed = run_dcg(log, &env, &[], Some(&request), &[]);
             assert_eq!(allowed.exit_code, 0);
@@ -1158,13 +1175,7 @@ fn allow_once_can_approve_exact_nested_cd_command_from_request_scope() {
             let code = output["hookSpecificOutput"]["allowOnceCode"]
                 .as_str()
                 .expect("blocked exact envelope should remain approvable");
-            let approval = run_dcg(
-                log,
-                &env,
-                &["allow-once", code, "--yes", "--reusable"],
-                None,
-                &[],
-            );
+            let approval = review_grant(log, &env, env.cwd_path(), &["allow-once", code, "--yes", "--reusable"]);
             assert_eq!(approval.exit_code, 0, "{}", approval.stderr);
             let allowed = run_hook(log, &env, Protocol::Claude, command, &[]);
             assert_eq!(allowed.exit_code, 0);
@@ -1213,7 +1224,7 @@ fn allow_once_redemption_rejects_unresolvable_pending_directories() {
                 malformed["cwd"] = cwd.clone();
                 fs::write(&pending_path, format!("{malformed}\n"))
                     .expect("write isolated malformed pending scope");
-                let redemption = run_dcg(log, &env, &["allow-once", code, "--yes"], None, &[]);
+                let redemption = review_grant(log, &env, env.cwd_path(), &["allow-once", code, "--yes"]);
                 assert_ne!(
                     redemption.exit_code, 0,
                     "invalid pending cwd {cwd} must not be rebound to approval cwd"
@@ -1232,7 +1243,7 @@ fn allow_once_redemption_rejects_unresolvable_pending_directories() {
 
             fs::write(&pending_path, format!("{original}\n"))
                 .expect("restore the valid issued pending record");
-            let valid = run_dcg(log, &env, &["allow-once", code, "--yes"], None, &[]);
+            let valid = review_grant(log, &env, env.cwd_path(), &["allow-once", code, "--yes"]);
             assert_eq!(
                 valid.exit_code, 0,
                 "valid original pending record: {}",

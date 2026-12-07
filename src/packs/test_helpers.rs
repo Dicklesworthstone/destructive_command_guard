@@ -853,6 +853,7 @@ impl EvalSnapshot {
                         MatchSource::Pack => "pack".to_string(),
                         MatchSource::ConfigOverride => "config".to_string(),
                         MatchSource::HeredocAst => "heredoc".to_string(),
+                        MatchSource::HumanApprovalBoundary => "human_approval_boundary".to_string(),
                         MatchSource::LegacyPattern => "legacy".to_string(),
                     });
                     // Truncate reason to ~100 chars, but safely handle UTF-8 boundaries

@@ -260,7 +260,7 @@ impl DenialBox {
             lines.push(String::new());
             lines.push("[dim]─────────────────────────────────────[/]".to_string());
             lines.push(format!(
-                "[yellow]To allow once:[/] [bold]dcg allow-once {code}[/]"
+                "[yellow]For the user to review in their own terminal:[/] [bold]dcg allow-once {code}[/]"
             ));
         }
 

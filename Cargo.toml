@@ -152,6 +152,7 @@ vergen-gix = { version = "10.0.0-beta.8", features = ["build", "cargo", "rustc"]
 winresource = { version = "0.1.31", default-features = false }
 
 [dev-dependencies]
+portable-pty = "0.9"  # Native terminal input for the approval integration tests
 assert_cmd = "2.2"
 insta = { version = "1.40", features = ["yaml"] }
 predicates = "3.1"

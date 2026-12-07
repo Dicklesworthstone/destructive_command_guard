@@ -18,6 +18,9 @@
 
 mod common;
 
+#[path = "common/approval_terminal.rs"]
+mod approval_terminal;
+
 use chrono::Utc;
 use common::db::TestCommand;
 use destructive_command_guard::history::{HistoryDb, Outcome};
@@ -106,12 +109,7 @@ database_path = "{}"
         self.run_suggest_allowlist_with_env(args, &[])
     }
 
-    /// Run dcg suggest-allowlist with given args and extra environment variables.
-    fn run_suggest_allowlist_with_env(
-        &self,
-        args: &[&str],
-        extra_env: &[(&str, &str)],
-    ) -> std::process::Output {
+    fn suggest_command(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(dcg_binary());
         cmd.env_clear()
             .env("HOME", &self.home_dir)
@@ -125,11 +123,20 @@ database_path = "{}"
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        for (key, value) in extra_env {
-            cmd.env(key, value);
-        }
+        cmd
+    }
 
-        cmd.output().expect("failed to execute dcg")
+    fn review_suggestions(&self, args: &[&str]) -> std::process::Output {
+        approval_terminal::run(&mut self.suggest_command(args), "y")
+    }
+
+    /// Run dcg suggest-allowlist with given args and extra environment variables.
+    fn run_suggest_allowlist_with_env(
+        &self,
+        args: &[&str],
+        extra_env: &[(&str, &str)],
+    ) -> std::process::Output {
+        self.suggest_command(args).envs(extra_env.iter().copied()).output().expect("failed to execute dcg")
     }
 
     /// Run dcg suggest-allowlist with stdin input (for interactive mode).
@@ -1136,7 +1143,7 @@ fn test_suggest_allowlist_output_diagnostics() {
     eprintln!("=== Output diagnostics test PASSED ===");
 }
 
-/// Test that `--apply` writes patterns to the allowlist non-interactively.
+/// Test that `--apply` writes patterns after terminal confirmation.
 #[test]
 fn apply_flag_writes_to_allowlist() {
     let env = TestEnv::new().with_history(&suggest_test_fixtures());
@@ -1146,7 +1153,7 @@ fn apply_flag_writes_to_allowlist() {
     assert!(output.status.success(), "non-interactive should succeed");
 
     // Now apply suggestion #1
-    let output = env.run_suggest_allowlist(&["--apply", "1", "--min-frequency", "3"]);
+    let output = env.review_suggestions(&["--apply", "1", "--min-frequency", "3"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -1177,7 +1184,7 @@ fn apply_flag_writes_to_allowlist() {
 fn apply_flag_out_of_range_index() {
     let env = TestEnv::new().with_history(&suggest_test_fixtures());
 
-    let output = env.run_suggest_allowlist(&["--apply", "999", "--min-frequency", "3"]);
+    let output = env.review_suggestions(&["--apply", "999", "--min-frequency", "3"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -1222,7 +1229,7 @@ fn sensitive_path_fixtures() -> Vec<TestCommand> {
 fn apply_flag_refuses_require_confirmation_without_accept_risk() {
     let env = TestEnv::new().with_history(&sensitive_path_fixtures());
 
-    let output = env.run_suggest_allowlist(&["--apply", "1", "--min-frequency", "3"]);
+    let output = env.review_suggestions(&["--apply", "1", "--min-frequency", "3"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -1258,7 +1265,7 @@ fn apply_flag_writes_require_confirmation_with_accept_risk() {
     let env = TestEnv::new().with_history(&sensitive_path_fixtures());
 
     let output =
-        env.run_suggest_allowlist(&["--apply", "1", "--accept-risk", "--min-frequency", "3"]);
+        env.review_suggestions(&["--apply", "1", "--accept-risk", "--min-frequency", "3"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 

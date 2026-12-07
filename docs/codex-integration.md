@@ -68,7 +68,7 @@ When dcg successfully records a pending exception, `permissionDecisionReason`
 also includes the existing review instruction:
 
 ```text
-To permit this single command once, the user can approve it with: dcg allow-once 137527
+Only the user may grant this approval. Ask them to review the blocked command in their own terminal with: dcg allow-once 137527
 ```
 
 `137527` is illustrative; use the code from the actual denial. This instruction

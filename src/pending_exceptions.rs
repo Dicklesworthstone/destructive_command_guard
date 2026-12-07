@@ -607,6 +607,25 @@ impl PendingExceptionStore {
         Ok((removed, maintenance))
     }
 
+    /// Claim exactly the record shown for review. Revocation, expiry, or
+    /// another redemption while the prompt was open invalidates that review.
+    pub(crate) fn claim_reviewed(&self, reviewed: &PendingExceptionRecord) -> io::Result<()> {
+        let mut file = open_locked(&self.path)?;
+        let (mut active, maintenance) = load_active_from_file(&mut file, Utc::now(), None);
+        if maintenance.read_errors != 0 {
+            return Err(io::Error::other(
+                "Could not read the pending approval store.",
+            ));
+        }
+        if !active.contains(reviewed) {
+            return Err(io::Error::other(
+                "The reviewed request is no longer pending. Request a new code.",
+            ));
+        }
+        active.retain(|record| record != reviewed);
+        rewrite_records(&mut file, &active)
+    }
+
     /// Load active records matching a short code.
     ///
     /// # Errors
@@ -1846,6 +1865,36 @@ mod tests {
         // All characters should be numeric
         assert!(record.short_code.chars().all(|c| c.is_ascii_digit()));
         assert_eq!(record.full_hash.len(), 64);
+    }
+
+    #[test]
+    fn approval_must_claim_the_request_still_under_review() {
+        let (store, dir) = make_store();
+        let issue = |command| {
+            store
+                .record_block(
+                    command,
+                    dir.path().to_str().unwrap(),
+                    "reason",
+                    &redaction_config(),
+                    false,
+                    None,
+                    None,
+                )
+                .unwrap()
+                .0
+        };
+        let revoked = issue("first");
+        let reviewed = issue("second");
+        store
+            .remove_by_full_hash(&revoked.full_hash, Utc::now())
+            .unwrap();
+        assert!(store.claim_reviewed(&revoked).is_err());
+        let mut different = reviewed.clone();
+        different.command_raw.push('!');
+        assert!(store.claim_reviewed(&different).is_err());
+        store.claim_reviewed(&reviewed).unwrap();
+        assert!(store.claim_reviewed(&reviewed).is_err());
     }
 
     #[test]

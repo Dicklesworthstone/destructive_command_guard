@@ -853,7 +853,7 @@ fn segment_is_dcg_inspection_call(segment: &str) -> bool {
 
 /// Returns `true` if `arg0` (after stripping any leading path) is the dcg
 /// binary name.
-fn is_dcg_binary_name(arg0: &str) -> bool {
+pub(crate) fn is_dcg_binary_name(arg0: &str) -> bool {
     let base = arg0.rsplit(['/', '\\']).next().unwrap_or(arg0);
     let stem = base
         .get(..base.len().saturating_sub(4))

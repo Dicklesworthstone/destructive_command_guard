@@ -934,6 +934,8 @@ pub struct AllowlistOverride {
 /// Source of a pattern match (for debugging and explain mode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MatchSource {
+    /// The proposed command would let an agent issue its own grant.
+    HumanApprovalBoundary,
     /// Matched a config override (allow or block).
     ConfigOverride,
     /// Matched a legacy pattern in main.rs.
@@ -19800,6 +19802,43 @@ fn evaluate_command_with_pack_order_deadline_at_path_inner(
         return EvaluationResult::denied_by_config(reason.to_string());
     }
 
+    // The approval command itself is reserved for a human terminal. An exact
+    // grant or a warn/log policy cannot authorize issuing another grant.
+    if let Some(span) = crate::packs::careful_company_running_windows::guardrails::agent_grant_span(
+        command,
+        shell_dialect,
+    ) {
+        let guardrails = "careful_company_running_windows.guardrails";
+        let (pack, rule) = if ordered_packs.iter().any(|pack| pack == guardrails) {
+            (guardrails, "dcg-policy-self-weakening")
+        } else {
+            ("core.dcg", "human-approval")
+        };
+        let span = MatchSpan {
+            start: span.start,
+            end: span.end,
+        };
+        return EvaluationResult {
+            decision: EvaluationDecision::Deny,
+            effective_mode: Some(crate::packs::DecisionMode::Deny),
+            pattern_info: Some(PatternMatch {
+                pack_id: Some(pack.to_string()),
+                pattern_name: Some(rule.to_string()),
+                reason: "DCG approval commands require a human operator.".to_string(),
+                severity: Some(crate::packs::Severity::Critical),
+                explanation: Some(
+                    "Ask the user to review the original blocked operation in their own terminal."
+                        .to_string(),
+                ),
+                suggestions: &[],
+                source: MatchSource::HumanApprovalBoundary,
+                matched_span: Some(span),
+                matched_text_preview: Some(extract_match_preview(command, &span)),
+            }),
+            ..EvaluationResult::allowed()
+        };
+    }
+
     let safe_pattern_scope = SafePatternScope::enter(command, shell_dialect, nested_command_depth);
     let scope = crate::packs::regex_engine::RegexEvaluationScope::enter();
     let mut result = evaluate_command_in_dialect_union(
@@ -20091,6 +20130,7 @@ fn evaluate_command_with_pack_order_deadline_at_path_inner(
         && safe_pattern_scope.previous.is_none()
         && result.decision == EvaluationDecision::Deny
         && let Some(info) = result.pattern_info.as_ref()
+        && info.source != MatchSource::HumanApprovalBoundary
     {
         let authorization = if info.source == MatchSource::ConfigOverride {
             allow_once_match_force_config(command, project_path, allow_once_audit)
@@ -44180,9 +44220,9 @@ fn configured_policy_mode(
             info.pattern_name.as_deref(),
             info.severity,
         ),
-        MatchSource::ConfigOverride | MatchSource::LegacyPattern => {
-            crate::packs::DecisionMode::Deny
-        }
+        MatchSource::ConfigOverride
+        | MatchSource::LegacyPattern
+        | MatchSource::HumanApprovalBoundary => crate::packs::DecisionMode::Deny,
     })
 }
 

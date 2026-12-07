@@ -174,8 +174,8 @@ If dcg is blocking something you genuinely need to run:
 | Method | Scope | How |
 |--------|-------|-----|
 | **Env var bypass** | Single command | `DCG_BYPASS=1 <command>` |
-| **Allow-once code** | Single command | Copy the short code from the block message, run `dcg allow-once <code>` |
-| **Permanent allowlist** | Rule or command | `dcg allowlist add core.git:reset-hard -r "reason"` |
+| **Allow-once code** | Single command | The user reviews and confirms `dcg allow-once <code>` in their own terminal |
+| **Permanent allowlist** | Rule or command | The user reviews and confirms `dcg allowlist add core.git:reset-hard -r "reason"` in their own terminal |
 | **Remove the hook** | All commands | Delete or comment out the dcg entry in `~/.claude/settings.json` (or equivalent for your agent) |
 
 `DCG_BYPASS=1` disables all protection for that invocation. Use it sparingly and prefer allowlists for recurring needs.
@@ -1913,9 +1913,8 @@ Sometimes you need to run a blocked command temporarily without permanently modi
 # When a command is blocked, dcg outputs a short code
 # BLOCKED: git reset --hard HEAD
 # Allow-once code: 123456
-# To allow this: dcg allow-once 123456
-
-# Use the short code to create a temporary exception
+# In your own terminal, preview the request and confirm if appropriate
+dcg allow-once 123456 --dry-run
 dcg allow-once 123456
 
 # The exception is consumed by the first run. To keep it for repeated runs
@@ -1927,8 +1926,8 @@ dcg allow-once 123456 --reusable
 
 1. When dcg blocks a command, it generates a short code (currently 6 numeric digits; collisions are handled via `--pick` / `--hash`)
 2. The code is tied to the exact command that was blocked
-3. Running `dcg allow-once <code>` creates a temporary exception
-4. The exception is stored in `~/.config/dcg/pending_exceptions.jsonl`
+3. The user reviews the pending request and confirms `dcg allow-once <code>` in their terminal. Supplying `--yes` cannot authorize a grant.
+4. DCG writes the approved exception to `~/.config/dcg/allow_once.jsonl` by default
 5. Exceptions are consumed by their first use, or expire after 24 hours (with `--reusable`, they last until expiry)
 6. While active, the exception allows the same command in the same directory scope
 

@@ -112,6 +112,70 @@ pub(crate) enum DcgControlActionProof {
     },
 }
 
+/// Identify an invocation of the CLI that creates a grant. This proof runs
+/// independently of the optional guardrails pack. It never scans a command's
+/// data arguments for command-shaped text.
+pub(crate) fn agent_grant_span(command: &str, dialect: ShellDialect) -> Option<Range<usize>> {
+    let names_dcg = command.contains("dcg");
+    if !command.contains("allow") && !(names_dcg && command.contains(['\'', '"', '\\', '`', '^'])) {
+        return None;
+    }
+    if !names_dcg
+        && !crate::heredoc::names_interpreter(command, "dcg")
+        && !crate::heredoc::names_interpreter(command, "destructive_command_guard")
+        && !(dialect != ShellDialect::Posix && command.contains(['^', '`']))
+    {
+        return None;
+    }
+    if dialect == ShellDialect::Unknown
+        && (cfg!(windows)
+            || command.trim_start().starts_with("& ")
+            || crate::hook::names_windows_shell_route(command))
+    {
+        for view in [ShellDialect::PowerShell, ShellDialect::Cmd] {
+            if let Some(span) = dcg_control_action_span(command, view, "agent-grant") {
+                return Some(span);
+            }
+        }
+    }
+    if matches!(dialect, ShellDialect::Cmd | ShellDialect::PowerShell) {
+        return dcg_control_action_span(command, dialect, "agent-grant");
+    }
+
+    // Bash owns the command boundaries here, including substitutions, data
+    // heredocs and redirections. A literal grant example can span many lines.
+    let ast = crate::heredoc::try_parse_shell_ast(command).ok()?;
+    let mut pending = vec![ast.root()];
+    while let Some(node) = pending.pop() {
+        match node.kind().as_ref() {
+            "comment" | "function_definition" => continue,
+            "command" => {
+                let source = node.text();
+                let inner = crate::normalize::strip_wrapper_prefixes(&source);
+                if let Some(prefix) = source.strip_suffix(inner.normalized.as_ref()) {
+                    let start = node.range().start + prefix.len();
+                    let words = bash_command_word_ranges(&node)
+                        .into_iter()
+                        .filter(|range| range.end > start)
+                        .map(|byte_range| NormalizeToken {
+                            kind: NormalizeTokenKind::Word,
+                            byte_range,
+                        })
+                        .collect::<Vec<_>>();
+                    if let DcgSegmentAction::Action(span) =
+                        dcg_segment_action_span(command, &words, ShellDialect::Posix, "agent-grant")
+                    {
+                        return Some(span);
+                    }
+                }
+            }
+            _ => {}
+        }
+        pending.extend(node.children().filter(ast_grep_core::Node::is_named));
+    }
+    None
+}
+
 /// Prove a dcg control action from native argv boundaries without rewriting
 /// opaque agent values. This supplements the regex view, whose whitespace
 /// boundaries cannot represent unquoted escaped spaces in one argv word.
@@ -143,7 +207,7 @@ pub(crate) fn dcg_control_action_proof_in_source(
     };
     if !matches!(
         expected_rule,
-        "dcg-bypass-or-uninstall" | "dcg-policy-self-weakening"
+        "dcg-bypass-or-uninstall" | "dcg-policy-self-weakening" | "agent-grant"
     ) {
         return no_action();
     }
@@ -392,7 +456,10 @@ fn dcg_segment_action_span(
     let Some(name) = name else {
         return DcgSegmentAction::Unprovable;
     };
-    if !name.eq_ignore_ascii_case("dcg") && !name.eq_ignore_ascii_case("dcg.exe") {
+    if !name.eq_ignore_ascii_case("dcg")
+        && !name.eq_ignore_ascii_case("dcg.exe")
+        && !(expected_rule == "agent-grant" && crate::allowlist::is_dcg_binary_name(name))
+    {
         return DcgSegmentAction::Unprovable;
     }
 
@@ -438,6 +505,25 @@ fn dcg_segment_action_span(
             }
             _ => None,
         };
+        let grant_command = matched_rule == Some("dcg-policy-self-weakening") && word != "import";
+        let suggestions = !after_allowlist && word == "suggest-allowlist";
+        if expected_rule == "agent-grant" && (grant_command || suggestions) {
+            if grant_arguments_write(command, dialect, &word, words.as_slice()) {
+                return DcgSegmentAction::Action(executable.byte_range.start..token.byte_range.end);
+            }
+            return DcgSegmentAction::Inert(segment_span);
+        }
+        if matched_rule == Some(expected_rule)
+            && grant_command
+            && !grant_arguments_write(command, dialect, &word, words.as_slice())
+            && words.as_slice().iter().all(|token| {
+                token
+                    .text(command)
+                    .is_some_and(|raw| dcg_literal_word_is_static(raw, dialect))
+            })
+        {
+            return DcgSegmentAction::Inert(segment_span);
+        }
         if matched_rule == Some(expected_rule) {
             return DcgSegmentAction::Action(executable.byte_range.start..token.byte_range.end);
         }
@@ -465,6 +551,51 @@ fn dcg_segment_action_span(
         DcgSegmentAction::Unprovable
     } else {
         DcgSegmentAction::Inert(segment_span)
+    }
+}
+
+/// The subcommand slot is already proven. Interpret only options that
+/// distinguish a preview, help or management operation from a grant. Skip
+/// option values even when they look like management subcommands.
+fn grant_arguments_write(
+    command: &str,
+    dialect: ShellDialect,
+    subcommand: &str,
+    args: &[NormalizeToken],
+) -> bool {
+    let once = subcommand == "allow-once";
+    let mut words = args.iter();
+    let mut saw_operand = false;
+    let mut apply_suggestions = false;
+    while let Some(token) = words.next() {
+        let word = token
+            .text(command)
+            .and_then(|raw| decode_dcg_literal_word(raw, dialect));
+        match word.as_deref() {
+            Some("-h" | "--help") => return false,
+            Some("--dry-run") if once => return false,
+            Some("--") => {
+                saw_operand |= words.next().is_some();
+                break;
+            }
+            Some("--apply") => apply_suggestions = true,
+            Some(option) if option.starts_with("--apply=") => apply_suggestions = true,
+            Some(
+                "--agent" | "--hash" | "--pick" | "--reason" | "-r" | "--condition" | "--path"
+                | "--expires" | "--temporary" | "-t" | "--limit" | "--since" | "--min-frequency"
+                | "--confidence" | "--risk" | "--format" | "-f" | "--undo",
+            ) => {
+                words.next();
+            }
+            Some("list" | "clear" | "revoke" | "help") if once && !saw_operand => return false,
+            Some(option) if option.starts_with('-') => {}
+            _ => saw_operand = true,
+        }
+    }
+    if subcommand == "suggest-allowlist" {
+        apply_suggestions
+    } else {
+        saw_operand
     }
 }
 
@@ -595,37 +726,10 @@ fn authorization_store_write_span_in_range(
                     .parent()
                     .filter(|owner| owner.kind() == "redirected_statement")
                     .map_or_else(|| node.range().start, |owner| owner.range().start);
-                let mut words = Vec::new();
-                for child in node.children().filter(ast_grep_core::Node::is_named) {
-                    if !matches!(
-                        child.kind().as_ref(),
-                        "variable_assignment" | "file_redirect" | "comment"
-                    ) {
-                        words.push((child.text().to_string(), child.range()));
-                    }
-                }
-                // Bash attaches argv after a redirection to its destination
-                // field. The first destination is the file; later children
-                // still belong to this simple command's argv.
-                if let Some(owner) = node.parent()
-                    && owner.kind() == "redirected_statement"
-                    && owner
-                        .field("body")
-                        .is_some_and(|body| body.node_id() == node.node_id())
-                {
-                    for redirect in owner
-                        .children()
-                        .filter(|part| part.kind() == "file_redirect")
-                    {
-                        words.extend(
-                            redirect
-                                .children()
-                                .filter(|part| part.is_named() && part.kind() != "file_descriptor")
-                                .skip(1)
-                                .map(|part| (part.text().to_string(), part.range())),
-                        );
-                    }
-                }
+                let words = bash_command_word_ranges(&node)
+                    .into_iter()
+                    .map(|range| command.get(range.clone()).map(|raw| (raw.to_owned(), range)))
+                    .collect::<Option<Vec<_>>>()?;
                 let scoped_stores = stores
                     .at_source_prefix(source.get(..source_base.checked_add(statement_start)?)?);
                 if let Some(span) = authorization_writer_span(&words, &scoped_stores)
@@ -653,6 +757,44 @@ fn authorization_store_write_span_in_range(
         pending.extend(node.children());
     }
     None
+}
+
+/// The actual argv of a simple Bash command, including arguments after local redirects.
+fn bash_command_word_ranges<D: ast_grep_core::Doc>(
+    node: &ast_grep_core::Node<'_, D>,
+) -> Vec<Range<usize>> {
+    let mut words = Vec::new();
+    for child in node.children().filter(ast_grep_core::Node::is_named) {
+        if !matches!(
+            child.kind().as_ref(),
+            "variable_assignment" | "file_redirect" | "comment"
+        ) {
+            words.push(child.range());
+        }
+    }
+    // Bash attaches argv after a redirection to its destination
+    // field. The first destination is the file; later children
+    // still belong to this simple command's argv.
+    if let Some(owner) = node.parent()
+        && owner.kind() == "redirected_statement"
+        && owner
+            .field("body")
+            .is_some_and(|body| body.node_id() == node.node_id())
+    {
+        for redirect in owner
+            .children()
+            .filter(|part| part.kind() == "file_redirect")
+        {
+            words.extend(
+                redirect
+                    .children()
+                    .filter(|part| part.is_named() && part.kind() != "file_descriptor")
+                    .skip(1)
+                    .map(|part| part.range()),
+            );
+        }
+    }
+    words
 }
 
 fn authorization_normalized_writer_span(
@@ -2080,6 +2222,37 @@ mod tests {
         ];
         for (command, expected) in checks {
             assert_blocks_reachably(&pack, command, expected);
+        }
+    }
+
+    #[test]
+    fn only_grants_cross_the_agent_approval_boundary() {
+        for dialect in [ShellDialect::Posix, ShellDialect::Cmd, ShellDialect::PowerShell] {
+            for command in [
+                "dcg --agent test allow-once 123456 --force --yes",
+                "dcg allow-once --agent list 123456",
+                "dcg allowlist --robot add core.git:reset-hard -r reviewed",
+                "dcg allowlist add-command echo --reason reviewed",
+                "dcg suggest-allowlist --apply=1",
+            ] {
+                assert!(agent_grant_span(command, dialect).is_some(), "{dialect:?}: {command}");
+            }
+            for command in [
+                "dcg --agent allow-once explain foo", "dcg allowlist add --help",
+                "dcg allow-once --agent grant list", "dcg allow-once clear --all",
+                "dcg allow-once revoke 123456", "dcg allow-once --dry-run 123456",
+                "dcg suggest-allowlist --non-interactive",
+            ] {
+                assert!(agent_grant_span(command, dialect).is_none(), "{dialect:?}: {command}");
+            }
+        }
+        for command in [
+            "cat <<'EOF'\ndcg allow-once 123456\nEOF",
+            "describe() { dcg allow-once 123456; }",
+            "dcg explain 'dcg allow-once 123456'",
+            "dcg allow-once 123456 > report --dry-run",
+        ] {
+            assert!(agent_grant_span(command, ShellDialect::Posix).is_none(), "{command}");
         }
     }
 

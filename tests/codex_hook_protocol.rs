@@ -9,6 +9,9 @@
 
 #![allow(clippy::doc_markdown, clippy::uninlined_format_args)]
 
+#[path = "common/approval_terminal.rs"]
+mod approval_terminal;
+
 use std::fmt;
 use std::io::{ErrorKind, Write};
 use std::path::PathBuf;
@@ -1639,8 +1642,10 @@ fn claude_allow_once_round_trip() {
         "allowOnceCode too short: '{allow_code}'\n{deny_outcome}"
     );
 
-    // Step 2: Redeem the allow-once code using `dcg allow-once <code> --yes`
-    let redeem_output = Command::new(dcg_binary())
+    // Step 2: Confirm in a separate terminal under the isolated test HOME.
+    let mut review = Command::new(dcg_binary());
+    review
+        .current_dir(&home_path)
         .arg("allow-once")
         .arg(allow_code)
         .arg("--yes")
@@ -1651,9 +1656,8 @@ fn claude_allow_once_round_trip() {
         .env("TMPDIR", home_path.join("tmp"))
         .env("TEMP", home_path.join("tmp"))
         .env("TMP", home_path.join("tmp"))
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("failed to run allow-once redeem");
+        .env("NO_COLOR", "1");
+    let redeem_output = approval_terminal::run(&mut review, "y");
 
     assert!(
         redeem_output.status.success(),
@@ -2396,7 +2400,7 @@ fn run_codex_tool_in_home(
 fn codex_reason_allow_once_code(outcome: &HookOutcome) -> Option<String> {
     let json = outcome.stdout_json();
     let reason = json["hookSpecificOutput"]["permissionDecisionReason"].as_str()?;
-    let (_, instruction) = reason.split_once("the user can approve it with: dcg allow-once ")?;
+    let (_, instruction) = reason.split_once("in their own terminal with: dcg allow-once ")?;
     let code = instruction.split_whitespace().next()?;
     (code.len() >= 5 && code.bytes().all(|byte| byte.is_ascii_digit())).then(|| code.to_string())
 }
@@ -2439,12 +2443,9 @@ fn assert_codex_allow_once_round_trip(
         "surfaced identifier must refer to the persisted exact-command denial\n{deny_outcome}"
     );
 
-    // --yes stands in for the user's interactive confirmation in this test.
-    let redeem_output = codex_review_test_command(home.path())
-        .args(["allow-once", &allow_code, "--yes"])
-        .args(redeem_args)
-        .output()
-        .expect("failed to run allow-once redeem");
+    let mut review = codex_review_test_command(home.path());
+    review.args(["allow-once", &allow_code]).args(redeem_args);
+    let redeem_output = approval_terminal::run(&mut review, "y");
     assert!(
         redeem_output.status.success(),
         "allow-once redeem must succeed (exit 0), got exit {}\nstdout: {}\nstderr: {}",

@@ -3913,7 +3913,7 @@ fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
 /// The contiguous test runs first because it is both the common case and the
 /// cheaper one. The quoting-aware walk runs only when that fails, and is bounded
 /// by `general.max_command_bytes` times the single-digit needle length.
-fn names_interpreter(command: &str, needle: &str) -> bool {
+pub(crate) fn names_interpreter(command: &str, needle: &str) -> bool {
     names_interpreter_as_written(command, needle)
         || decode_ansi_c_strings(command)
             .is_some_and(|decoded| names_interpreter_as_written(&decoded, needle))

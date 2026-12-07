@@ -3736,7 +3736,7 @@ pub fn format_denial_message(
         use std::fmt::Write as _;
         let _ = write!(
             message,
-            "\n\nTo permit this single command once, the user can approve it with: dcg allow-once {code}"
+            "\n\nOnly the user may grant this approval. Ask them to review the blocked command in their own terminal with: dcg allow-once {code}"
         );
     }
     message
@@ -3758,7 +3758,7 @@ pub fn format_review_message(
         explanation,
         pack,
         pattern,
-        "Approve this command only after reviewing the operation and its target. Denying it keeps the command blocked.",
+        "The user must review the operation and its target in the approval prompt before this command can run.",
     )
 }
 
@@ -3896,14 +3896,12 @@ pub(crate) fn print_colorful_warning_to(
                 let _ = writeln!(writer, "    {EXPLAIN_STDIN_INSTRUCTION}");
             }
 
-            // Advertise the scoped single-command remedy ahead of the
-            // persistent allowlist widening (GH#332).
             if let Some(code) = allow_once_code {
+                let _ = writeln!(
+                    writer,
+                    "{footer_style}For the user to review in their own terminal:{reset}"
+                );
                 let _ = writeln!(writer, "  $ {cyan}dcg allow-once {code}{reset}");
-            }
-
-            if let Some(ref rule) = rule_id {
-                let _ = writeln!(writer, "  $ {cyan}dcg allowlist add {rule} --user{reset}");
             }
 
             let _ = writeln!(writer);
@@ -7173,7 +7171,7 @@ python3 /tmp/x/a.py && for f in a.txt; do rg -c '^(<<<<<<<|=======|>>>>>>>)( |$)
         );
         // The scoped remedy stays human-in-the-loop.
         assert!(
-            message.contains("the user can approve it"),
+            message.contains("Only the user may grant this approval."),
             "allow-once line must keep the user in the loop: {message}"
         );
     }
@@ -7308,7 +7306,7 @@ python3 /tmp/x/a.py && for f in a.txt; do rg -c '^(<<<<<<<|=======|>>>>>>>)( |$)
         assert!(
             rule_level.ends_with(
                 "RULE: stash first, then follow the runbook.\n\n\
-                 To permit this single command once, the user can approve it with: \
+                 Only the user may grant this approval. Ask them to review the blocked command in their own terminal with: \
                  dcg allow-once 137527"
             ),
             "the allow-once line still follows the operator trailer: {rule_level}"
@@ -8770,7 +8768,7 @@ python3 /tmp/x/a.py && for f in a.txt; do rg -c '^(<<<<<<<|=======|>>>>>>>)( |$)
             assert!(message.contains(explanation));
             assert!(message.contains("Rule: core.git:reset-hard"));
             assert_eq!(
-                message.contains("the user can approve it with: dcg allow-once abc123"),
+                message.contains("in their own terminal with: dcg allow-once abc123"),
                 allow_once.is_some(),
                 "review guidance stays in reason without granting approval: {message}"
             );
@@ -9153,7 +9151,7 @@ python3 /tmp/x/a.py && for f in a.txt; do rg -c '^(<<<<<<<|=======|>>>>>>>)( |$)
         );
         let reason = specific["permissionDecisionReason"].as_str().unwrap();
         assert!(
-            reason.contains("the user can approve it with: dcg allow-once abc123"),
+            reason.contains("in their own terminal with: dcg allow-once abc123"),
             "Codex must expose the persisted review code in its supported reason: {reason}"
         );
         assert!(

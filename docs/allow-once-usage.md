@@ -46,9 +46,12 @@ The first line contains the allow-once code (`123456` in this example).
 
 ## Allowing a Blocked Command
 
-To allow the blocked command, run:
+Give the code and the original command to the person reviewing the denial.
+In a separate terminal, the reviewer can inspect the pending request and then
+confirm it:
 
 ```bash
+dcg allow-once 123456 --dry-run
 dcg allow-once 123456
 ```
 
@@ -57,6 +60,17 @@ This creates a temporary exception that:
 - Is scoped to the project root (if in a git repo) or current directory (otherwise)
 - Expires after 24 hours
 - Is consumed by the first matching command (unless created with `--reusable`)
+
+DCG requires an interactive confirmation for new grants, including permanent
+allowlist additions. A code identifies the request to review. Piped input,
+robot mode and detected agent sessions cannot grant approval. The reviewer
+should check the command, directory, and lifetime shown at the prompt.
+Automation can still preview, list, revoke, and clear exceptions.
+
+DCG uses local terminal and agent signals. An agent with full control of the
+reviewer's OS account can also control terminals or modify the grant stores.
+Deployments that need independent authorization must isolate the approval
+interface and protect policy and grant storage from the agent.
 
 ### Single-Use (Default) and Reusable Exceptions
 
@@ -252,7 +266,7 @@ Without disambiguation, the CLI will show a list of matching entries to choose f
 
 | Flag | Description |
 |------|-------------|
-| `--yes`, `-y` | Auto-confirm (non-interactive) |
+| `--yes`, `-y` | Skip confirmation for revoke and clear. Creating a grant always requires interactive confirmation. |
 | `--json` | Output JSON for automation |
 | `--show-raw` | Show unredacted command text |
 | `--dry-run` | Preview without applying |

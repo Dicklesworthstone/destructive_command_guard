@@ -445,7 +445,7 @@ fn test_hook_output_permission_decision_reason() {
 }
 
 #[test]
-fn test_hook_output_stderr_includes_allowlist_add_hint() {
+fn test_hook_output_stderr_directs_approval_to_the_user() {
     let (stdout, stderr, exit_code) = run_hook_mode("git reset --hard");
 
     assert_eq!(exit_code, 0, "hook mode should exit 0");
@@ -461,8 +461,13 @@ fn test_hook_output_stderr_includes_allowlist_add_hint() {
     );
 
     assert!(
-        stderr.contains("dcg allowlist add core.git:reset-hard --user"),
-        "stderr should include allowlist add hint for matched rule.\nstderr:\n{stderr}"
+        stderr.contains("For the user to review in their own terminal:")
+            && stderr.contains("dcg allow-once"),
+        "stderr should direct approval to the user.\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("dcg allowlist add"),
+        "a denial should not suggest widening persistent policy.\nstderr:\n{stderr}"
     );
 }
 
@@ -1382,4 +1387,38 @@ fn test_droid_script_payload_does_not_claim_nested_execute_coverage() {
         stdout.is_empty(),
         "Script source is not a shell command: {stdout}"
     );
+}
+
+#[test]
+fn approval_commands_are_denied_without_issuing_another_code() {
+    for command in [
+        "dcg allow-once 012345 --yes",
+        "dcg --agent test --robot allow-once 012345 --force",
+        "dcg suggest-allowlist --apply 1,2 --accept-risk",
+        "true && /usr/bin/dcg allow core.git:reset-hard -r reviewed",
+        "env dcg allowlist add-command 'git reset --hard' --reason approved",
+    ] {
+        let (stdout, _, status) = run_hook_mode(command);
+        assert_eq!(status, 0, "{command}");
+        let response: serde_json::Value = serde_json::from_str(&stdout).expect("hook denial");
+        let decision = &response["hookSpecificOutput"];
+        assert_eq!(decision["permissionDecision"], "deny", "{command}");
+        assert_eq!(decision["ruleId"], "core.dcg:human-approval", "{command}");
+        assert!(decision.get("allowOnceCode").is_none(), "{command}");
+        assert!(decision.get("remediation").is_none(), "{command}");
+    }
+    for command in [
+        "dcg suggest-allowlist --non-interactive",
+        "dcg allow-once list --json",
+        "dcg allow-once revoke 012345",
+        "dcg allow-once clear --all --yes",
+        "dcg allow-once 012345 --dry-run",
+        "dcg allow --help",
+        "dcg --agent allow-once explain 'dcg allow-once 012345'",
+        "printf '%s' 'dcg allow-once 012345'",
+    ] {
+        let (stdout, _, status) = run_hook_mode(command);
+        assert!(stdout.is_empty(), "{command}: {stdout}");
+        assert_eq!(status, 0, "{command}");
+    }
 }

@@ -1137,6 +1137,7 @@ impl MatchInfo {
             source: match self.source {
                 MatchSource::Pack => "pack".to_string(),
                 MatchSource::ConfigOverride => "config_override".to_string(),
+                MatchSource::HumanApprovalBoundary => "human_approval_boundary".to_string(),
                 MatchSource::LegacyPattern => "legacy_pattern".to_string(),
                 MatchSource::HeredocAst => "heredoc_ast".to_string(),
             },

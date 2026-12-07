@@ -10,6 +10,9 @@
 //! cargo test --test cli_e2e
 //! ```
 
+#[path = "common/approval_terminal.rs"]
+mod approval_terminal;
+
 use std::io::Write;
 use std::process::{Command, Stdio};
 
@@ -1639,13 +1642,15 @@ mod allow_once_flow_tests {
             }
         }
 
-        fn run_inline_cli(&self, args: &[&str]) -> std::process::Output {
-            let output = self
-                .inline_command(self.temp.path())
-                .args(args)
-                .stdin(Stdio::null())
-                .output()
-                .expect("run native inline authorization CLI");
+        fn review_inline_grant(&self, args: &[&str]) -> std::process::Output {
+            let mut cmd = self.inline_command(self.temp.path());
+            cmd.args(args);
+            let reply = if args.contains(&"--force") {
+                "FORCE"
+            } else {
+                "y"
+            };
+            let output = approval_terminal::run(&mut cmd, reply);
             self.assert_payload_untouched();
             output
         }
@@ -1716,7 +1721,7 @@ mod allow_once_flow_tests {
             if force {
                 args.push("--force");
             }
-            let output = self.run_inline_cli(&args);
+            let output = self.review_inline_grant(&args);
             assert!(
                 output.status.success(),
                 "native redemption failed: {}\n{}",
@@ -1804,11 +1809,9 @@ mod allow_once_flow_tests {
             }
         }
 
-        /// Run a dcg CLI command with a non-terminal stdin, the shape an
-        /// agent-invoked `dcg allow-once <CODE>` has (#262).
-        fn run_cli_without_terminal(&self, args: &[&str]) -> std::process::Output {
-            Command::new(dcg_binary())
-                .env_clear()
+        fn cli_command(&self, args: &[&str]) -> Command {
+            let mut command = Command::new(dcg_binary());
+            command.env_clear()
                 .env("HOME", &self.home_dir)
                 .env("USERPROFILE", &self.home_dir)
                 .env("XDG_CONFIG_HOME", &self.xdg_config_dir)
@@ -1816,30 +1819,16 @@ mod allow_once_flow_tests {
                 .env("DCG_PENDING_EXCEPTIONS_PATH", &self.pending_path)
                 .env("DCG_ALLOW_ONCE_PATH", &self.allow_once_path)
                 .current_dir(self.temp.path())
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .expect("run dcg cli")
+                .args(args);
+            command
         }
 
-        /// Run dcg CLI commands (not hook mode).
         fn run_cli(&self, args: &[&str]) -> std::process::Output {
-            Command::new(dcg_binary())
-                .env_clear()
-                .env("HOME", &self.home_dir)
-                .env("USERPROFILE", &self.home_dir)
-                .env("XDG_CONFIG_HOME", &self.xdg_config_dir)
-                .env("DCG_ALLOWLIST_SYSTEM_PATH", "")
-                .env("DCG_PENDING_EXCEPTIONS_PATH", &self.pending_path)
-                .env("DCG_ALLOW_ONCE_PATH", &self.allow_once_path)
-                .current_dir(self.temp.path())
-                .args(args)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .expect("run dcg cli")
+            self.cli_command(args).stdin(Stdio::null()).output().expect("run dcg cli")
+        }
+
+        fn review_grant(&self, args: &[&str]) -> std::process::Output {
+            approval_terminal::run(&mut self.cli_command(args), "y")
         }
 
         /// Run dcg in hook mode in a different directory (for scoping tests).
@@ -2296,7 +2285,7 @@ mod allow_once_flow_tests {
                 let code = denial["allowOnceCode"]
                     .as_str()
                     .expect("policy denial code");
-                let refused = env.run_inline_cli(&["allow-once", code, "--yes", "--json"]);
+                let refused = env.review_inline_grant(&["allow-once", code, "--yes", "--json"]);
                 assert!(
                     !refused.status.success(),
                     "explicit policy requires native --force"
@@ -2419,7 +2408,7 @@ mod allow_once_flow_tests {
                 let code = denial["allowOnceCode"]
                     .as_str()
                     .expect("native policy code");
-                let refused = env.run_inline_cli(&["allow-once", code, "--yes", "--json"]);
+                let refused = env.review_inline_grant(&["allow-once", code, "--yes", "--json"]);
                 assert!(!refused.status.success());
                 assert!(String::from_utf8_lossy(&refused.stderr).contains("--force"));
                 assert!(env.read_grants().is_empty());
@@ -2486,7 +2475,7 @@ mod allow_once_flow_tests {
         );
 
         // Step 2: Use dcg allow-once <code> --yes to activate the exception
-        let allow_output = env.run_cli(&["allow-once", &code, "--yes"]);
+        let allow_output = env.review_grant(&["allow-once", &code, "--yes"]);
         assert!(
             allow_output.status.success(),
             "allow-once should succeed\nstdout: {}\nstderr: {}",
@@ -2527,7 +2516,7 @@ mod allow_once_flow_tests {
         let denied = env.run_hook(command);
         let code = extract_code_from_denial(&assert_is_denial(&denied))
             .expect("blocked command should emit allow-once code");
-        let allow_output = env.run_cli(&["allow-once", &code, "--yes"]);
+        let allow_output = env.review_grant(&["allow-once", &code, "--yes"]);
         assert!(
             allow_output.status.success(),
             "allow-once should succeed: {}",
@@ -2660,7 +2649,7 @@ mod allow_once_flow_tests {
                 if mode == "deny" {
                     let code = extract_code_from_denial(&git_result.stdout_str())
                         .expect("allow-once code");
-                    let granted = env.run_cli(&["allow-once", &code, "--yes"]);
+                    let granted = env.review_grant(&["allow-once", &code, "--yes"]);
                     assert!(granted.status.success(), "{granted:?}");
                     assert_is_allowed(
                         &env.run_hook_with_env(&format!("git reset --hard {MARKER}"), &extra_env),
@@ -2946,7 +2935,7 @@ mod allow_once_flow_tests {
             let command = format!("{MARKER} | python -");
             let denial = assert_is_denial(&env.run_hook_with_env(&command, &extra_env));
             let code = extract_code_from_denial(&denial).expect("denial carries allow-once code");
-            let redemption = env.run_cli(&["allow-once", &code, "--yes"]);
+            let redemption = env.review_grant(&["allow-once", &code, "--yes"]);
             assert!(
                 redemption.status.success(),
                 "allow-once redemption failed: {}",
@@ -3055,7 +3044,7 @@ mod allow_once_flow_tests {
         let code = extract_code_from_denial(&assert_is_denial(&env.run_hook(command)))
             .expect("denial carries a code");
         assert!(
-            env.run_cli(&["allow-once", &code, "--yes"])
+            env.review_grant(&["allow-once", &code, "--yes"])
                 .status
                 .success()
         );
@@ -3064,7 +3053,7 @@ mod allow_once_flow_tests {
 
         let code = extract_code_from_denial(&assert_is_denial(&env.run_hook(command)))
             .expect("a fresh denial carries a code");
-        let reusable = env.run_cli(&["allow-once", &code, "--yes", "--reusable"]);
+        let reusable = env.review_grant(&["allow-once", &code, "--yes", "--reusable"]);
         assert!(
             reusable.status.success(),
             "reusable grant failed\nstdout: {}\nstderr: {}",
@@ -3135,7 +3124,7 @@ mod allow_once_flow_tests {
         let stdout = assert_is_denial(&denial);
         let code = extract_code_from_denial(&stdout).expect("should emit code");
 
-        let output = env.run_cli_without_terminal(&["allow-once", &code]);
+        let output = env.run_cli(&["allow-once", &code]);
         let cli_stdout = String::from_utf8_lossy(&output.stdout);
         let cli_stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -3144,8 +3133,8 @@ mod allow_once_flow_tests {
             "allow-once without a terminal must fail\nstdout: {cli_stdout}\nstderr: {cli_stderr}"
         );
         assert!(
-            cli_stderr.contains("--yes"),
-            "error must name the non-interactive escape hatch: {cli_stderr}"
+            cli_stderr.contains("terminal") && !cli_stderr.contains("--yes"),
+            "referral must direct the human to their terminal: {cli_stderr}"
         );
         assert!(
             !cli_stdout.contains("Allow-once confirmation:")
@@ -3168,6 +3157,84 @@ mod allow_once_flow_tests {
             listed["pending"]["count"].as_u64().is_some_and(|n| n > 0),
             "the pending code must survive a refused confirmation: {listed}"
         );
+    }
+
+    #[test]
+    fn noninteractive_grant_paths_refuse_self_approval_issue_689() {
+        let env = FlowTestEnv::with_inline_policy();
+        let candidate = "git reset --hard";
+        let denial = env.run_inline_hook("Bash", candidate, env.temp.path());
+        let code = extract_code_from_denial(&assert_is_denial(&denial)).expect("pending code");
+        let before = std::fs::read(&env.pending_path).expect("pending records");
+
+        for args in [
+            vec!["allow-once", &code, "--yes"],
+            vec!["allow-once", &code, "-y", "--force", "--reusable", "--json"],
+            vec!["allow", "core.git:reset-hard", "-r", "test"],
+            vec!["allowlist", "add", "core.git:reset-hard", "-r", "test"],
+            vec!["allowlist", "add-command", candidate, "-r", "test"],
+            vec!["suggest-allowlist", "--apply", "1", "--accept-risk"],
+        ] {
+            let output = env.run_cli(&args);
+            assert!(!output.status.success(), "{args:?}: {output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("human confirmation"),
+                "{args:?}: {output:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&env.pending_path).unwrap(), before);
+        assert!(env.read_grants().is_empty());
+        assert_is_denial(&env.run_inline_hook("Bash", candidate, env.temp.path()));
+        let preview = env.run_cli(&["allow-once", &code, "--dry-run", "--json"]);
+        assert!(preview.status.success(), "{preview:?}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&preview.stdout).unwrap()["dry_run"],
+            true
+        );
+    }
+
+    #[test]
+    fn terminal_cannot_override_agent_identity_or_supply_force_via_yes_issue_689() {
+        let env = FlowTestEnv::with_inline_policy();
+        let candidate = "git reset --hard";
+        env.write_inline_policy(Some(candidate));
+        let denial = env.run_inline_hook("Bash", candidate, env.temp.path());
+        let code = extract_code_from_denial(&assert_is_denial(&denial)).expect("config block code");
+        let before = std::fs::read(&env.pending_path).expect("pending records");
+        let grant_args = ["allow-once", &code, "--yes", "--json", "--force"];
+
+        for (flags, vars) in [
+            (&["--robot"][..], None),
+            (&["--agent", "unknown"][..], None),
+            (&[][..], Some(("CLAUDECODE", "1"))),
+            (&[][..], Some(("CODEX_THREAD_ID", "test-thread"))),
+            (&[][..], Some(("CODEX_TOOL_CALL_ID", "test-call"))),
+            (&[][..], Some(("DCG_NON_INTERACTIVE", "1"))),
+        ] {
+            let mut cmd = env.inline_command(env.temp.path());
+            cmd.args(flags).args(grant_args);
+            if let Some((key, value)) = vars {
+                cmd.env(key, value);
+            }
+            let result = approval_terminal::run(&mut cmd, "FORCE");
+            assert!(!result.status.success(), "{result:?}");
+            assert!(result.stdout.is_empty(), "{result:?}");
+            let dialog = String::from_utf8_lossy(&result.stderr);
+            assert!(!dialog.contains("Type 'FORCE'"), "{result:?}");
+            // Robot mode suppresses CLI diagnostics on stderr.
+            if !flags.contains(&"--robot") {
+                assert!(dialog.contains("human confirmation"), "{result:?}");
+            }
+        }
+
+        let mut human = env.inline_command(env.temp.path());
+        human.args(grant_args);
+        let declined = approval_terminal::run(&mut human, "yes");
+        assert!(!declined.status.success(), "{declined:?}");
+        assert!(declined.stdout.is_empty(), "{declined:?}");
+        assert!(String::from_utf8_lossy(&declined.stderr).contains("Aborted"));
+        assert_eq!(std::fs::read(&env.pending_path).unwrap(), before);
+        assert!(env.read_grants().is_empty());
     }
 
     #[test]
@@ -3208,7 +3275,7 @@ mod allow_once_flow_tests {
         let code = extract_code_from_denial(&stdout1).expect("should emit code");
 
         // Step 2: Allow it
-        let allow_output = env.run_cli(&["allow-once", &code, "--yes"]);
+        let allow_output = env.review_grant(&["allow-once", &code, "--yes"]);
         assert!(allow_output.status.success(), "allow-once should succeed");
 
         // Step 3: Same command in same directory is allowed
@@ -3235,7 +3302,7 @@ mod allow_once_flow_tests {
         let code = extract_code_from_denial(&stdout1).expect("should emit code");
 
         // Step 2: Allow it with --single-use
-        let allow_output = env.run_cli(&["allow-once", &code, "--yes", "--single-use"]);
+        let allow_output = env.review_grant(&["allow-once", &code, "--yes", "--single-use"]);
         assert!(
             allow_output.status.success(),
             "allow-once --single-use should succeed\nstdout: {}\nstderr: {}",
@@ -3273,7 +3340,7 @@ mod allow_once_flow_tests {
         );
 
         // Step 3: Allow it
-        let allow_output = env.run_cli(&["allow-once", &code, "--yes"]);
+        let allow_output = env.review_grant(&["allow-once", &code, "--yes"]);
         assert!(allow_output.status.success(), "allow-once should succeed");
 
         // Step 4: Check list shows active entry
@@ -3339,7 +3406,8 @@ block = [
         let code = extract_code_from_denial(&stdout).expect("should emit code for config block");
 
         // Step 2: Try to allow without --force - should fail
-        let allow_no_force = Command::new(dcg_binary())
+        let mut review = Command::new(dcg_binary());
+        review
             .env_clear()
             .env("HOME", &env.home_dir)
             .env("USERPROFILE", &env.home_dir)
@@ -3351,9 +3419,8 @@ block = [
             .current_dir(env.temp.path())
             .args(["allow-once", &code, "--yes"])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .expect("run dcg allow-once");
+            .stderr(Stdio::piped());
+        let allow_no_force = approval_terminal::run(&mut review, "y");
 
         assert!(
             !allow_no_force.status.success(),
@@ -3393,7 +3460,7 @@ block = [
         );
 
         // Allow the first one
-        let allow_output = env.run_cli(&["allow-once", &code1, "--yes"]);
+        let allow_output = env.review_grant(&["allow-once", &code1, "--yes"]);
         assert!(
             allow_output.status.success(),
             "allow-once for code1 should succeed"
@@ -3417,7 +3484,7 @@ block = [
         let stdout1 = assert_is_denial(&result1);
         let code = extract_code_from_denial(&stdout1).expect("should emit code");
 
-        let allow_output = env.run_cli(&["allow-once", &code, "--yes"]);
+        let allow_output = env.review_grant(&["allow-once", &code, "--yes"]);
         assert!(allow_output.status.success(), "allow-once should succeed");
 
         // NOTE: We do NOT verify it's allowed here because single-use exceptions
@@ -3470,7 +3537,7 @@ block = [
         let code = extract_code_from_denial(&stdout1).expect("should emit code");
 
         // Allow with --json --yes
-        let allow_output = env.run_cli(&["allow-once", &code, "--yes", "--json"]);
+        let allow_output = env.review_grant(&["allow-once", &code, "--yes", "--json"]);
         assert!(
             allow_output.status.success(),
             "allow-once --json should succeed"
@@ -7424,17 +7491,16 @@ mod config_tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let (_, xdg_config, _) = setup_doctor_env(&temp);
         let path = xdg_config.join("dcg/allowlist.toml");
-        let added = allowlist_doctor_command(&temp)
-            .args([
-                "allowlist",
-                "add",
-                "core.filesystem:rm-rf-general",
-                "-r",
-                "test",
-                "--user",
-            ])
-            .output()
-            .expect("run reported allowlist add command");
+        let mut review = allowlist_doctor_command(&temp);
+        review.args([
+            "allowlist",
+            "add",
+            "core.filesystem:rm-rf-general",
+            "-r",
+            "test",
+            "--user",
+        ]);
+        let added = approval_terminal::run(&mut review, "y");
         assert!(
             added.status.success(),
             "allowlist add: {}",
@@ -11468,7 +11534,7 @@ denial_trailer = "RULE: stash first, then follow the runbook."
         assert!(
             rule_level.ends_with(&format!(
                 "RULE: stash first, then follow the runbook.\n\n\
-                 To permit this single command once, the user can approve it with: \
+                 Only the user may grant this approval. Ask them to review the blocked command in their own terminal with: \
                  dcg allow-once {code}"
             )),
             "{rule_level}"

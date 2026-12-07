@@ -630,6 +630,7 @@ fn test_output(
 const fn source_label(source: MatchSource) -> &'static str {
     match source {
         MatchSource::ConfigOverride => "config_override",
+        MatchSource::HumanApprovalBoundary => "human_approval_boundary",
         MatchSource::LegacyPattern => "legacy_pattern",
         MatchSource::Pack => "pack",
         MatchSource::HeredocAst => "heredoc_ast",
