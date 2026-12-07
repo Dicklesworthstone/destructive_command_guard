@@ -3899,9 +3899,9 @@ dependencies = [
 
 [[package]]
 name = "rust-mcp-macros"
-version = "1.1.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff0136be0cb86e89fb45dcbb77c6d943fd57315352b1affb2796c3049b2b15f7"
+checksum = "58bd70356e3da5f64bb9cae7b1acc90279378c9220c6b69731d8af945938fef8"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3912,9 +3912,9 @@ dependencies = [
 
 [[package]]
 name = "rust-mcp-schema"
-version = "1.0.0"
+version = "2.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74408cc52f048a01f6b7fc3917bfdeaae675343b2fd2ff282b265f8fa30aedfd"
+checksum = "5a66664d256795cdd61b7d4d6516d8afe041c947bedd1d10aff9e41e15771b43"
 dependencies = [
  "serde",
  "serde_json",
@@ -3922,19 +3922,22 @@ dependencies = [
 
 [[package]]
 name = "rust-mcp-sdk"
-version = "1.1.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74c7cd785069709c362e6c33346cfce022f114a85173a5e5dd27de035eafce3d"
+checksum = "835929069ddb2a896ab35c8b9bf07479c051f4c2943a6b1279043587dffd2aa7"
 dependencies = [
  "async-trait",
  "base64",
  "bytes",
  "futures",
+ "hmac",
+ "http",
  "rust-mcp-macros",
  "rust-mcp-schema",
  "rust-mcp-transport",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.21",
  "time",
  "tokio",
@@ -3944,9 +3947,9 @@ dependencies = [
 
 [[package]]
 name = "rust-mcp-transport"
-version = "1.0.1"
+version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1511de7f39c263cefeda343854b4beb7a082311aea59497d45bfc7ada0f7e9a"
+checksum = "472441be3c8f6b89ec1bae0750d8180198fb764244c7a071df201d7ad1ef7f62"
 dependencies = [
  "async-trait",
  "bytes",

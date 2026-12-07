@@ -115,7 +115,7 @@ rich_rust = { version = "0.2.2", features = ["markdown"], optional = true }
 # cargo feature, leaves every native build's dependency graph exactly as it was.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 async-trait = "0.1.89"
-rust-mcp-sdk = { version = "1.0.1", default-features = false, features = ["server", "stdio", "macros"] }
+rust-mcp-sdk = { version = "2.1.0", default-features = false, features = ["server", "stdio", "macros"] }
 tokio = { version = "1.52", features = ["rt-multi-thread"] }
 fs2 = "0.4"
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }  # Stable bundled SQLite for history telemetry
