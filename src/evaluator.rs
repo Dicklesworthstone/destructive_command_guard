@@ -56421,6 +56421,36 @@ mod tests {
     }
 
     #[test]
+    fn simulator_shutdown_is_not_a_host_power_command_issue_691() {
+        use EvaluationDecision::{Allow, Deny};
+
+        for dialect in [ShellDialect::Unknown, ShellDialect::Posix] {
+            for (command, expected) in [
+                (
+                    "xcrun simctl shutdown 12345678-1234-1234-1234-123456789ABC",
+                    Allow,
+                ),
+                ("xcrun --sdk iphonesimulator simctl shutdown booted", Allow),
+                ("ssh build-host 'sudo shutdown -h now'", Deny),
+                ("ssh build-host shutdown -h now", Deny),
+                ("ssh build-host xcrun simctl shutdown booted", Allow),
+                ("echo 'shutdown -h now' | batch", Deny),
+                (
+                    "xcrun simctl shutdown booted; sudo /sbin/shutdown -r +5",
+                    Deny,
+                ),
+            ] {
+                let result =
+                    evaluate_with_pack_ids_in_dialect(command, &["system.services"], dialect);
+                assert_eq!(
+                    result.decision, expected,
+                    "{dialect:?} {command}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn at_and_batch_run_piped_source_as_deferred_shell_issue_627() {
         // `at`/`batch` read a job from stdin and run it later with /bin/sh,
         // so the producer's bytes are shell source, as for `| sh`.

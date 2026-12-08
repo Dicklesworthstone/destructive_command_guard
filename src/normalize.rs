@@ -2392,6 +2392,33 @@ fn mise_exec_wrapper_command_index(command: &str, tokens: &[NormalizeToken]) -> 
     None
 }
 
+/// In run mode, the first tool name ends xcrun's option list. Later words
+/// belong to that tool (`simctl shutdown`, for example). Lookup modes and
+/// unknown options do not establish an executable here.
+fn xcrun_wrapper_command_index(command: &str, tokens: &[NormalizeToken]) -> Option<usize> {
+    let mut words = tokens
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map_while(|(index, token)| {
+            if token.kind != NormalizeTokenKind::Word {
+                return None;
+            }
+            Some((index, decode_posix_literal_word(token.text(command)?)?))
+        });
+    while let Some((index, word)) = words.next() {
+        match word.as_ref() {
+            "-sdk" | "--sdk" | "-toolchain" | "--toolchain" => {
+                words.next()?;
+            }
+            "-r" | "--run" | "-l" | "--log" | "-v" | "--verbose" | "-n" | "--no-cache" | "-k"
+            | "--kill-cache" => {}
+            _ => return (!word.starts_with('-')).then_some(index),
+        }
+    }
+    None
+}
+
 /// The executable basenames [`strip_posix_execution_frontend`] models. When a
 /// command starts with one of these but the stripper bails (dynamic option
 /// value, unmodeled flag), the wrapped command still executes at runtime, so
@@ -2414,6 +2441,7 @@ pub(crate) fn is_posix_execution_frontend_basename(basename: &str) -> bool {
             | "chrt"
             | "busybox"
             | "mise"
+            | "xcrun"
     )
 }
 
@@ -2466,6 +2494,7 @@ pub(crate) fn strip_posix_execution_frontend(command: &str) -> Option<(&str, &'s
         "chrt" => chrt_wrapper_command_index(trimmed, &tokens)?,
         "busybox" => busybox_wrapper_command_index(trimmed, &tokens)?,
         "mise" => mise_exec_wrapper_command_index(trimmed, &tokens)?,
+        "xcrun" => xcrun_wrapper_command_index(trimmed, &tokens)?,
         _ => return None,
     };
     let remaining = wrapper_command_suffix(trimmed, &tokens, command_index)?;
@@ -2487,6 +2516,7 @@ pub(crate) fn strip_posix_execution_frontend(command: &str) -> Option<(&str, &'s
             "chrt" => "chrt",
             "busybox" => "busybox",
             "mise" => "mise-exec",
+            "xcrun" => "xcrun",
             _ => unreachable!("wrapper basename was matched above"),
         },
     ))
@@ -5607,6 +5637,7 @@ const STRUCTURAL_PROGRAM_NAMES: &[&str] = &[
     "npx",
     "mise",
     "mise-exec",
+    "xcrun",
     "find",
     // Shells and interpreters.
     "sh",
@@ -5920,6 +5951,8 @@ mod tests {
             "stdbuf -o0 rm -rf /data",
             "chrt -o 0 rm -rf /data",
             "busybox timeout 5 rm -rf /data",
+            "xcrun rm -rf /data",
+            "/usr/bin/xcrun --sdk 'MacOS X' --toolchain XcodeDefault --run rm -rf /data",
             "PATH+=:/tmp/tools timeout 5 nice rm -rf /data",
         ] {
             assert_eq!(
@@ -5939,6 +5972,10 @@ mod tests {
             "timeout --help 5 rm -rf /data",
             "chrt --pid 0 123 rm -rf /data",
             "stdbuf --help rm -rf /data",
+            "xcrun --find rm",
+            "xcrun --show-sdk-path",
+            "xcrun --unknown-option rm -rf /data",
+            "xcrun --sdk $SDK rm -rf /data",
         ] {
             assert!(
                 !strip_wrapper_prefixes(command).was_normalized(),
@@ -6958,6 +6995,7 @@ mod tests {
                 ],
             ),
             ("exec", &["-a"]),
+            ("xcrun", &["-sdk", "--sdk", "-toolchain", "--toolchain"]),
             ("time", &["-f", "--format", "-o", "--output"]),
             ("nice", &["-n", "--adjustment"]),
             ("ionice", &["-c", "--class", "-n", "--classdata"]),

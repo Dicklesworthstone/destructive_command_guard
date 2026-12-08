@@ -284,7 +284,8 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              To cancel a pending shutdown:\n  \
              shutdown -c\n\n\
              To schedule with warning:\n  \
-             shutdown +10 \"System going down for maintenance\""
+             shutdown +10 \"System going down for maintenance\"",
+            executables = ["shutdown"]
         ),
         // reboot command
         destructive_pattern!(
@@ -496,6 +497,30 @@ mod tests {
             .check("shutdown -h now")
             .expect("shutdown should be blocked by services pack");
         assert_eq!(matched.name, Some("shutdown"));
+    }
+
+    #[test]
+    fn shutdown_matches_the_invoked_executable_issue_691() {
+        let pack = create_pack();
+        for command in [
+            "xcrun simctl shutdown 12345678-1234-1234-1234-123456789ABC",
+            "xcrun --sdk iphonesimulator simctl shutdown booted",
+            "simctl shutdown booted",
+            "printf '%s' /sbin/shutdown",
+            "shutdown-helper status",
+        ] {
+            assert_no_match(&pack, command);
+        }
+        for command in [
+            "shutdown -h now",
+            "shutdown -r +5",
+            "sudo -n /sbin/shutdown -h now",
+            "xcrun --run shutdown -h now",
+            "xcrun simctl shutdown booted && /sbin/shutdown -h now",
+        ] {
+            assert_blocks_with_pattern(&pack, command, "shutdown");
+            assert_blocks_with_severity(&pack, command, Severity::Critical);
+        }
     }
 
     #[test]

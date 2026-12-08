@@ -193,17 +193,15 @@ const HEREDOC_TRIGGER_PATTERNS: [&str; 31] = [
     // is an inline-script wrapper exactly like `sh -c` and must be recursively
     // evaluated — otherwise `ssh host '<destructive>'` rides through as quoted
     // argv data while the unquoted spelling is denied. Tier 1 must be a
-    // superset of the Tier 2 grammar walk in `ssh_remote_payload`, so this
-    // deliberately over-matches: `ssh`/`ssh.exe` at a word start followed by
-    // more of the same pipeline segment containing a quote or `$` (an
-    // all-unquoted remote command is already visible to raw pattern matching,
-    // so Tier 2 only needs to run when quoting or expansion is present).
+    // superset of the Tier 2 grammar walk in `ssh_remote_payload`. Even an
+    // unquoted payload needs its own evaluation: for executable-scoped rules
+    // the local segment's executable is ssh, not the remote program (#691).
     // `[\s;|&(/]` before `ssh` keeps `ssh-keygen`/`ssh-add`/`autossh` from
     // triggering while still matching path-qualified `/usr/bin/ssh`.
     //
     // A quoted or escaped name (`\ssh`, `'ssh'`) is the same program, and a
     // descriptor duplication (`2>&1`) does not end the segment.
-    r#"(?i)(?:^|[\s;|&(/\\'"])ssh(?:\.exe)?['"]?\s(?:[^\n;|&]|[<>]&|\\[;|&])*['"$]"#,
+    r#"(?i)(?:^|[\s;|&(/\\'"])ssh(?:\.exe)?['"]?\s"#,
     // `ssh`, `scp` and `sftp` hand an `-o` option's ssh_config text to ssh,
     // and `ProxyCommand`, `LocalCommand`, `KnownHostsCommand` and
     // `RemoteCommand` carry a command line, which an escape alone can spell
@@ -5974,6 +5972,7 @@ fn extract_ssh_inline_scripts(
         });
     }
     for tokens in &views {
+        let positions = std::cell::OnceCell::new();
         for index in 0..tokens.len() {
             if record_timeout_if_needed(start_time, timeout, limits.timeout_ms, skip_reasons) {
                 return;
@@ -6014,10 +6013,20 @@ fn extract_ssh_inline_scripts(
             ) {
                 return;
             }
-            if let Some(payload) = payload
-                && !push_joined_payload(command, payload, limits, extracted, skip_reasons, "ssh")
-            {
-                return;
+            if let Some(payload) = payload {
+                // Quoted or expanded arguments already took this route, even
+                // through opaque launchers. For newly admitted plain words,
+                // only a command-position ssh can make them a remote script.
+                let quoted = command
+                    .get(token.byte_range.end..payload.full.end)
+                    .is_some_and(|args| args.contains(['\'', '"', '$']));
+                let runs_ssh = quoted
+                    || positions.get_or_init(|| command_word_positions(command, tokens))[index];
+                if runs_ssh
+                    && !push_joined_payload(command, payload, limits, extracted, skip_reasons, "ssh")
+                {
+                    return;
+                }
             }
         }
     }
@@ -21014,6 +21023,20 @@ mod tests {
                 timeout_ms: 5_000,
                 ..ExtractionLimits::default()
             }
+        }
+
+        #[test]
+        fn plain_ssh_command_is_extracted_only_when_ssh_runs_issue_691() {
+            assert_eq!(
+                check_triggers("ssh h shutdown -h now"),
+                TriggerResult::Triggered
+            );
+            assert_eq!(ssh_payloads("ssh h shutdown -h now"), ["shutdown -h now"]);
+            assert_eq!(
+                ssh_payloads("sudo -n ssh h shutdown -h now"),
+                ["shutdown -h now"]
+            );
+            assert!(ssh_payloads("tool ssh h shutdown -h now").is_empty());
         }
 
         fn ssh_payloads(command: &str) -> Vec<String> {
