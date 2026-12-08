@@ -1153,6 +1153,29 @@ mod explain_tests {
     use super::*;
 
     #[test]
+    fn issue_690_git_show_followed_by_plain_rm_is_allowed() {
+        let cleanup = "sh -c 'git show HEAD~1:tests/cli/commands.test.ts > tests/cli/commands.parent.test.ts || exit 3; \
+                       bun test ./tests/cli/commands.parent.test.ts; rc=$?; rm -f tests/cli/commands.parent.test.ts; exit $rc'";
+        for dialect in ["unknown", "posix"] {
+            for (command, expected) in [
+                (cleanup, "allow"),
+                ("git status; git rm -f tracked.txt", "deny"),
+                ("git -C 'folder;name' rm -f tracked.txt", "deny"),
+            ] {
+                let output =
+                    run_dcg(&["explain", "--format", "json", "--dialect", dialect, command]);
+                assert!(output.status.success(), "{dialect} {command}: {output:?}");
+                let json: serde_json::Value =
+                    serde_json::from_slice(&output.stdout).expect("explain JSON");
+                assert_eq!(json["decision"], expected, "{dialect} {command}: {json}");
+                if expected == "deny" {
+                    assert_eq!(json["match"]["rule_id"], "core.git:rm-force");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn issue_645_explain_distinguishes_python_comparison_from_shell_execution() {
         for (source, expected) in [
             (

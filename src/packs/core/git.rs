@@ -5317,19 +5317,32 @@ pub(crate) fn syntax_view_in_dialect(command: &str, dialect: ShellDialect) -> Op
     if let Some(semantic) = decode_git_semantic_words(command, dialect)
         && !semantic.over_limit
         && let Some(executable_index) = semantic_git_executable_index(&semantic.words, dialect)
-        && semantic.words[executable_index].dynamic
-        && !semantic
-            .words
-            .get(executable_index + 1)
-            .is_some_and(|word| is_powershell_assignment_operator(&word.decoded))
     {
-        let mut words: Vec<_> = semantic
-            .words
-            .iter()
-            .map(|word| word.decoded.clone())
-            .collect();
-        words[executable_index] = "git".to_string();
-        return Some(crate::normalize::normalize_command(&words.join(" ")).into_owned());
+        if semantic.words[executable_index].dynamic
+            && !semantic
+                .words
+                .get(executable_index + 1)
+                .is_some_and(|word| is_powershell_assignment_operator(&word.decoded))
+        {
+            words[executable_index] = "git".to_string();
+        }
+        // Joining decoded words loses quoting. If an option value of an actual
+        // `git rm` contains a separator (e.g. `-C 'one;two'`), it would look
+        // like a command boundary to rm-force. Drop the parsed global options
+        // from this matching-only view before joining the remaining words.
+        if words
+            .get(executable_index + 1)
+            .is_some_and(|word| word.starts_with('-'))
+            && static_git_executable_index(&semantic.words, dialect) == Some(executable_index)
+            && let Some(subcommand) =
+                static_git_subcommand_index(&semantic.words, executable_index + 1)
+            && words[subcommand] == "rm"
+            && words[executable_index + 1..subcommand]
+                .iter()
+                .any(|word| word.contains([';', '&', '|', '`', '(', ')', '\r', '\n']))
+        {
+            return Some(format!("git {}", words[subcommand..].join(" ")));
+        }
     }
 
     let decoded = words.join(" ");
@@ -5998,10 +6011,10 @@ pub fn create_pack() -> Pack {
 /// `git-lfs install`, `git-crypt unlock`, and any other `git-*` third-party
 /// executable unmatched. `mygit-reset` and `--no-git-reset` stay unmatched too.
 ///
-/// Two rules spell their executable differently and are deliberately not part
+/// Some rules spell their executable differently and are deliberately not part
 /// of this shape: `branch-force-delete` carries its own
-/// `(?i:…|git-branch(?:\.exe)?)` alternation, and the `push-force-*` rules use
-/// `[^\s&;|`()<>]+` rather than `\S+`.
+/// `(?i:…|git-branch(?:\.exe)?)` alternation, and the force-push and force-rm
+/// rules bound the walk to avoid borrowing words from another command.
 ///
 /// Safe patterns keep a dashed branch too, so the dry-run spellings
 /// (`git-clean -n`, `git-lfs prune --dry-run`) keep their exemption rather than
@@ -6290,9 +6303,28 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
         // to override. `git rm -rf .` was only denied by accident, by the
         // filesystem `rm -rf` text rule, and `git rm -f <file>` was allowed.
         // `--cached` (index only, worktree kept) and dry runs stay allowed.
+        // #690: in an inline script the regex may see several commands at
+        // once. Walk shell words up to `rm`, retaining quoted and escaped
+        // data, redirections and line continuations within one invocation.
         destructive_pattern!(
             "rm-force",
-            r"(?:(?:^|[^[:alnum:]_-])git\s+(?:\S+\s+)*|(?:^|[;&|(\n]\s*)(?:[^\s;&|<>()]*/)?git-)rm\b(?![^;&|\n]*\s(?:--cached|--dry-run|-[A-Za-z]*n[A-Za-z]*)(?:\s|$))[^;&|\n<>()]*?\s(?:--f(?:o(?:r(?:ce?)?)?)?|-[A-Za-z]*f[A-Za-z]*)(?:\s|$|[;&|)])",
+            r#"(?x)
+            (?:
+                (?:^|[^[:alnum:]_-])git (?:[\x20\t]|\\\r?\n)+
+                (?:
+                    (?> (?:
+                        '[^']*' | "(?:[^"\\]|\\[\s\S])*" | \\.
+                        | \$\([^()]*\) | `[^`]*` | [<>]& | &>
+                        | [^\s;&|`()'"\\]
+                    )+ )
+                    (?:[\x20\t]|\\\r?\n)+
+                )*
+                | (?:^|[;&|(\n]\s*)(?:[^\s;&|<>()]*/)?git-
+            )
+            rm\b
+            (?![^;&|\r\n]*[\x20\t](?:--cached|--dry-run|-[A-Za-z]*n[A-Za-z]*)(?:\s|$))
+            [^;&|\r\n<>()]*?[\x20\t](?:--f(?:o(?:r(?:ce?)?)?)?|-[A-Za-z]*f[A-Za-z]*)
+            (?:\s|$|[;&|)])"#,
             "git rm -f deletes files even when they have uncommitted modifications. Commit or stash them first.",
             High,
             "git rm --force removes the named files from the index AND the working tree, \
@@ -8582,6 +8614,39 @@ git x",
                 pack.check(cmd).is_some(),
                 "a real force-push statement after a separator must still be blocked; cmd={cmd}"
             );
+        }
+    }
+
+    #[test]
+    fn rm_force_stays_within_one_command() {
+        // Exercise the regex directly. Pack::check splits ordinary compound
+        // commands first, while the all-dialect inline-script view may not.
+        let pack = create_pack();
+        let rule = &pack
+            .destructive_patterns
+            .iter()
+            .find(|pattern| pattern.name == Some("rm-force"))
+            .expect("core.git defines rm-force")
+            .regex;
+        for separator in [";", " &&", " ||", " |", " &", "\n", "\r\n"] {
+            let command = format!("git show HEAD{separator} rm -f temp");
+            assert!(!rule.is_match(&command), "{command:?}");
+            let command = format!("git show HEAD{separator} git -C repo rm -f tracked");
+            assert!(rule.is_match(&command), "{command:?}");
+        }
+        for command in ["git\nrm -f temp", "git rm temp\n-f", "git-rm temp\n-f"] {
+            assert!(!rule.is_match(command), "{command:?}");
+        }
+        for command in [
+            "git -C 'folder;name' rm -f tracked",
+            "git -C $(pwd) rm -f tracked",
+            "git 2>/dev/null rm -f tracked",
+            "git 2>&1 rm -f tracked",
+            "git -C repo \\\n rm -f tracked",
+            "/usr/libexec/git-core/git-rm -f tracked",
+            "git rm -f tracked\n--dry-run",
+        ] {
+            assert!(rule.is_match(command), "{command:?}");
         }
     }
 
