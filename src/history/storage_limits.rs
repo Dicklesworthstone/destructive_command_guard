@@ -8,7 +8,52 @@
 
 use super::{CommandEntry, HistoryDb, HistoryError, SqliteValue};
 
+/// Logical database capacity, including pages committed to the WAL.
+#[derive(serde::Serialize)]
+pub(crate) struct HistoryCapacity {
+    pub(crate) allocated_bytes: u64,
+    pub(crate) reusable_bytes: u64,
+    pub(crate) limit_bytes: u64,
+    pub(crate) warning: Option<&'static str>,
+}
+
 impl HistoryDb {
+    /// All counters are read in one statement to use the same SQLite snapshot.
+    pub(crate) fn storage_capacity(
+        &self,
+        max_size_mb: u32,
+    ) -> Result<HistoryCapacity, HistoryError> {
+        let row = self.connection().query_row(
+            "SELECT page_count * page_size, freelist_count * page_size
+             FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+        )?;
+        let [SqliteValue::Integer(allocated), SqliteValue::Integer(reusable)] = row.values() else {
+            return Err(HistoryError::IntegrityCheckFailed(
+                "SQLite returned invalid history page counts".to_string(),
+            ));
+        };
+        let limit_bytes = u64::from(max_size_mb.max(1)) * 1024 * 1024;
+        let allocated_bytes = (*allocated).try_into().map_err(|_| {
+            HistoryError::IntegrityCheckFailed("negative history database size".to_string())
+        })?;
+        let reusable_bytes = (*reusable).try_into().map_err(|_| {
+            HistoryError::IntegrityCheckFailed("negative reusable history database size".to_string())
+        })?;
+        let warning = if allocated_bytes > limit_bytes {
+            Some("History exceeds history.max_size_mb. New entries may be dropped until space is reclaimed or the limit is raised.")
+        } else if allocated_bytes == limit_bytes && reusable_bytes == 0 {
+            Some("History has reached history.max_size_mb with no reusable pages. New entries that need more pages may be dropped.")
+        } else {
+            None
+        };
+        Ok(HistoryCapacity {
+            allocated_bytes,
+            reusable_bytes,
+            limit_bytes,
+            warning,
+        })
+    }
+
     /// Install the worker's page cap without a routine TRUNCATE checkpoint.
     ///
     /// As with the synchronous maintenance path, compact a database with free
@@ -41,6 +86,21 @@ impl HistoryDb {
         // This is a connection-local logical-page limit, not a promise to
         // immediately shrink a WAL or main file held by an older reader.
         Ok(installed)
+    }
+
+    /// A migration or another connection can grow the database beyond this
+    /// writer's cap. Deleting rows frees pages without lowering page_count.
+    /// Compact only when those free pages can bring it back within the limit.
+    pub(super) fn compact_reclaimable_overage(&self, max_bytes: u64) -> Result<bool, HistoryError> {
+        let max_pages = max_bytes / history_page_size(self)?;
+        let pages = pragma_integer(self, "PRAGMA main.page_count")?;
+        if pages <= max_pages
+            || pragma_integer(self, "PRAGMA main.freelist_count")? < pages - max_pages
+        {
+            return Ok(false);
+        }
+        self.vacuum()?;
+        Ok(true)
     }
 
     /// Commit one entry only after checking the live cap under the writer lock.
@@ -174,6 +234,23 @@ mod tests {
                 .execute("INSERT INTO size_probe VALUES (zeroblob(65536))")
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn capacity_report_accounts_for_wal_and_reusable_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let db = HistoryDb::open(Some(temp.path().join("capacity.db"))).unwrap();
+        db.checkpoint_truncate().unwrap();
+        add_payload(&db);
+        let full = db.storage_capacity(1).unwrap();
+        assert!(full.allocated_bytes > CAP);
+        assert!(full.warning.is_some());
+        assert!(db.file_size().unwrap() < full.allocated_bytes);
+        db.connection().execute("DROP TABLE size_probe").unwrap();
+        let after = db.storage_capacity(4).unwrap();
+        assert_eq!(after.allocated_bytes, full.allocated_bytes);
+        assert!(after.reusable_bytes > CAP);
+        assert!(after.warning.is_none());
     }
 
     #[test]
@@ -491,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn running_writer_stops_after_another_connection_outgrows_its_cap() {
+    fn running_writer_resumes_after_external_growth_and_reclamation() {
         use crate::history::HistoryEnqueueOutcome;
         use std::time::Duration;
 
@@ -539,8 +616,7 @@ mod tests {
                     HistoryEnqueueOutcome::Queued
                 );
             }
-            // Normal library shutdown is the persistence barrier, not a sleep.
-            drop(writer);
+            assert!(writer.flush_sync_with_timeout(Duration::from_secs(30)));
             let rows = other
                 .connection()
                 .query("SELECT command FROM commands ORDER BY id")
@@ -557,12 +633,20 @@ mod tests {
                 )
                 .unwrap();
             assert!(unexpected.is_empty());
+
+            other.connection().execute("DELETE FROM size_probe").unwrap();
+            writer.log(CommandEntry {
+                command: "afterreclamation".to_string(),
+                ..Default::default()
+            });
+            drop(writer);
+            assert_eq!(other.count_commands().unwrap(), 2);
         }
     }
 
     #[test]
     fn recovered_worker_rechecks_the_limit_before_its_next_batch() {
-        use crate::history::{flush_batch_with_recovery, recover_history_db};
+        use crate::history::{WorkerConfig, flush_batch_with_recovery, recover_history_db};
 
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("recovered-writer-cap.db");
@@ -588,11 +672,12 @@ mod tests {
             },
         ];
         let mut disabled = false;
-        flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, CAP);
-        assert!(
-            disabled,
-            "a newly over-cap database must disable further writes"
-        );
+        let config = WorkerConfig {
+            max_size_bytes: CAP,
+            ..WorkerConfig::default()
+        };
+        flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, &config);
+        assert!(!disabled, "capacity is recoverable");
         assert!(batch.is_empty());
         assert!(db.connection().is_autocommit());
         let rows = other

@@ -60,6 +60,7 @@ pub use schema::{
     SuggestionAction, SuggestionAuditEntry, SuggestionCandidate,
 };
 pub use sqlite::{Connection as HistoryConnection, Row as HistoryRow, SqliteValue};
+pub(crate) use storage_limits::HistoryCapacity;
 
 /// Environment variable to override the history database path.
 pub const ENV_HISTORY_DB_PATH: &str = "DCG_HISTORY_DB";
@@ -403,15 +404,9 @@ impl PendingHistoryBatch {
         db: &mut HistoryDb,
         db_path: Option<&PathBuf>,
         history_disabled: &mut bool,
-        max_size_bytes: u64,
+        config: &WorkerConfig,
     ) {
-        flush_batch_with_recovery(
-            db,
-            &mut self.entries,
-            db_path,
-            history_disabled,
-            max_size_bytes,
-        );
+        flush_batch_with_recovery(db, &mut self.entries, db_path, history_disabled, config);
         // All current outcomes empty the batch, including best-effort drops.
         // If a future recovery path retains entries, retain their reservations
         // too rather than allowing unaccounted payloads to accumulate.
@@ -840,10 +835,7 @@ fn run_history_worker(
     let mut last_prune_check = Instant::now();
     let db_path = db.path().map(std::path::Path::to_path_buf);
 
-    // Reclaim expired rows before deciding whether an existing database is
-    // irreducibly over its hard cap. Otherwise a database composed mostly of
-    // expired data can disable this long-lived writer even though pruning
-    // immediately brings it back under the configured limit.
+    // Reclaim expired rows before installing the cap on an existing database.
     if config.auto_prune {
         check_and_prune(&db, config.retention_days);
         last_prune_check = Instant::now();
@@ -854,9 +846,10 @@ fn run_history_worker(
         Ok(false) => {
             warn!(
                 max_size_bytes = config.max_size_bytes,
-                "History database already exceeds max_size_mb with live data; disabling writes"
+                "History database exceeds max_size_mb; writes will resume when space is available"
             );
-            true
+            // Every insert independently verifies the cap under the writer lock.
+            false
         }
         Err(e) => {
             error!(
@@ -899,12 +892,7 @@ fn run_history_worker(
                 batch.push(entry);
 
                 if batch.entries.len() >= config.batch_size {
-                    batch.flush(
-                        &mut db,
-                        db_path.as_ref(),
-                        &mut history_disabled,
-                        config.max_size_bytes,
-                    );
+                    batch.flush(&mut db, db_path.as_ref(), &mut history_disabled, &config);
                     last_flush = Instant::now();
                 }
             }
@@ -912,12 +900,7 @@ fn run_history_worker(
                 // mpsc is FIFO: every entry queued before this marker has
                 // already been handled. Draining *later* messages here makes
                 // the barrier a moving target under sustained producers.
-                batch.flush(
-                    &mut db,
-                    db_path.as_ref(),
-                    &mut history_disabled,
-                    config.max_size_bytes,
-                );
+                batch.flush(&mut db, db_path.as_ref(), &mut history_disabled, &config);
                 last_flush = Instant::now();
                 request.acknowledge();
             }
@@ -925,12 +908,7 @@ fn run_history_worker(
                 // HistoryWriter is the only entry producer, and queues this
                 // marker after its final entry. Retained flush handles cannot
                 // extend shutdown by submitting requests after the marker.
-                batch.flush(
-                    &mut db,
-                    db_path.as_ref(),
-                    &mut history_disabled,
-                    config.max_size_bytes,
-                );
+                batch.flush(&mut db, db_path.as_ref(), &mut history_disabled, &config);
                 // This acknowledgement is also a connection-close barrier.
                 // Do not add an exclusive TRUNCATE checkpoint to hook shutdown.
                 drop(db);
@@ -939,12 +917,7 @@ fn run_history_worker(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if !batch.entries.is_empty() && last_flush.elapsed() >= config.flush_interval {
-                    batch.flush(
-                        &mut db,
-                        db_path.as_ref(),
-                        &mut history_disabled,
-                        config.max_size_bytes,
-                    );
+                    batch.flush(&mut db, db_path.as_ref(), &mut history_disabled, &config);
                     last_flush = Instant::now();
                 }
 
@@ -958,12 +931,7 @@ fn run_history_worker(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 debug!("History channel disconnected, performing final flush");
-                batch.flush(
-                    &mut db,
-                    db_path.as_ref(),
-                    &mut history_disabled,
-                    config.max_size_bytes,
-                );
+                batch.flush(&mut db, db_path.as_ref(), &mut history_disabled, &config);
                 if let Err(e) = db.checkpoint_truncate() {
                     warn!(error = %e, "WAL checkpoint failed on channel disconnect");
                 }
@@ -994,17 +962,11 @@ fn recover_history_db(
 
     match HistoryDb::open(Some(path.clone())) {
         Ok(recovered_db) => match recovered_db.enforce_live_size_limit(max_size_bytes) {
-            Ok(true) => {
+            Ok(_) => {
+                // Even an over-cap connection is usable for retention. The next
+                // insert still has to install the cap in its own transaction.
                 *db = recovered_db;
                 true
-            }
-            Ok(false) => {
-                error!(
-                    max_size_bytes,
-                    path = %path.display(),
-                    "Recovered history DB exceeds max_size_mb with live data"
-                );
-                false
             }
             Err(e) => {
                 error!(
@@ -1031,14 +993,46 @@ fn flush_batch_with_recovery(
     batch: &mut Vec<CommandEntry>,
     db_path: Option<&std::path::PathBuf>,
     history_disabled: &mut bool,
-    max_size_bytes: u64,
+    config: &WorkerConfig,
 ) {
     if *history_disabled {
         batch.clear();
         return;
     }
 
-    match flush_batch(db, batch, max_size_bytes) {
+    let mut outcome = flush_batch(db, batch, config.max_size_bytes);
+    if outcome == FlushOutcome::Fatal {
+        history_diagnostic("storage_error", format_args!("phase=recovery"));
+        warn!("Detected fatal history storage error; attempting DB recovery");
+        if recover_history_db(db, db_path, config.max_size_bytes) {
+            outcome = flush_batch(db, batch, config.max_size_bytes);
+        }
+    }
+    if outcome == FlushOutcome::CapacityReached {
+        // The scheduled prune may be hours away. Try one batch of expired
+        // rows. A manual prune can also have freed space since our last write.
+        let reclaimed = if config.auto_prune {
+            match db.prune_expired_batch(u64::from(config.retention_days)) {
+                Ok(count) => count > 0,
+                Err(error) => {
+                    warn!(%error, "Could not reclaim expired history at capacity");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        let compacted = db
+            .compact_reclaimable_overage(config.max_size_bytes)
+            .unwrap_or_else(|error| {
+                warn!(%error, "Could not compact over-limit history");
+                false
+            });
+        if reclaimed || compacted {
+            outcome = flush_batch(db, batch, config.max_size_bytes);
+        }
+    }
+    match outcome {
         FlushOutcome::Success => {}
         FlushOutcome::Contended => {
             batch.clear();
@@ -1046,48 +1040,17 @@ fn flush_batch_with_recovery(
             history_diagnostic("busy_drop", format_args!("phase=write"));
         }
         FlushOutcome::CapacityReached => {
-            *history_disabled = true;
-            batch.clear();
-            warn!("History max_size_mb reached; disabling history writes for this process");
+            warn!(
+                dropped = batch.len(),
+                "History storage is full; dropping pending entries"
+            );
             history_diagnostic("storage_error", format_args!("phase=capacity"));
+            batch.clear();
         }
         FlushOutcome::Fatal => {
-            history_diagnostic("storage_error", format_args!("phase=recovery"));
-            warn!("Detected fatal history storage error; attempting DB recovery");
-            if recover_history_db(db, db_path, max_size_bytes) {
-                match flush_batch(db, batch, max_size_bytes) {
-                    FlushOutcome::Success => {
-                        debug!("History DB recovery succeeded");
-                    }
-                    FlushOutcome::Contended => {
-                        batch.clear();
-                        debug!(
-                            "Recovered history database is busy; dropped best-effort telemetry batch"
-                        );
-                        history_diagnostic("busy_drop", format_args!("phase=recovery"));
-                    }
-                    FlushOutcome::Fatal => {
-                        *history_disabled = true;
-                        batch.clear();
-                        error!(
-                            "History DB remained unusable after recovery; disabling history writes for this process"
-                        );
-                    }
-                    FlushOutcome::CapacityReached => {
-                        *history_disabled = true;
-                        batch.clear();
-                        warn!(
-                            "History max_size_mb reached after storage recovery; disabling history writes"
-                        );
-                    }
-                }
-            } else {
-                *history_disabled = true;
-                batch.clear();
-                error!(
-                    "History DB recovery unavailable; disabling history writes for this process"
-                );
-            }
+            *history_disabled = true;
+            batch.clear();
+            error!("History storage is unusable; disabling history writes for this process");
         }
     }
 }
@@ -1378,6 +1341,59 @@ mod tests {
     }
 
     #[test]
+    fn full_history_retries_the_pending_write_using_only_expired_rows() {
+        const CAP: u64 = 1024 * 1024;
+
+        for auto_prune in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("capacity-retention.db");
+            let mut db = HistoryDb::open(Some(path.clone())).unwrap();
+            db.log_command(&CommandEntry {
+                command: "recent".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+            let mut entry = CommandEntry {
+                timestamp: chrono::Utc::now() - chrono::Duration::days(30),
+                command: "expired".to_string(),
+                bypass_code: Some("x".repeat(64 * 1024)),
+                ..Default::default()
+            };
+            let mut expired = 0;
+            loop {
+                match db.log_command_with_live_limit(&entry, CAP) {
+                    Ok(_) => expired += 1,
+                    Err(error) if is_capacity_error(&error) => break,
+                    Err(error) => panic!("unexpected error filling history: {error}"),
+                }
+            }
+            assert!(expired > 0);
+            entry.timestamp = chrono::Utc::now();
+            entry.command = "current".to_string();
+            let mut pending = vec![entry];
+            let config = WorkerConfig {
+                auto_prune,
+                retention_days: 7,
+                max_size_bytes: CAP,
+                ..WorkerConfig::default()
+            };
+            let mut disabled = false;
+            flush_batch_with_recovery(&mut db, &mut pending, Some(&path), &mut disabled, &config);
+            assert!(!disabled);
+            assert!(pending.is_empty());
+            assert_fts_probe_count(&path, "recent", 1);
+            if auto_prune {
+                assert_fts_probe_count(&path, "current", 1);
+                assert_fts_probe_count(&path, "expired", 0);
+            } else {
+                assert_fts_probe_count(&path, "current", 0);
+                assert_fts_probe_count(&path, "expired", expired);
+            }
+        }
+    }
+
+    #[test]
     fn unfinished_transaction_is_rolled_back_before_recovery_replays_batch() {
         for commands in [&["only"][..], &["prefix", "tail"][..]] {
             let temp = tempfile::tempdir().unwrap();
@@ -1409,7 +1425,7 @@ mod tests {
                 &mut batch,
                 Some(&path),
                 &mut disabled,
-                WorkerConfig::default().max_size_bytes,
+                &WorkerConfig::default(),
             );
             assert!(
                 !disabled,
@@ -1443,8 +1459,8 @@ mod tests {
         assert_eq!(before, 0);
         let mut batch = recovery_test_entries(&["droppedfirst", "droppedsecond"]);
         let mut disabled = false;
-        let max_size = WorkerConfig::default().max_size_bytes;
-        flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, max_size);
+        let config = WorkerConfig::default();
+        flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, &config);
         assert!(
             !disabled,
             "ordinary commit contention must not disable the writer"
@@ -1459,7 +1475,7 @@ mod tests {
         assert!(persisted_test_commands(&path).is_empty());
 
         batch = recovery_test_entries(&["afterunlock"]);
-        flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, max_size);
+        flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, &config);
         assert!(!disabled);
         assert!(batch.is_empty());
         assert_eq!(persisted_test_commands(&path), vec!["afterunlock"]);
@@ -1528,10 +1544,10 @@ mod tests {
                 commands[fail_at..]
             );
 
-            let max_size = WorkerConfig::default().max_size_bytes;
-            assert!(recover_history_db(&mut db, Some(&path), max_size));
+            let config = WorkerConfig::default();
+            assert!(recover_history_db(&mut db, Some(&path), config.max_size_bytes));
             let mut disabled = false;
-            flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, max_size);
+            flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, &config);
             assert!(!disabled);
             assert!(batch.is_empty());
             assert_eq!(persisted_test_commands(&path), commands);
@@ -1567,10 +1583,10 @@ mod tests {
 
         // Reopening removes the TEMP trigger. Retrying the original batch
         // would now duplicate "committed" AND incorrectly insert "rejected".
-        let max_size = WorkerConfig::default().max_size_bytes;
-        assert!(recover_history_db(&mut db, Some(&path), max_size));
+        let config = WorkerConfig::default();
+        assert!(recover_history_db(&mut db, Some(&path), config.max_size_bytes));
         let mut disabled = false;
-        flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, max_size);
+        flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, &config);
         assert!(!disabled);
         assert!(batch.is_empty());
         assert_eq!(

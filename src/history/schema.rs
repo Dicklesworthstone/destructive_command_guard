@@ -117,6 +117,15 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 /// Default database filename.
 pub const DEFAULT_DB_FILENAME: &str = "history.db";
 
+/// Maximum expired entries deleted in one write transaction.
+const PRUNE_BATCH_SIZE: u32 = 256;
+
+fn prune_cutoff(days: u64) -> Option<SqliteValue> {
+    Utc::now()
+        .checked_sub_days(chrono::Days::new(days))
+        .map(|cutoff| text_sv(format_timestamp(cutoff)))
+}
+
 /// Create `dir` and any missing ancestors, owner-only (`0700`) on Unix.
 ///
 /// Existing directories are left untouched (their mode is not tightened) so a
@@ -1054,24 +1063,77 @@ impl HistoryDb {
         older_than_days: u64,
         dry_run: bool,
     ) -> Result<u64, HistoryError> {
-        let days_i64 = i64::try_from(older_than_days).unwrap_or(i64::MAX);
-        let cutoff = Utc::now() - Duration::days(days_i64);
-        let cutoff_ts = format_timestamp(cutoff);
-
-        let row = self.conn.query_row_with_params(
-            "SELECT COUNT(*) FROM commands WHERE timestamp < ?1",
-            &[text_sv(cutoff_ts.clone())],
-        )?;
-        let count = sv_to_i64(&row.values()[0]);
-
-        if !dry_run {
-            self.conn.execute_with_params(
-                "DELETE FROM commands WHERE timestamp < ?1",
-                &[text_sv(cutoff_ts)],
+        let Some(cutoff) = prune_cutoff(older_than_days) else {
+            return Ok(0);
+        };
+        if dry_run {
+            let row = self.conn.query_row_with_params(
+                "SELECT COUNT(*) FROM commands WHERE timestamp < ?1",
+                &[cutoff],
             )?;
+            return Ok(u64::try_from(sv_to_i64(&row.values()[0])).unwrap_or(0));
         }
 
-        Ok(u64::try_from(count).unwrap_or(0))
+        // Release the write lock between batches. Keep one cutoff so rows
+        // reaching the retention age during a long prune wait for the next run.
+        let mut total = 0;
+        loop {
+            let deleted = self.prune_batch_before(&cutoff)?;
+            total += deleted;
+            if deleted < u64::from(PRUNE_BATCH_SIZE) {
+                return Ok(total);
+            }
+        }
+    }
+
+    /// Make room for a pending history write without draining the whole backlog.
+    pub(super) fn prune_expired_batch(&self, days: u64) -> Result<u64, HistoryError> {
+        match prune_cutoff(days) {
+            Some(cutoff) => self.prune_batch_before(&cutoff),
+            None => Ok(0),
+        }
+    }
+
+    fn prune_batch_before(&self, cutoff: &SqliteValue) -> Result<u64, HistoryError> {
+        const CANDIDATES: &str = "SELECT id FROM commands WHERE timestamp < ?1
+                                  ORDER BY timestamp, id LIMIT ?2";
+
+        // The at-cap writer also calls this when every row is recent. Avoid
+        // taking a write lock in that case.
+        if self
+            .conn
+            .query_with_params(
+                "SELECT 1 FROM commands WHERE timestamp < ?1 LIMIT 1",
+                std::slice::from_ref(cutoff),
+            )?
+            .is_empty()
+        {
+            return Ok(0);
+        }
+
+        let params = [cutoff.clone(), SqliteValue::Integer(i64::from(PRUNE_BATCH_SIZE))];
+        self.conn.execute("BEGIN IMMEDIATE")?;
+        let result = (|| {
+            // Keep newer children when their parent expires. Both selections
+            // see the same ids because this transaction holds the write lock.
+            self.conn.execute_with_params(
+                &format!(
+                    "UPDATE commands SET parent_command_id = NULL
+                     WHERE parent_command_id IN ({CANDIDATES})"
+                ),
+                &params,
+            )?;
+            let deleted = self.conn.execute_with_params(
+                &format!("DELETE FROM commands WHERE id IN ({CANDIDATES})"),
+                &params,
+            )?;
+            self.conn.execute("COMMIT")?;
+            Ok(deleted as u64)
+        })();
+        if result.is_err() {
+            let _ = self.conn.execute("ROLLBACK");
+        }
+        result
     }
 
     /// Compute history stats for the last `period_days` days.
@@ -1391,7 +1453,7 @@ impl HistoryDb {
         }
 
         self.repair_legacy_fsqlite_fts_if_needed()?;
-        self.ensure_cross_session_indexes()?;
+        self.ensure_history_indexes()?;
         self.ensure_fts_sync_triggers()?;
 
         Ok(())
@@ -1495,7 +1557,14 @@ impl HistoryDb {
         Ok(())
     }
 
-    fn ensure_cross_session_indexes(&self) -> Result<(), HistoryError> {
+    fn ensure_history_indexes(&self) -> Result<(), HistoryError> {
+        // SQLite checks for referencing rows on every parent delete. Without a
+        // child-key index even histories with no parent links scan all rows
+        // once per deletion.
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_commands_parent_command_id
+             ON commands(parent_command_id) WHERE parent_command_id IS NOT NULL",
+        )?;
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_commands_command_hash_outcome_timestamp
              ON commands(command_hash, outcome, timestamp)",
@@ -4726,6 +4795,48 @@ mod tests {
         let pruned = db.prune_older_than_days(7, true).unwrap();
         assert_eq!(pruned, 1);
         assert_eq!(db.count_commands().unwrap(), 1);
+    }
+
+    #[test]
+    fn prune_batches_unlink_surviving_children_and_update_full_text_search() {
+        let db = HistoryDb::open_in_memory().unwrap();
+        db.conn.execute("PRAGMA foreign_keys = ON").unwrap();
+        let old = CommandEntry {
+            timestamp: Utc::now() - Duration::days(30),
+            command: "expiredneedle".to_string(),
+            ..test_entry()
+        };
+        let parent = db.log_command(&old).unwrap();
+        let batch_size = usize::try_from(PRUNE_BATCH_SIZE).unwrap();
+        db.log_commands_batch(&vec![old; batch_size]).unwrap();
+        db.log_command(&CommandEntry {
+            parent_command_id: Some(parent),
+            ..test_entry()
+        })
+        .unwrap();
+
+        assert_eq!(
+            db.prune_older_than_days(7, true).unwrap(),
+            u64::from(PRUNE_BATCH_SIZE) + 1
+        );
+        assert_eq!(db.prune_expired_batch(7).unwrap(), u64::from(PRUNE_BATCH_SIZE));
+        assert_eq!(db.count_commands().unwrap(), 2);
+        assert_eq!(db.prune_older_than_days(7, false).unwrap(), 1);
+
+        let child = db
+            .conn
+            .query_row("SELECT parent_command_id FROM commands")
+            .unwrap();
+        assert_eq!(child.values(), &[SqliteValue::Null]);
+        assert!(db.conn.query("PRAGMA foreign_key_check").unwrap().is_empty());
+        let hits = db
+            .conn
+            .query("SELECT rowid FROM commands_fts WHERE commands_fts MATCH 'expiredneedle'")
+            .unwrap();
+        assert!(hits.is_empty());
+
+        db.conn.execute("PRAGMA query_only = ON").unwrap();
+        assert_eq!(db.prune_expired_batch(7).unwrap(), 0);
     }
 
     #[test]

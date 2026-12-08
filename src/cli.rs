@@ -18,9 +18,9 @@ use crate::evaluator::{
 use crate::exit_codes::{EXIT_DENIED, EXIT_WARNING};
 use crate::highlight::{HighlightSpan, format_highlighted_command, should_use_color};
 use crate::history::{
-    CommandEntry, ENV_HISTORY_DISABLED, ExportOptions, HistoryDb, HistoryPathSource, HistoryStats,
-    HistoryWriter, InteractiveAllowlistAuditEntry, InteractiveAllowlistOptionType, Outcome,
-    ResolvedHistoryPath, SuggestionAction, SuggestionAuditEntry,
+    CommandEntry, ENV_HISTORY_DISABLED, ExportOptions, HistoryCapacity, HistoryDb, HistoryPathSource,
+    HistoryStats, HistoryWriter, InteractiveAllowlistAuditEntry, InteractiveAllowlistOptionType,
+    Outcome, ResolvedHistoryPath, SuggestionAction, SuggestionAuditEntry,
 };
 use crate::interactive::{
     AllowlistScope, InteractiveConfig, InteractiveResult, check_interactive_available,
@@ -10416,7 +10416,13 @@ fn handle_history_command(
     action: HistoryAction,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let db_path = Some(ResolvedHistoryPath::resolve(&config.history).path);
-    let db = match HistoryDb::open_with_max_size(db_path, config.history.max_size_mb) {
+    // A stats query should not checkpoint or vacuum merely to install a write limit.
+    let opened = if matches!(&action, HistoryAction::Stats { .. }) {
+        HistoryDb::open(db_path)
+    } else {
+        HistoryDb::open_with_max_size(db_path, config.history.max_size_mb)
+    };
+    let db = match opened {
         Ok(db) => db,
         Err(err) => {
             println!("Error opening history database: {err}");
@@ -10426,7 +10432,7 @@ fn handle_history_command(
 
     match action {
         HistoryAction::Stats { days, trends, json } => {
-            history_stats(&db, days, trends, json)?;
+            history_stats(&db, days, trends, json, config.history.max_size_mb)?;
         }
         HistoryAction::Prune {
             older_than_days,
@@ -10478,18 +10484,27 @@ fn history_stats(
     days: u64,
     trends: bool,
     json: bool,
+    max_size_mb: u32,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Serialize)]
+    struct Report {
+        #[serde(flatten)]
+        stats: HistoryStats,
+        storage: HistoryCapacity,
+    }
+
     let stats = if trends {
         db.compute_stats_with_trends(days)?
     } else {
         db.compute_stats(days)?
     };
+    let storage = db.storage_capacity(max_size_mb)?;
 
     if json {
-        let output = serde_json::to_string_pretty(&stats)?;
+        let output = serde_json::to_string_pretty(&Report { stats, storage })?;
         println!("{output}");
     } else {
-        let output = format_history_stats_pretty(&stats);
+        let output = format_history_stats_pretty(&stats, &storage);
         print!("{output}");
     }
 
@@ -10993,11 +11008,21 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-fn format_history_stats_pretty(stats: &HistoryStats) -> String {
+fn format_history_stats_pretty(stats: &HistoryStats, storage: &HistoryCapacity) -> String {
     use std::fmt::Write;
 
     let mut output = String::new();
     let _ = writeln!(output, "History stats (last {} days)", stats.period_days);
+    let _ = writeln!(
+        output,
+        "Storage: {} allocated, {} reusable, {} limit",
+        format_size(storage.allocated_bytes),
+        format_size(storage.reusable_bytes),
+        format_size(storage.limit_bytes),
+    );
+    if let Some(warning) = storage.warning {
+        let _ = writeln!(output, "Warning: {warning}");
+    }
     let _ = writeln!(output, "Total commands: {}", stats.total_commands);
     let _ = writeln!(
         output,

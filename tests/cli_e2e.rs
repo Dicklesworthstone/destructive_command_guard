@@ -222,6 +222,64 @@ fn create_new_refuses_an_existing_symlink_without_touching_its_target() {
     );
 }
 
+#[test]
+fn history_stats_reports_the_configured_cap_and_reusable_pages() {
+    const LIMIT: i64 = 1024 * 1024;
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("history.db");
+    let config = temp.path().join("config.toml");
+    std::fs::write(&config, "[history]\nmax_size_mb = 1\n").unwrap();
+
+    let stats = |args: &[&str]| {
+        let result = Command::new(dcg_binary())
+            .args(["history", "stats"])
+            .args(args)
+            .env_clear()
+            .env("HOME", temp.path())
+            .env("USERPROFILE", temp.path())
+            .env("DCG_CONFIG", &config)
+            .env("DCG_HISTORY_DB", &path)
+            .env("DCG_NO_SELF_HEAL", "1")
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let initial: serde_json::Value = serde_json::from_str(&stats(&["--json"])).unwrap();
+    assert_eq!(initial["total_commands"], 0);
+    assert_eq!(initial["storage"]["limit_bytes"], LIMIT);
+    assert!(initial["storage"]["warning"].is_null());
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("BEGIN; CREATE TABLE capacity_probe(payload BLOB);").unwrap();
+    let page_size: i64 = db.query_row("PRAGMA page_size", [], |row| row.get(0)).unwrap();
+    let pages = || db.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0)).unwrap();
+    // Each row occupies a leaf page. Stop at the configured ceiling.
+    for _ in 0..LIMIT / page_size {
+        if pages() * page_size >= LIMIT {
+            break;
+        }
+        db.execute("INSERT INTO capacity_probe VALUES (zeroblob(?1))", [page_size - 300]).unwrap();
+    }
+    assert_eq!(pages() * page_size, LIMIT);
+    db.execute_batch("COMMIT;").unwrap();
+
+    let at_cap: serde_json::Value = serde_json::from_str(&stats(&["--json", "--trends"])).unwrap();
+    let storage = &at_cap["storage"];
+    assert_eq!(storage["allocated_bytes"], LIMIT);
+    assert_eq!(storage["reusable_bytes"], 0);
+    let warning = storage["warning"].as_str().expect("warning at capacity");
+    assert!(stats(&[]).contains(warning));
+
+    db.execute_batch("DROP TABLE capacity_probe;").unwrap();
+    let freed: serde_json::Value = serde_json::from_str(&stats(&["--json"])).unwrap();
+    assert_eq!(freed["storage"]["allocated_bytes"], LIMIT);
+    assert!(freed["storage"]["reusable_bytes"].as_i64().unwrap() > 0);
+    assert!(freed["storage"]["warning"].is_null());
+    assert!(!stats(&[]).contains(warning));
+}
+
 fn run_dcg_with_env(args: &[&str], envs: &[(&str, &str)]) -> std::process::Output {
     let mut cmd = Command::new(dcg_binary());
     cmd.args(args)
