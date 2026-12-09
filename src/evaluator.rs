@@ -22018,7 +22018,7 @@ fn mask_proven_interpreter_documentation_with_outcome<'a>(
 /// At most one parser per slot may outlive its optional documentation proof.
 /// The permit remains owned through timeout or panic until analysis finishes;
 /// a busy slot keeps the conservative source view instead of spawning more work.
-fn run_documentation_mask_worker<T: Send + 'static>(
+pub(crate) fn run_documentation_mask_worker<T: Send + 'static>(
     active: std::sync::Arc<std::sync::atomic::AtomicBool>,
     budget: std::time::Duration,
     analyze: impl FnOnce() -> Option<T> + Send + 'static,
@@ -71137,6 +71137,19 @@ mod tests {
                     dialect,
                 );
                 assert!(result.is_allowed(), "{dialect:?}: {result:?}");
+                for command in [
+                    format!("{embedded}\ngit branch $name"),
+                    embedded.replace("<<'EOF'", "<<EOF"),
+                    embedded.replace("\nEOF", "\nopaque(s)\nEOF"),
+                    embedded.replace("\nEOF", "\nimport os\nos.system(s)\nEOF"),
+                ] {
+                    let result = evaluate_with_pack_ids_in_dialect(
+                        &command,
+                        &["core.git", "core.filesystem"],
+                        dialect,
+                    );
+                    assert!(result.is_denied(), "{dialect:?}: {command}: {result:?}");
+                }
             }
         }
 

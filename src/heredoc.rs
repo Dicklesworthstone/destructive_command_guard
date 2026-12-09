@@ -2356,6 +2356,7 @@ fn extract_content_with_scan_view(
     // `watch '<cmd>'`, `parallel ::: '<cmd>'`, `env -S'<cmd>'`
     extract_command_string_runner_scripts(
         scan_view,
+        command,
         limits,
         start_time,
         timeout,
@@ -6213,6 +6214,7 @@ fn extract_ssh_inline_scripts(
 /// as a shell command, as the `ssh` remote command is.
 fn extract_command_string_runner_scripts(
     command: &str,
+    source: &str,
     limits: &ExtractionLimits,
     start_time: Instant,
     timeout: Duration,
@@ -6234,6 +6236,7 @@ fn extract_command_string_runner_scripts(
         });
     }
     let mut runners = 0usize;
+    let mut interpreter_literals = None;
     for tokens in &views {
         let positions = command_word_positions(command, tokens);
         let primary = primary_command_positions(command, tokens, &positions);
@@ -6247,7 +6250,19 @@ fn extract_command_string_runner_scripts(
             let dynamic_word = primary[index]
                 .then(|| tokens[index].text(command))
                 .flatten()
-                .filter(|word| word.contains(['$', '`']));
+                .filter(|word| word.contains(['$', '`']))
+                .filter(|_| {
+                    !interpreter_literals
+                        .get_or_insert_with(|| {
+                            let budget = timeout.saturating_sub(start_time.elapsed());
+                            isolated_interpreter_literals(source, limits.max_heredocs, budget)
+                        })
+                        .iter()
+                        .any(|literal| {
+                            literal.start <= tokens[index].byte_range.start
+                                && tokens[index].byte_range.end <= literal.end
+                        })
+                });
             if let Some(word) = dynamic_word
                 && let Some(output) = substitution_command_line(command, tokens, index, word)
             {
@@ -6292,6 +6307,75 @@ fn extract_command_string_runner_scripts(
             }
         }
     }
+}
+
+/// A dynamic command word can name a shell runner only where a shell reads
+/// it. In #688 the candidate was inside a triple-quoted Python string. Mining
+/// its arguments produced malformed shell programs and prevented the normal
+/// interpreter analysis from completing.
+fn isolated_interpreter_literals(
+    source: &str,
+    limit: usize,
+    budget: Duration,
+) -> Vec<Range<usize>> {
+    if source.len() > MAX_SUBSTITUTION_SOURCE_BYTES
+        || !source.contains("<<")
+        || STRUCTURAL_EXTRACTION_ACTIVE.with(std::cell::Cell::get)
+    {
+        return Vec::new();
+    }
+    thread_local! {
+        static ACTIVE: std::sync::Arc<std::sync::atomic::AtomicBool> =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    }
+    let budget = budget.min(crate::ast_matcher::protected_scan_budget_for(source.len()));
+    let source = source.to_owned();
+    crate::evaluator::run_documentation_mask_worker(
+        ACTIVE.with(std::sync::Arc::clone),
+        budget,
+        move || interpreter_runner_data_ranges(&source, limit),
+    )
+    .unwrap_or_default()
+}
+
+fn interpreter_runner_data_ranges(source: &str, limit: usize) -> Option<Vec<Range<usize>>> {
+    // Structural fallback can itself invoke this extractor. An incomplete
+    // outer parse supplies no literal-data proof.
+    let _scope = StructuralExtractionScope::enter()?;
+    let mut literals = Vec::new();
+    for (range, operator) in heredoc_bodies_with_operators(source)
+        .into_iter()
+        .take(limit)
+    {
+        // The interpreter receives stripped tabs for <<-. A proof over those
+        // bytes needs a source map before its spans can identify shell tokens.
+        if source[operator..].starts_with("<<-") {
+            continue;
+        }
+        let Some(target) = extract_heredoc_target_command(source, operator) else {
+            continue;
+        };
+        let language = ScriptLanguage::from_command(&target);
+        let Some(text) = source.get(range.clone()) else {
+            continue;
+        };
+        let body = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(text);
+        let program = range.start..range.start + body.len();
+        if !range_is_quoted_interpreter_source(source, &program, language) {
+            continue;
+        }
+        // Use the proof valid even for derived commands. Opaque calls and
+        // executable sinks retain the conservative runner scan.
+        for literal in crate::ast_matcher::inert_documentation_literal_ranges_with_data_inspection(
+            body, language, false,
+        ) {
+            literals.push(program.start + literal.start..program.start + literal.end);
+        }
+    }
+    Some(literals)
 }
 
 /// Re-spell two command shapes whose rules are anchored to a spelling a
@@ -27654,6 +27738,47 @@ EOF";
                 &mut Vec::new(),
             );
             assert!(extracted.is_empty(), "{command}: {extracted:?}");
+        }
+    }
+
+    #[test]
+    fn python_string_does_not_supply_a_dynamic_shell_runner_issue_688() {
+        let limits = ExtractionLimits {
+            timeout_ms: 5_000,
+            ..ExtractionLimits::default()
+        };
+        let body = "s = '''it's\n(( ${#links[@]} )) && $sudo rm -f -- \"${links[@]}\"'''";
+        let program = format!("python3 - <<'PY'\n{body}\nPY");
+        let ExtractionResult::Extracted(contents) = extract_content(&program, &limits) else {
+            panic!("a string assignment must permit complete extraction");
+        };
+        let [source] = contents.as_slice() else {
+            panic!("expected only the original Python program: {contents:?}");
+        };
+        assert_eq!(source.language, ScriptLanguage::Python);
+        assert_eq!(source.content, body);
+
+        for command in [
+            program.replace("<<'PY'", "<<PY"),
+            program.replace("python3 -", "sh"),
+            format!("python3 - <<'PY'\n{body}\nopaque(s)\nPY"),
+            format!("python3 - <<'PY'\n{body}\nimport os\nos.system(s)\nPY"),
+        ] {
+            let result = extract_content(&command, &limits);
+            let (ExtractionResult::Extracted(contents)
+            | ExtractionResult::Partial {
+                extracted: contents,
+                ..
+            }) = result
+            else {
+                panic!("expected the conservative runner scan: {command}: {result:?}");
+            };
+            assert!(
+                contents
+                    .iter()
+                    .any(|item| item.target_command.as_deref() == Some(DYNAMIC_RUNNER)),
+                "{command}: {contents:?}"
+            );
         }
     }
 
