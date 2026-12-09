@@ -34662,11 +34662,16 @@ fn resolve_variable_bindings(
                     return None;
                 }
                 values = Some(match mode {
-                    VariableResolution::DeleteOperand => vec![
-                        literal_assignment_value(raw)
-                            .or_else(|| mktemp_scratch_assignment_value(raw))
-                            .or_else(|| mktemp_explicit_tmp_assignment_value(raw))?,
-                    ],
+                    VariableResolution::DeleteOperand => vec![literal_assignment_value(raw)
+                        .or_else(|| {
+                            let value = mktemp_scratch_assignment_value(raw)
+                                .or_else(|| mktemp_explicit_tmp_assignment_value(raw))?;
+                            let success_required = posix_scalar_assignment(segment) == Some((name, raw))
+                                && conditional_binding_dominates_redirect(source, end, segment_start);
+                            (success_required
+                                || failed_temp_creation_has_safe_operands(source, segment_ranges, segment_start))
+                            .then_some(value)
+                        })?],
                     VariableResolution::Literal
                     | VariableResolution::RedirectLiteral
                     | VariableResolution::QuotedUseLiteral
@@ -36006,6 +36011,52 @@ fn quoted_use_loop_candidate_value(raw: &str) -> Option<String> {
 /// sites behave identically.
 const MKTEMP_SCRATCH_STAND_IN: &str = "/tmp/dcg.mktemp.scratch";
 
+/// On creation failure `mktemp` can leave a variable empty. An exact quoted
+/// operand then stays an empty pathname. An unquoted find root can disappear
+/// (defaulting to the working directory), and `"$D/sub"` could become `/sub`.
+fn failed_temp_creation_has_safe_operands(
+    source: &str,
+    ranges: &[(usize, usize)],
+    start: usize,
+) -> bool {
+    let Some(end) = ranges
+        .iter()
+        .filter(|&&(a, _)| a == start)
+        .map(|&(_, b)| b)
+        .max()
+    else {
+        return false;
+    };
+    source.get(start..end).is_some_and(|segment| {
+        let tokens = tokenize_for_shell_dialect(segment, ShellDialect::Posix);
+        // rm with only recursive/force flags has no default target. Dropping
+        // one empty operand also cannot move another word into an option value.
+        let simple_rm = tokens.first().and_then(|token| token.text(segment)) == Some("rm")
+            && tokens
+                .iter()
+                .skip(1)
+                .filter_map(|token| token.text(segment))
+                .all(|word| {
+                    !word.starts_with('-')
+                        || matches!(word, "--" | "--recursive" | "--force")
+                        || word.strip_prefix('-').is_some_and(|flags| {
+                            !flags.is_empty()
+                                && flags.bytes().all(|flag| matches!(flag, b'r' | b'R' | b'f'))
+                        })
+                });
+        tokens.iter().all(|token| {
+            token.kind == NormalizeTokenKind::Word
+                && token.text(segment).is_some_and(|word| {
+                    !word.contains('$')
+                        || (simple_rm && exact_variable_reference(word).is_some())
+                        || double_quoted_body(word)
+                            .and_then(exact_variable_reference)
+                            .is_some()
+                })
+        })
+    })
+}
+
 /// Recognize an assignment whose value is a bare `$(mktemp)` / `$(mktemp -d)`
 /// substitution and return the benign scratch stand-in path (#275).
 ///
@@ -36021,7 +36072,9 @@ fn mktemp_scratch_assignment_value(raw: &str) -> Option<String> {
         .and_then(|rest| rest.strip_suffix('"'))
         .unwrap_or(raw);
     let inner = raw.strip_prefix("$(")?.strip_suffix(')')?;
-    if inner.contains(['$', '`', '(', ')', ';', '|', '&', '<', '>', '\'', '"', '\\']) {
+    if inner.contains([
+        '$', '`', '(', ')', ';', '|', '&', '<', '>', '\'', '"', '\\', '\r', '\n',
+    ]) {
         return None;
     }
     let mut words = inner.split_ascii_whitespace();
@@ -59534,6 +59587,10 @@ mod tests {
                 r#"D=$(mktemp -d); find "$D" -delete; find /etc -delete"#,
                 r#"D=/tmp; find "$D" -delete"#,
                 r#"D=/tmp/build; find "$D/../../etc" -delete"#,
+                r#"D=$(mktemp -d -p /tmp/missing); rm -r -f "$D/sub""#,
+                r#"D=$(mktemp -d -p /tmp/missing); find $D -delete"#,
+                r#"export D=$(mktemp -d -p /tmp/missing) && rm -rf "$D/sub""#,
+                r#"D=$(mktemp -d -p /tmp/missing) X=ok && rm -rf "$D/sub""#,
             ] {
                 let result = evaluate_with_pack_ids_in_dialect(command, &["core.filesystem"], dialect);
                 assert!(result.is_denied(), "{dialect:?}: {command}: {result:?}");
@@ -59554,7 +59611,8 @@ mod tests {
             "D=/tmp/build; rm -rf \"${D}/artifacts\"",
             "D=/tmp/build; rm -rf $D",
             "W=$(mktemp -d); rm -rf \"$W\"",
-            "W=$(mktemp -d); rm -rf \"$W/work\"",
+            "W=$(mktemp -d); rm -rf $W",
+            "W=$(mktemp -d) && rm -rf \"$W/work\"",
             "A=/tmp/one; B=/tmp/two; rm -rf \"$A\" \"$B\"",
         ] {
             let result = evaluate_with_pack_ids_in_dialect(
