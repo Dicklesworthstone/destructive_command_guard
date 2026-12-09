@@ -694,6 +694,12 @@ impl<'a> SafePatternInputs<'a> {
         if deadline_exceeded(deadline) {
             return false;
         }
+        if pack.id == "system.services"
+            && self.source.parent.is_none()
+            && crate::packs::system::services::is_reboot_read_query(&self.source.command)
+        {
+            return true;
+        }
         let builtin = REGISTRY.get_entry(&pack.id).is_some();
         if builtin && let Some(decision) = pack.semantic_safe_decision(detection_input) {
             // Structural argv proofs (for example kubectl's effective dry-run
@@ -56605,6 +56611,36 @@ mod tests {
                     result.decision, expected,
                     "{dialect:?} {command}: {result:?}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn reboot_read_queries_require_the_original_complete_request() {
+        for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+            for command in ["last reboot", "cat reboot.log", "command -v reboot"] {
+                let result =
+                    evaluate_with_pack_ids_in_dialect(command, &["system.services"], dialect);
+                assert_eq!(
+                    result.decision,
+                    EvaluationDecision::Allow,
+                    "{dialect:?} {command}"
+                );
+            }
+            for command in [
+                r#"last() { "$1"; }; last reboot"#,
+                r#"cat() { "$1"; }; cat /sbin/reboot"#,
+                "PATH=/opt/other cat /sbin/reboot",
+                "/opt/other/cat /sbin/reboot",
+                "last reboot && /sbin/reboot",
+                "ssh host /sbin/reboot",
+                "echo reboot | batch",
+                "docker run alpine reboot",
+                "fastboot reboot",
+            ] {
+                let result =
+                    evaluate_with_pack_ids_in_dialect(command, &["system.services"], dialect);
+                assert!(result.is_denied(), "{dialect:?} {command}: {result:?}");
             }
         }
     }

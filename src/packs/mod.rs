@@ -1110,6 +1110,9 @@ impl Pack {
     /// pattern in another (`docker system prune`).
     #[must_use]
     pub fn check(&self, cmd: &str) -> Option<DestructiveMatch> {
+        if self.id == "system.services" && system::services::is_reboot_read_query(cmd) {
+            return None;
+        }
         // Authorization-store paths depend on leading directory changes.
         // Keep the full source for this pack's structural write proof; its
         // safe regexes already exclude shell separators and redirections.

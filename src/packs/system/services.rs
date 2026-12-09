@@ -103,6 +103,25 @@ macro_rules! ssh_option {
     };
 }
 
+/// True only for a complete, literal read or lookup. The caller must supply
+/// the original request: extracting a later `last reboot` would discard a
+/// shell function that redefined `last` to execute its argument.
+pub(crate) fn is_reboot_read_query(command: &str) -> bool {
+    static READ_QUERY: LazyCompiledRegex = LazyCompiledRegex::new(
+        r#"(?x) \A [\x20\t]*
+            (?:
+                (?:/(?:usr/)?bin/)?(?:last(?:[\x20\t]+-x)?|which|whereis)
+                    [\x20\t]+(?:--[\x20\t]+)?(?:reboot|'reboot'|"reboot")
+              | (?:type(?:[\x20\t]+-[aPt])?|command[\x20\t]+-[vV])
+                    [\x20\t]+(?:--[\x20\t]+)?(?:reboot|'reboot'|"reboot")
+              | (?:/(?:usr/)?bin/)?(?:cat|stat|ls(?:[\x20\t]+-[alhd]+)?)
+                    [\x20\t]+(?:--[\x20\t]+)?(?:[A-Za-z0-9_./-]+/)?
+                    reboot(?:[._-][A-Za-z0-9_.-]+)?
+            ) [\x20\t]* \z "#,
+    );
+    command.contains("reboot") && READ_QUERY.is_match(command)
+}
+
 /// Create the Services pack.
 #[must_use]
 pub fn create_pack() -> Pack {
@@ -520,6 +539,35 @@ mod tests {
         ] {
             assert_blocks_with_pattern(&pack, command, "shutdown");
             assert_blocks_with_severity(&pack, command, Severity::Critical);
+        }
+    }
+
+    #[test]
+    fn reboot_queries_read_one_literal_argument() {
+        let pack = create_pack();
+        for command in [
+            "last reboot",
+            "/usr/bin/last -x reboot",
+            "which -- reboot",
+            "command -v 'reboot'",
+            "type -a reboot",
+            "ls -l /sbin/reboot",
+            "cat reboot.log",
+            "stat -- /var/log/reboot.log",
+        ] {
+            assert_allows(&pack, command);
+        }
+        for command in [
+            "reboot",
+            "last reboot; /sbin/reboot",
+            "cat $(reboot)",
+            "launchctl reboot system",
+            "loginctl reboot",
+            "docker exec c reboot",
+            "kubectl exec p -- reboot",
+            "adb reboot",
+        ] {
+            assert_blocks_with_pattern(&pack, command, "reboot");
         }
     }
 
