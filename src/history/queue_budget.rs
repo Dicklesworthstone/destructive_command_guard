@@ -240,12 +240,7 @@ mod tests {
         );
         let mut db = HistoryDb::open_in_memory().unwrap();
         let mut disabled = false;
-        batch.flush(
-            &mut db,
-            None,
-            &mut disabled,
-            WorkerConfig::default().max_size_bytes,
-        );
+        batch.flush(&mut db, None, &mut disabled, &WorkerConfig::default());
         assert!(!disabled);
         assert_eq!(db.count_commands().unwrap(), 1);
         assert_eq!(budget.usage(), (0, 0));
@@ -298,8 +293,8 @@ mod tests {
         stage_commands(&writer, &receiver, &mut batch, &["kept", "rejected"]);
         assert_eq!(budget.usage().0, 2);
         let mut disabled = false;
-        let max_size = WorkerConfig::default().max_size_bytes;
-        batch.flush(&mut db, None, &mut disabled, max_size);
+        let config = WorkerConfig::default();
+        batch.flush(&mut db, None, &mut disabled, &config);
         assert!(!disabled);
         assert_eq!(budget.usage(), (0, 0));
         assert_eq!(db.count_commands().unwrap(), 1);
@@ -310,7 +305,7 @@ mod tests {
             .execute("DROP TRIGGER reject_admission_probe;")
             .unwrap();
         stage_commands(&writer, &receiver, &mut batch, &["later", "again"]);
-        batch.flush(&mut db, None, &mut disabled, max_size);
+        batch.flush(&mut db, None, &mut disabled, &config);
         assert_eq!(budget.usage(), (0, 0));
         let rows = db
             .connection()
@@ -340,8 +335,8 @@ mod tests {
         let locker = rusqlite::Connection::open(&path).unwrap();
         locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
         let mut disabled = false;
-        let max_size = WorkerConfig::default().max_size_bytes;
-        batch.flush(&mut db, Some(&path), &mut disabled, max_size);
+        let config = WorkerConfig::default();
+        batch.flush(&mut db, Some(&path), &mut disabled, &config);
         locker.execute_batch("ROLLBACK;").unwrap();
         drop(locker);
         assert!(!disabled, "ordinary contention must not disable the worker");
@@ -349,7 +344,7 @@ mod tests {
         assert_eq!(db.count_commands().unwrap(), 0);
 
         stage_commands(&writer, &receiver, &mut batch, &["survivor"]);
-        batch.flush(&mut db, Some(&path), &mut disabled, max_size);
+        batch.flush(&mut db, Some(&path), &mut disabled, &config);
         assert_eq!(budget.usage(), (0, 0));
         assert_eq!(db.count_commands().unwrap(), 1);
         let row = db
@@ -376,15 +371,15 @@ mod tests {
         // branch without injecting a storage delay or relying on host speed.
         db.connection().execute("BEGIN IMMEDIATE;").unwrap();
         let mut disabled = false;
-        let max_size = WorkerConfig::default().max_size_bytes;
-        batch.flush(&mut db, None, &mut disabled, max_size);
+        let config = WorkerConfig::default();
+        batch.flush(&mut db, None, &mut disabled, &config);
         assert!(disabled, "unavailable recovery must disable further writes");
         assert_eq!(budget.usage(), (0, 0));
         assert!(batch.entries.is_empty());
         db.connection().execute("ROLLBACK;").unwrap();
 
         stage_commands(&writer, &receiver, &mut batch, &["discarded"]);
-        batch.flush(&mut db, None, &mut disabled, max_size);
+        batch.flush(&mut db, None, &mut disabled, &config);
         assert!(disabled);
         assert_eq!(
             budget.usage(),
