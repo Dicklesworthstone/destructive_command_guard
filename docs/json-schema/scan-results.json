@@ -53,7 +53,8 @@
                   "not_a_regular_file",
                   "too_large",
                   "no_extractor",
-                  "read_error"
+                  "read_error",
+                  "invalid_json"
                 ],
                 "description": "Why the file was skipped"
               }

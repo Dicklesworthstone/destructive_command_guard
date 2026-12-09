@@ -3656,7 +3656,7 @@ fn keyword_contains_whitespace(keyword: &str) -> bool {
 }
 
 #[inline]
-fn keyword_matches_substring(haystack: &str, keyword: &str) -> bool {
+pub(crate) fn keyword_matches_substring(haystack: &str, keyword: &str) -> bool {
     if keyword.is_empty() {
         return false;
     }

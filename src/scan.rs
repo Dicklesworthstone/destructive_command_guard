@@ -309,6 +309,8 @@ pub enum SkipReason {
     NoExtractor,
     /// `std::fs::read` failed (permission change, disk error).
     ReadError,
+    /// The package manifest could not be parsed as JSON.
+    InvalidJson,
 }
 
 /// Complete scan output (stable JSON schema).
@@ -337,9 +339,37 @@ pub struct ScanEvalContext {
     pub enabled_keywords: Vec<&'static str>,
     pub ordered_packs: Vec<String>,
     pub keyword_index: Option<crate::packs::EnabledKeywordIndex>,
+    windows_packs: Option<ScanPacks>,
     pub compiled_overrides: crate::config::CompiledOverrides,
     pub allowlists: crate::allowlist::LayeredAllowlist,
     pub heredoc_settings: HeredocSettings,
+}
+
+#[derive(Debug)]
+struct ScanPacks {
+    enabled_keywords: Vec<&'static str>,
+    ordered_packs: Vec<String>,
+    keyword_index: Option<crate::packs::EnabledKeywordIndex>,
+}
+
+impl ScanPacks {
+    fn new(ids: &HashSet<String>, external_store: &crate::packs::ExternalPackStore) -> Self {
+        let mut enabled_keywords = REGISTRY.collect_enabled_keywords(ids);
+        let mut ordered_packs = REGISTRY.expand_enabled_ordered(ids);
+        let has_external =
+            external_store.extend_evaluation(ids, &mut enabled_keywords, &mut ordered_packs);
+        // The keyword index only covers built-in packs.
+        let keyword_index = if has_external {
+            None
+        } else {
+            REGISTRY.build_enabled_keyword_index(&ordered_packs)
+        };
+        Self {
+            enabled_keywords,
+            ordered_packs,
+            keyword_index,
+        }
+    }
 }
 
 /// Minimum heredoc-extraction timeout the scan path enforces (milliseconds).
@@ -355,8 +385,6 @@ pub const SCAN_HEREDOC_MIN_TIMEOUT_MS: u64 = 200;
 impl ScanEvalContext {
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
-        let mut enabled_packs: HashSet<String> = config.enabled_pack_ids();
-        let mut enabled_keywords = REGISTRY.collect_enabled_keywords(&enabled_packs);
         let compiled_overrides = config.overrides.compile();
         let allowlists = crate::load_default_allowlists();
         let mut heredoc_settings = config.heredoc_settings();
@@ -370,27 +398,20 @@ impl ScanEvalContext {
         let external_store = crate::packs::load_external_packs(&external_paths);
 
         // Auto-enable the external packs the configuration leaves enabled (#588).
-        enabled_packs.extend(config.enabled_external_pack_ids(external_store, None));
-
-        // Build ordered pack list AFTER external packs are loaded, and merge
-        // their keywords.
-        let mut ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
-        let has_external_packs = external_store.extend_evaluation(
-            &enabled_packs,
-            &mut enabled_keywords,
-            &mut ordered_packs,
-        );
-        // Disable keyword index when external packs are present.
-        let keyword_index = if has_external_packs {
-            None
-        } else {
-            REGISTRY.build_enabled_keyword_index(&ordered_packs)
-        };
+        let external = config.enabled_external_pack_ids(external_store, None);
+        let mut base_ids = config.enabled_pack_ids();
+        let mut windows_ids = config.enabled_pack_ids_for_payload(true);
+        base_ids.extend(external.iter().cloned());
+        windows_ids.extend(external);
+        let base = ScanPacks::new(&base_ids, external_store);
+        let windows_packs =
+            (windows_ids != base_ids).then(|| ScanPacks::new(&windows_ids, external_store));
 
         Self {
-            enabled_keywords,
-            ordered_packs,
-            keyword_index,
+            enabled_keywords: base.enabled_keywords,
+            ordered_packs: base.ordered_packs,
+            keyword_index: base.keyword_index,
+            windows_packs,
             compiled_overrides,
             allowlists,
             heredoc_settings,
@@ -460,17 +481,34 @@ pub fn evaluate_extracted_command(
             std::env::current_dir().ok().map(|cwd| cwd.join(candidate))
         }
     };
-    let evaluate = |command: &str, allowlists: &crate::allowlist::LayeredAllowlist| {
-        evaluate_command_with_pack_order_at_path_in_dialect(
-            command,
+    let dialect = shell_dialect_for_extractor_id(&extracted.extractor_id);
+    let windows = ctx
+        .windows_packs
+        .as_ref()
+        .filter(|_| matches!(dialect, ShellDialect::PowerShell | ShellDialect::Cmd));
+    let (keywords, packs, index) = match windows {
+        Some(view) => (
+            &view.enabled_keywords,
+            &view.ordered_packs,
+            view.keyword_index.as_ref(),
+        ),
+        None => (
             &ctx.enabled_keywords,
             &ctx.ordered_packs,
             ctx.keyword_index.as_ref(),
+        ),
+    };
+    let evaluate = |command: &str, allowlists: &crate::allowlist::LayeredAllowlist| {
+        evaluate_command_with_pack_order_at_path_in_dialect(
+            command,
+            keywords,
+            packs,
+            index,
             &ctx.compiled_overrides,
             allowlists,
             &ctx.heredoc_settings,
             project_path.as_deref(),
-            shell_dialect_for_extractor_id(&extracted.extractor_id),
+            dialect,
         )
     };
     // A warn/log/ask first match must not hide a later deny (#498).
@@ -828,6 +866,10 @@ pub fn scan_paths_with_progress(
     };
     let mut findings: Vec<ScanFinding> = Vec::new();
     let mut max_findings_reached = false;
+    let windows_keywords = ctx
+        .windows_packs
+        .as_ref()
+        .map_or(&ctx.enabled_keywords, |view| &view.enabled_keywords);
 
     for (file_idx, file) in files.iter().enumerate() {
         // Report progress
@@ -897,7 +939,6 @@ pub fn scan_paths_with_progress(
 
         let content = String::from_utf8_lossy(&bytes);
         let file_label = file.to_string_lossy();
-        files_scanned += 1;
 
         // Extract commands using appropriate extractor(s)
         let mut extracted: Vec<ExtractedCommand> = Vec::new();
@@ -935,10 +976,11 @@ pub fn scan_paths_with_progress(
         }
 
         if is_azure {
-            extracted.extend(extract_azure_pipelines_from_str(
+            extracted.extend(extract_azure_pipelines_with_keywords(
                 &file_label,
                 &content,
                 &ctx.enabled_keywords,
+                windows_keywords,
             ));
         }
 
@@ -959,11 +1001,20 @@ pub fn scan_paths_with_progress(
         }
 
         if is_package_json {
-            extracted.extend(extract_package_json_from_str(
-                &file_label,
-                &content,
-                &ctx.enabled_keywords,
-            ));
+            match serde_json::from_slice(&bytes) {
+                Ok(manifest) => extracted.extend(extract_package_scripts(
+                    &file_label,
+                    &content,
+                    &manifest,
+                    &ctx.enabled_keywords,
+                )),
+                Err(error) => {
+                    tracing::warn!(path = %file_label, %error, "Skipping invalid package.json");
+                    files_skipped += 1;
+                    record_skip(&mut skipped, file, SkipReason::InvalidJson);
+                    continue;
+                }
+            }
         }
 
         if is_terraform {
@@ -986,7 +1037,7 @@ pub fn scan_paths_with_progress(
             extracted.extend(extract_powershell_from_str(
                 &file_label,
                 &content,
-                &ctx.enabled_keywords,
+                windows_keywords,
             ));
         }
 
@@ -994,10 +1045,11 @@ pub fn scan_paths_with_progress(
             extracted.extend(extract_batch_from_str(
                 &file_label,
                 &content,
-                &ctx.enabled_keywords,
+                windows_keywords,
             ));
         }
 
+        files_scanned += 1;
         commands_extracted += extracted.len();
 
         for cmd in extracted {
@@ -2520,12 +2572,21 @@ fn is_azure_pipelines_path(path: &Path) -> bool {
 /// - `pwsh`: Runs `PowerShell` Core script
 ///
 /// Each can be inline or multi-line using YAML block scalars.
-#[allow(clippy::too_many_lines)]
 #[must_use]
 pub fn extract_azure_pipelines_from_str(
     file: &str,
     content: &str,
     enabled_keywords: &[&'static str],
+) -> Vec<ExtractedCommand> {
+    extract_azure_pipelines_with_keywords(file, content, enabled_keywords, enabled_keywords)
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_azure_pipelines_with_keywords(
+    file: &str,
+    content: &str,
+    base_keywords: &[&'static str],
+    windows_keywords: &[&'static str],
 ) -> Vec<ExtractedCommand> {
     let lines: Vec<&str> = content.lines().collect();
     let mut out = Vec::new();
@@ -2590,6 +2651,12 @@ pub fn extract_azure_pipelines_from_str(
             idx += 1;
             continue;
         };
+        let enabled_keywords =
+            if shell_dialect_for_extractor_id(extractor_id) == ShellDialect::PowerShell {
+                windows_keywords
+            } else {
+                base_keywords
+            };
 
         // Handle block scalar (| or >)
         if value.starts_with('|') || value.starts_with('>') {
@@ -3444,7 +3511,9 @@ fn extract_powershell_command_line(
     // raw keyword prefilter cannot prove such a line irrelevant. Retain it and
     // let the dialect-aware evaluator decode syntax-role tokens.
     if !enabled_keywords.is_empty()
-        && !contains_any_keyword(candidate, enabled_keywords)
+        && !enabled_keywords
+            .iter()
+            .any(|kw| crate::packs::keyword_matches_substring(candidate, kw))
         && !candidate.contains('`')
     {
         return None;
@@ -3585,7 +3654,9 @@ fn extract_batch_command_line(
     // A caret can obfuscate the command or an option, so retain caret-bearing
     // executable lines even when no raw enabled keyword survives.
     if !enabled_keywords.is_empty()
-        && !contains_any_keyword(candidate, enabled_keywords)
+        && !enabled_keywords
+            .iter()
+            .any(|kw| crate::packs::keyword_matches_substring(candidate, kw))
         && !candidate.contains('^')
     {
         return None;
@@ -3680,17 +3751,24 @@ pub fn extract_package_json_from_str(
     content: &str,
     enabled_keywords: &[&'static str],
 ) -> Vec<ExtractedCommand> {
+    serde_json::from_str(content).map_or_else(
+        |_| Vec::new(),
+        |manifest| extract_package_scripts(file, content, &manifest, enabled_keywords),
+    )
+}
+
+fn extract_package_scripts(
+    file: &str,
+    content: &str,
+    manifest: &serde_json::Value,
+    enabled_keywords: &[&'static str],
+) -> Vec<ExtractedCommand> {
     const EXTRACTOR_ID: &str = "package_json.script";
 
     let mut out = Vec::new();
 
-    // Parse JSON
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(content) else {
-        return out;
-    };
-
     // Extract scripts object
-    let Some(scripts) = json.get("scripts").and_then(|s| s.as_object()) else {
+    let Some(scripts) = manifest.get("scripts").and_then(|s| s.as_object()) else {
         return out;
     };
 
@@ -7636,6 +7714,97 @@ RUN echo "path\\with\\backslashes" && rm -rf /tmp"#;
             redact: ScanRedactMode::None,
             truncate: 0,
         }
+    }
+
+    #[test]
+    fn scan_windows_files_and_azure_steps_use_their_shells_packs() {
+        let temp = tempfile::tempdir().unwrap();
+        let ps = temp.path().join("clean.ps1");
+        let batch = temp.path().join("clean.cmd");
+        let azure = temp.path().join("azure-pipelines.yml");
+        std::fs::write(
+            &ps,
+            "ReMoVe-ItEm -Recurse -Force C:\\app\nri -r -fo C:\\app\n",
+        )
+        .unwrap();
+        std::fs::write(&batch, "rD /s /q C:\\app\ndEl /s /q C:\\app\n").unwrap();
+        std::fs::write(
+            &azure,
+            "steps:\n  - pwsh: 'Remove-Item -Recurse -Force C:\\app'\n  - bash: 'del /s /q C:\\app'\n",
+        ).unwrap();
+
+        let opts = scan_options_with_max_size(1_000_000);
+        let mut cfg = default_config();
+        let scan = |paths: &[PathBuf], cfg: &Config| {
+            scan_paths(
+                paths,
+                &opts,
+                cfg,
+                &ScanEvalContext::from_config(cfg),
+                &[],
+                &[],
+                None,
+            )
+            .unwrap()
+        };
+        let report = scan(&[ps, batch.clone(), azure], &cfg);
+        let hits: Vec<_> = report
+            .findings
+            .iter()
+            .map(|f| (f.extractor_id.as_str(), f.line))
+            .collect();
+        assert_eq!(
+            hits,
+            [
+                ("azure_pipelines.pwsh", 2),
+                ("batch.script", 1),
+                ("batch.script", 2),
+                ("powershell.script", 1),
+                ("powershell.script", 2),
+            ]
+        );
+        if !cfg!(windows) {
+            // The neighboring Bash step does not acquire Windows keywords.
+            assert_eq!(report.summary.commands_extracted, 5);
+        }
+        cfg.packs.disabled.push("windows".to_string());
+        assert!(scan(&[batch], &cfg).findings.is_empty());
+    }
+
+    #[test]
+    fn scan_reports_malformed_package_json_and_accepts_a_manifest_without_scripts() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("package.json");
+        let opts = scan_options_with_max_size(1_000_000);
+        let cfg = default_config();
+        let ctx = ScanEvalContext::from_config(&cfg);
+        let scan = || {
+            scan_paths(
+                std::slice::from_ref(&file),
+                &opts,
+                &cfg,
+                &ctx,
+                &[],
+                &[],
+                None,
+            )
+            .unwrap()
+        };
+        for invalid in [
+            b"{\"scripts\":".as_slice(),
+            b"{\"name\":\"\xFF\"}".as_slice(),
+        ] {
+            std::fs::write(&file, invalid).unwrap();
+            let summary = scan().summary;
+            assert_eq!((summary.files_scanned, summary.files_skipped), (0, 1));
+            assert_eq!(summary.skipped.len(), 1);
+            assert_eq!(summary.skipped[0].path, file.to_string_lossy());
+            assert_eq!(summary.skipped[0].reason, SkipReason::InvalidJson);
+        }
+        std::fs::write(&file, r#"{"name":"a"}"#).unwrap();
+        let summary = scan().summary;
+        assert_eq!((summary.files_scanned, summary.files_skipped), (1, 0));
+        assert!(summary.skipped.is_empty());
     }
 
     #[test]
