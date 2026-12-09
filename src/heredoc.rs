@@ -10880,6 +10880,44 @@ fn inert_interpreter_stdin_body(command: &str, heredoc: &ActiveHeredoc) -> Optio
     .then_some(body_start..body_end)
 }
 
+/// Boundaries at which a POSIX pack must start a fresh reading of shell
+/// syntax. A quoted interpreter body still gets its conservative shell scan,
+/// but quotes in the program or its delimiter cannot extend into the caller.
+pub(crate) fn interpreter_stdin_segment_boundaries(command: &str) -> Vec<usize> {
+    if !command.contains("<<") {
+        return Vec::new();
+    }
+    let Some(heredocs) = active_heredocs(command) else {
+        return Vec::new();
+    };
+    if heredocs.is_empty() || heredocs.len() > ExtractionLimits::structural_scan().max_heredocs {
+        return Vec::new();
+    }
+    let bash = crate::context::heredoc_body_ranges(command, crate::context::HeredocRules::Bash);
+    let dash = crate::context::heredoc_body_ranges(command, crate::context::HeredocRules::Dash);
+    let mut boundaries = Vec::new();
+    for heredoc in &heredocs {
+        let Some(body) = inert_interpreter_stdin_body(command, heredoc) else {
+            continue;
+        };
+        // A nested heredoc may be inside a quoted substitution word. Cutting
+        // that word apart would lose the enclosing shell syntax. Both shells
+        // must agree that this program and its terminator stand on their own.
+        if let Some(layout) = bash.iter().find(|layout| {
+            layout.top_level
+                && layout.range.start <= body.start
+                && body.end <= layout.range.end
+                && command[layout.range.start..body.start].trim().is_empty()
+                && dash.contains(layout)
+        }) {
+            boundaries.extend([layout.range.start, body.end, layout.range.end]);
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    boundaries
+}
+
 /// A view for consumers asking only about OUTER shell syntax. A proven,
 /// quoted non-shell interpreter body cannot contribute a shell substitution
 /// or contradict the hook's shell label (#520, #523). Keep its byte offsets

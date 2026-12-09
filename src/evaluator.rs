@@ -31133,8 +31133,6 @@ fn evaluate_packs_with_allowlists_at_depth(
     } else {
         dialect_semantic_masked.as_ref()
     };
-    let core_git_segment_ranges =
-        command_segment_ranges_in_dialect(core_git_command, shell_dialect);
     let core_git_offset = if core_git_atomic_view.is_some() {
         compute_normalized_offset(core_git_atomic_source.as_ref(), core_git_command)
     } else if shell_dialect == crate::normalize::ShellDialect::Unknown {
@@ -31147,13 +31145,48 @@ fn evaluate_packs_with_allowlists_at_depth(
     } else {
         dialect_semantic_masked.as_ref()
     };
-    let core_filesystem_segment_ranges =
-        command_segment_ranges_in_dialect(core_filesystem_command, shell_dialect);
     let core_filesystem_offset = if shell_dialect == crate::normalize::ShellDialect::Unknown {
         normalized_offset
     } else {
         Some(0)
     };
+    let stdin_boundaries = if matches!(shell_dialect, ShellDialect::Posix | ShellDialect::Unknown) {
+        crate::heredoc::interpreter_stdin_segment_boundaries(original_command)
+    } else {
+        Vec::new()
+    };
+    let core_ranges = |view: &str, offset: Option<usize>| {
+        // The boundaries refer to the original bytes. Only a length-preserving
+        // view with that same origin can use them; other views keep their own
+        // segmentation. Every byte, including interpreter source, is scanned.
+        if stdin_boundaries.is_empty()
+            || offset != Some(0)
+            || view.len() != original_len
+            || !stdin_boundaries
+                .iter()
+                .all(|&cut| view.is_char_boundary(cut))
+        {
+            return command_segment_ranges_in_dialect(view, shell_dialect);
+        }
+        let mut ranges = Vec::new();
+        let mut start = 0;
+        for end in stdin_boundaries
+            .iter()
+            .copied()
+            .chain(std::iter::once(view.len()))
+        {
+            ranges.extend(
+                command_segment_ranges(&view[start..end])
+                    .into_iter()
+                    .map(|(a, b)| (start + a, start + b)),
+            );
+            start = end;
+        }
+        ranges
+    };
+    let core_git_segment_ranges = core_ranges(core_git_command, core_git_offset);
+    let core_filesystem_segment_ranges =
+        core_ranges(core_filesystem_command, core_filesystem_offset);
     // Wrangler's semantic decoder needs the exact caller-proven quote and
     // escape syntax (not generic normalization) to distinguish executable
     // npm runner payloads and JavaScript entrypoints from inert argv data.
@@ -71042,6 +71075,38 @@ mod tests {
             .as_ref()
             .and_then(|info| info.pattern_name.as_deref())
             .map(str::to_string)
+        }
+
+        #[test]
+        fn interpreter_quotes_end_at_the_heredoc_boundary_issue_688() {
+            let header = "python3 - <<'EOF'\ns = '''it's'''\nopen('f','w').write(s)\nEOF";
+            for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+                for (tail, allowed) in [
+                    ("rm -rf /tmp/probe", true),
+                    ("rm -rf /etc/probe", false),
+                    ("rm -rf /tmp/probe && rm -rf /", false),
+                    ("git reset --hard", false),
+                ] {
+                    let command = format!("{header}\n{tail}");
+                    let result = evaluate_with_pack_ids_in_dialect(
+                        &command,
+                        &["core.git", "core.filesystem"],
+                        dialect,
+                    );
+                    if allowed {
+                        assert!(result.is_allowed(), "{dialect:?}: {command}: {result:?}");
+                    } else {
+                        assert!(result.is_denied(), "{dialect:?}: {command}: {result:?}");
+                    }
+                }
+                let embedded = "python3 - <<'EOF'\ns = '''it's\n(( ${#links[@]} )) && $sudo rm -f -- \"${links[@]}\"'''\nEOF";
+                let result = evaluate_with_pack_ids_in_dialect(
+                    embedded,
+                    &["core.git", "core.filesystem"],
+                    dialect,
+                );
+                assert!(result.is_allowed(), "{dialect:?}: {result:?}");
+            }
         }
 
         /// `branch-dynamic-token`'s entire evidence is an unquoted expansion
