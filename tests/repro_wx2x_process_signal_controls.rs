@@ -139,33 +139,20 @@ fn the_pack_is_not_enabled_by_default() {
     }
 }
 
-/// Known false positive (bd-2mli): the semantic proof accepts an unquoted
-/// `$(< pidfile)`, but some evaluator view hides that body from it, so the
-/// unquoted spelling is still denied. The quoted spelling is in the corpus as
-/// an allow. This pins today's behaviour so a fix shows up as a deliberate
-/// change here, not as a silent flip.
+/// The recorded-file proof belongs to the process pack. Disabling script
+/// extraction must preserve the distinction between a file and a lookup.
 #[test]
-fn unquoted_redirect_substitution_pidfile_is_still_denied() {
-    for command in [
-        "kill $(< /tmp/job.pid)",
-        "kill $( < /tmp/job.pid )",
-        "kill -TERM $(< /tmp/job.pid)",
+fn literal_pidfile_reads_with_the_extractor_disabled() {
+    for (command, decision) in [
+        ("kill $(< /tmp/job.pid)", "allow"),
+        ("kill -9 $(<job.pid) 2>/dev/null", "allow"),
+        ("kill $(< x) $(pgrep y)", "deny"),
+        ("kill $(< $(pgrep y))", "deny"),
     ] {
-        let verdict = verdict(command, "system.processes", true);
-        assert_eq!(
-            verdict["rule_id"].as_str(),
-            Some("system.processes:kill-computed-pids"),
-            "{command:?}: {verdict}"
-        );
-    }
-    for command in [
-        "kill \"$(< /tmp/job.pid)\"",
-        "kill -9 \"$(<job.pid)\" 2>/dev/null",
-    ] {
-        let verdict = verdict(command, "system.processes", true);
+        let verdict = verdict(command, "system.processes", false);
         assert_eq!(
             verdict["decision"].as_str(),
-            Some("allow"),
+            Some(decision),
             "{command:?}: {verdict}"
         );
     }

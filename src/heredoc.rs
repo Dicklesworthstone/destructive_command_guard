@@ -605,6 +605,8 @@ fn respelled_command_may_be_present(command: &str) -> bool {
 /// `$(…)`, `${…}` and backquoted parts belong to it (`2>$(mktemp) -c`). Text
 /// inside quotes is never taken for a redirect, so a quoted payload reads the
 /// same in both.
+/// Bash's `$(<file)` produces an argv word from the file. Preserve that
+/// substitution when its entire body is a single literal file read.
 ///
 /// A comment (`#` starting a word) runs to the end of its line, or inside
 /// backquotes to the closing one, and is skipped: its quotes quote nothing,
@@ -647,6 +649,17 @@ fn blank_local_redirects(command: &str) -> Option<String> {
             && !matches!(index.checked_sub(1).map(|at| bytes[at]), Some(b')' | b'\r'))
         {
             index = comment_end(bytes, index, backquoted);
+            continue;
+        }
+        if byte == b'$'
+            && bytes.get(index + 1) == Some(&b'(')
+            && let Some(end) = literal_file_read_end(command, index + 2)
+        {
+            // Blanking the only operation in the substitution invents an
+            // empty command. The pidfile proof would then see `kill $()`
+            // when the caller supplied `kill $(< /tmp/job.pid)` (bd-2mli).
+            index = end;
+            word_start = false;
             continue;
         }
         // A redirect may also follow a word directly (`sh>/dev/null -c …`
@@ -779,11 +792,33 @@ fn local_redirect_word_end(bytes: &[u8], start: usize) -> Option<usize> {
     (index > target_start).then_some(index)
 }
 
+/// Offset after the closing parenthesis of `$(< literal-file)`, given the
+/// offset just after `$(`. Additional words, expansions, or other redirects
+/// leave the ordinary redirect scan in charge.
+fn literal_file_read_end(command: &str, body_start: usize) -> Option<usize> {
+    let body = command[body_start..].trim_start_matches([' ', '\t']);
+    let target = body.strip_prefix('<')?;
+    if target.starts_with(['<', '>', '&', '(']) {
+        return None;
+    }
+    let end = local_redirect_word_end(body.as_bytes(), 0)?;
+    let tail = body[end..].trim_start_matches([' ', '\t']);
+    if !tail.starts_with(')') {
+        return None;
+    }
+    let raw = body[1..end].trim_start_matches([' ', '\t']);
+    if raw.starts_with('#') || crate::normalize::decode_posix_literal_word(raw)?.is_empty() {
+        return None;
+    }
+    Some(command.len() - tail.len() + 1)
+}
+
 /// The argv view of a POSIX command: every redirection its shell performs is
 /// blank-filled, so each simple command reads as the words its program
 /// receives. That is each redirect word [`blank_local_redirects`] finds
 /// (`prog>/dev/null`, `2>&1`, `<<<x`), and each heredoc whole: its operator
-/// and delimiter word, its body and its terminator line.
+/// and delimiter word, its body and its terminator line. A sole literal file
+/// read in `$(<file)` remains the source of that argv word.
 ///
 /// A redirect is not an argument wherever it stands, but a rule that reads
 /// argv positions sees it as one: before the command word (`>log prog …`),
@@ -28041,6 +28076,12 @@ EOF";
             ("a>l b", Some("a   b")),
             ("a 2>\"x y\" b", Some("a         b")),
             ("echo 'x > y' \"a <b\"", None),
+            // A file-only command substitution supplies an argument. A real
+            // redirect in the outer command or an executable child still goes.
+            ("kill $(< job.pid)", None),
+            ("kill $( < 'job pid' ) 2>log", Some("kill $( < 'job pid' )      ")),
+            ("echo $(<file wc)", Some("echo $(      wc)")),
+            ("echo $(< \"$file\")", Some("echo $(         )")),
             ("cat <<EOF", None),
             // Seventh review: a here-string is a redirect, and a target's
             // `$(…)`, backquotes and `${…}` belong to it, blanks and all.

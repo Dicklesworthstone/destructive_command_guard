@@ -36,6 +36,9 @@ deny	sudo kill -HUP 4321 -1
 deny	ssh build-1 'kill 12345 -1'
 # Computed PIDs
 deny	kill $(pgrep -f verify_loop)
+deny	kill $(< x) $(pgrep y)
+deny	kill $(< $(pgrep y))
+deny	kill $(< job.pid); kill $(pgrep -f other)
 deny	kill -9 $(lsof -t -i:3000)
 deny	kill -TERM `pgrep rustc`
 deny	kill $(ps -o ppid= -p 1234)
@@ -131,6 +134,11 @@ allow	kill -TERM "$PID"
 allow	kill "$(cat /tmp/job.pid)"
 allow	kill -TERM $(cat "$S/lane.pid")
 allow	kill "$(< /tmp/job.pid)"
+allow	kill $(< /tmp/job.pid)
+allow	kill $( < "/tmp/job.pid" )
+allow	kill -TERM $(< /tmp/job.pid)
+allow	true; kill $(< /tmp/job.pid)
+allow	kill -9 "$( <job.pid)" 2>/dev/null
 allow	kill $(cat /var/tmp/w/gate.pid) 2>/dev/null; ls
 allow	kill -TERM -12345
 allow	kill -- -12345
