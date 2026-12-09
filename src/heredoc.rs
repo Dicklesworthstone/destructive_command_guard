@@ -77,7 +77,7 @@ macro_rules! shell_option_after_c_re {
 /// quote-aware scanner so we can suppress obvious false positives inside quoted
 /// literals (commit messages, search patterns, etc.) without introducing false
 /// negatives for real shell syntax (including `$()`/backtick substitutions).
-const HEREDOC_TRIGGER_PATTERNS: [&str; 31] = [
+const HEREDOC_TRIGGER_PATTERNS: [&str; 32] = [
     // Inline interpreter execution. These patterns intentionally allow:
     // - interleaved flags (python -I -c, bash --norc -c)
     // - combined short-flag clusters (bash -lc, node -pe, perl -pi -e)
@@ -107,6 +107,9 @@ const HEREDOC_TRIGGER_PATTERNS: [&str; 31] = [
     // Node does, so the identical payload must reach the identical rules; before
     // this, swapping `node` for `bun` was a one-word bypass of a live deny.
     r#"\b(?:bun|deno)[0-9.]*(?:\.exe)?\b["']?(?:\s+(?:--\S+|-[A-Za-z]+(?:[:.=]\S*)?)(?:\s+(?:[0-9]\S*|\S*[:/\\]\S*|[A-Za-z][A-Za-z0-9_]*))?)*\s+['\x22]?-[A-Za-z]*[ep][A-Za-z]*(?:\s|['"]|$)"#,
+    // A TypeScript runner may have a package version, a redirection, or
+    // options before its code flag. The token walk establishes ownership.
+    r#"\b(?:tsx|ts-node)(?:\.exe)?(?:@[A-Za-z0-9.+^~*-]+)?['"]?\s+"#,
     // Bun's `exec` subcommand hands its argument to a shell, so it is an inline
     // shell payload under a subcommand rather than a flag (issue #397).
     // The optional quote matches `subcommand_inline_payload`, which dequotes the
@@ -1169,7 +1172,10 @@ impl ScriptLanguage {
             Self::Perl
         } else if matches_interpreter("node") || matches_interpreter("nodejs") {
             Self::JavaScript
-        } else if matches_interpreter("deno") || matches_interpreter("bun") {
+        } else if matches_interpreter("deno")
+            || matches_interpreter("bun")
+            || matches!(cmd_base, "tsx" | "ts-node")
+        {
             Self::TypeScript
         } else if matches_interpreter("php") {
             Self::Php
@@ -2209,6 +2215,15 @@ fn extract_content_with_scan_view(
         };
     }
 
+    extract_typescript_inline_scripts(
+        scan_view,
+        limits,
+        start_time,
+        timeout,
+        &mut extracted,
+        &mut skip_reasons,
+    );
+
     // Extract Windows inline wrappers (cmd /c|/k, iex/Invoke-Expression, -EncodedCommand)
     extract_windows_inline_scripts(
         scan_view,
@@ -2834,6 +2849,161 @@ fn posix_shell_inline_source_start(
             option_value = flags.ends_with(['o', 'O']);
         } else {
             return has_code_flag.then_some(start);
+        }
+    }
+    None
+}
+
+/// Resolve the TypeScript CLI at the head of a simple command. With npx,
+/// only the first package operand selects the program. Later arguments belong
+/// to that package, even when one happens to be named tsx or ts-node.
+fn typescript_runner<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<(usize, &'a str)> {
+    let first = words.next()?;
+    let basename = |word: &'a str| {
+        let word = unquoted_word(word);
+        let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        name.strip_suffix(".exe").unwrap_or(name)
+    };
+    match basename(first) {
+        name @ ("tsx" | "ts-node") => Some((0, name)),
+        "npx" => {
+            let mut options = true;
+            for (index, word) in words.enumerate() {
+                match unquoted_word(word) {
+                    "--yes" | "-y" | "--no-install" if options => continue,
+                    "--" if options => options = false,
+                    package => {
+                        // An npm package spec is not an executable path. A
+                        // scoped package, repository, URL or alias may expose
+                        // a completely different CLI with the same basename.
+                        let name = if let Some((name, version)) = package.split_once('@') {
+                            if version.is_empty()
+                                || !version.bytes().all(|b| {
+                                    b.is_ascii_alphanumeric()
+                                        || matches!(b, b'.' | b'-' | b'+' | b'^' | b'~' | b'*')
+                                })
+                            {
+                                return None;
+                            }
+                            name
+                        } else {
+                            package
+                        };
+                        return matches!(name, "tsx" | "ts-node").then_some((index + 1, name));
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Read the source operand from the runner's argv. A filename or `--` ends
+/// option processing; a later `-e` belongs to the script. Reuse the inline
+/// source decoder so quoting, size limits and unresolved words have the same
+/// treatment as the other interpreters.
+fn extract_typescript_inline_scripts(
+    command: &str,
+    limits: &ExtractionLimits,
+    start_time: Instant,
+    timeout: Duration,
+    extracted: &mut Vec<ExtractedContent>,
+    skip_reasons: &mut Vec<SkipReason>,
+) {
+    use crate::normalize::NormalizeTokenKind;
+
+    if !command.contains("tsx") && !command.contains("ts-node") {
+        return;
+    }
+    let redirects = blank_local_redirects(command);
+    let view = redirects.as_deref().unwrap_or(command);
+    let tokens = crate::normalize::tokenize_for_normalization(view);
+    let positions = command_word_positions(view, &tokens);
+    let primary = primary_command_positions(view, &tokens, &positions);
+    for (start, _) in primary.iter().enumerate().filter(|(_, at)| **at) {
+        if record_timeout_if_needed(start_time, timeout, limits.timeout_ms, skip_reasons) {
+            return;
+        }
+        let mut words = tokens[start..]
+            .iter()
+            .take_while(|token| token.kind == NormalizeTokenKind::Word);
+        let Some((offset, name)) =
+            typescript_runner(words.clone().filter_map(|token| token.text(view)))
+        else {
+            continue;
+        };
+        let Some(runner) = words.nth(offset) else {
+            continue;
+        };
+        let Some(argument) = typescript_eval_argument(view, name, words) else {
+            continue;
+        };
+        if argument.is_empty() {
+            continue;
+        }
+        let program = inline_program_at(command, argument.start, argument, skip_reasons);
+        if program.content.len() > limits.max_body_bytes {
+            skip_reasons.push(SkipReason::ExceededSizeLimit {
+                actual: program.content.len(),
+                limit: limits.max_body_bytes,
+            });
+            continue;
+        }
+        let source = ExtractedContent {
+            content: program.content.into_owned(),
+            language: ScriptLanguage::TypeScript,
+            delimiter: None,
+            byte_range: runner.byte_range.start..program.word_range.end,
+            content_range: program.content_range,
+            word_range: program.resolved.then_some(program.word_range),
+            quoted: true,
+            heredoc_type: None,
+            target_command: Some(name.to_string()),
+            additional_execution_target: None,
+        };
+        // The legacy Node locator can match the "node" suffix in "ts-node".
+        // Correct its source identity without charging the budget a second time.
+        if let Some(old) = extracted.iter_mut().find(|old| {
+            runner.byte_range.contains(&old.byte_range.start)
+                && old.byte_range.end == source.byte_range.end
+        }) {
+            *old = source;
+        } else if extracted.len() >= limits.max_heredocs {
+            skip_reasons.push(SkipReason::ExceededHeredocLimit {
+                limit: limits.max_heredocs,
+            });
+            return;
+        } else {
+            extracted.push(source);
+        }
+    }
+}
+
+fn typescript_eval_argument<'a>(
+    command: &str,
+    runner: &str,
+    mut args: impl Iterator<Item = &'a crate::normalize::NormalizeToken>,
+) -> Option<Range<usize>> {
+    while let Some(token) = args.next() {
+        let raw = token.text(command)?;
+        let word = unquoted_word(raw);
+        match word {
+            "-p" | "--print" if runner == "ts-node" => {}
+            "-e" | "-p" | "-pe" | "-ep" | "--eval" | "--print" => {
+                return Some(args.next()?.byte_range.clone());
+            }
+            "-P" | "--project" | "-O" | "--compilerOptions" | "--compiler-options"
+            | "--tsconfig" | "-r" | "--require" | "--import" | "--loader" => {
+                args.next()?;
+            }
+            "-T" | "--transpileOnly" | "--transpile-only" | "--esm" | "--swc" | "--no-cache"
+            | "--skipProject" | "--skip-project" | "--files" | "--no-warnings" => {}
+            _ if raw.starts_with("--eval=") || (runner == "tsx" && raw.starts_with("--print=")) => {
+                return Some(token.byte_range.start + raw.find('=')? + 1..token.byte_range.end);
+            }
+            _ if word.starts_with("--") && word.contains('=') => {}
+            _ => break,
         }
     }
     None
@@ -7559,6 +7729,9 @@ fn primary_command_positions(
             after_wrapper = None;
             continue;
         }
+        if after_wrapper == Some("env") && crate::normalize::is_env_assignment(word) {
+            continue;
+        }
         if !seen
             && (crate::normalize::is_env_assignment(word)
                 || matches!(
@@ -8820,6 +8993,25 @@ fn heredoc_receiver_language(command: &str, heredoc_start: usize) -> Option<Scri
         return None;
     }
     let name = token.rsplit(['/', '\\']).next().unwrap_or(token.as_str());
+    if matches!(name, "npx" | "npx.exe") {
+        let args = words
+            .iter()
+            .rev()
+            .map(String::as_str)
+            .skip_while(|word| is_shell_env_assignment(word));
+        let (offset, _) = typescript_runner(args.clone())?;
+        // This selects the AST for an executable stdin body. Keep npx as the
+        // actual receiver for every shell masking and data-sink proof.
+        let mut operands = args.skip(offset + 1);
+        return match (operands.next(), operands.next()) {
+            (None | Some("-"), None)
+                if !stdin_data_sink_may_be_overridden(command, heredoc_start, name) =>
+            {
+                Some(ScriptLanguage::TypeScript)
+            }
+            _ => None,
+        };
+    }
     match ScriptLanguage::from_command(name) {
         ScriptLanguage::Unknown => None,
         ScriptLanguage::Bash => Some(ScriptLanguage::Bash),
@@ -10805,6 +10997,14 @@ pub fn is_interpreter_source_heredoc_command(cmd: &str) -> bool {
 #[must_use]
 pub fn is_non_shell_interpreter_stdin_command(cmd: &str) -> bool {
     let cmd_name = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd);
+    // Identifying a package runner's source language does not establish an
+    // inert-stdin exemption for shell rules. Keep their previous shell checks.
+    if ["tsx", "ts-node", "tsx.exe", "ts-node.exe"]
+        .iter()
+        .any(|name| cmd_name.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
     matches!(
         ScriptLanguage::from_command(cmd_name),
         ScriptLanguage::Python
@@ -16178,7 +16378,17 @@ const STDIN_COMMAND_RUNNERS: &[&str] = &[
 fn is_interpreter_program(name: &str) -> bool {
     matches!(
         name,
-        "deno" | "bun" | "tclsh" | "wish" | "expect" | "julia" | "Rscript" | "osascript" | "cmd"
+        "deno"
+            | "bun"
+            | "tsx"
+            | "ts-node"
+            | "tclsh"
+            | "wish"
+            | "expect"
+            | "julia"
+            | "Rscript"
+            | "osascript"
+            | "cmd"
     ) || [
         "python",
         "perl",
@@ -27383,6 +27593,67 @@ EOF";
                 !contents.iter().any(|c| c.content == not_payload),
                 "{command:?}: {contents:?}"
             );
+        }
+    }
+
+    #[test]
+    fn typescript_runner_owns_the_source_operand() {
+        let limits = ExtractionLimits::structural_scan();
+        let body = "const value: string = 'hello'; console.log(value)";
+        for header in [
+            "tsx -e",
+            "ts-node -e",
+            "npx tsx --eval",
+            "npx tsx@4 --eval",
+            "env NODE_ENV=test npx tsx -e",
+            "tsx 2>/dev/null -e",
+            "ts-node --print --compiler-options '{}' --eval",
+            "npx --yes ts-node --project tsconfig.json -e",
+            "'/usr/local/bin/tsx' --print",
+        ] {
+            let command = format!("{header} \"{body}\"");
+            assert_eq!(check_triggers(&command), TriggerResult::Triggered);
+            let ExtractionResult::Extracted(contents) = extract_content(&command, &limits) else {
+                panic!("expected a complete extraction for {command}");
+            };
+            assert_eq!(contents.len(), 1, "{command}: {contents:?}");
+            assert_eq!(contents[0].content, body);
+            assert_eq!(contents[0].language, ScriptLanguage::TypeScript);
+        }
+        for header in ["tsx -", "ts-node", "npx tsx -", "cd /tmp && npx -- tsx -"] {
+            let command = format!("{header} <<'TS'\n{body}\nTS");
+            let ExtractionResult::Extracted(contents) = extract_content(&command, &limits) else {
+                panic!("expected a TypeScript heredoc for {header}");
+            };
+            assert!(
+                contents
+                    .iter()
+                    .any(|source| source.language == ScriptLanguage::TypeScript
+                        && source.content.contains(body)),
+                "{header}: {contents:?}"
+            );
+        }
+        for command in [
+            "echo tsx -e 'console.log(1)'",
+            "env printf '%s' tsx -e 'console.log(1)'",
+            "env npx other-tool tsx -e 'console.log(1)'",
+            "npx other-tool tsx -e 'console.log(1)'",
+            "npx @other/tsx -e 'console.log(1)'",
+            "npx other/tsx -e 'console.log(1)'",
+            "npx tsx@npm:other -e 'console.log(1)'",
+            "tsx main.ts -e 'console.log(1)'",
+            "tsx -- -e 'console.log(1)'",
+        ] {
+            let mut extracted = Vec::new();
+            extract_typescript_inline_scripts(
+                command,
+                &limits,
+                Instant::now(),
+                Duration::from_secs(5),
+                &mut extracted,
+                &mut Vec::new(),
+            );
+            assert!(extracted.is_empty(), "{command}: {extracted:?}");
         }
     }
 

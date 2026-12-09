@@ -55900,6 +55900,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn typescript_runners_apply_the_embedded_program_rules() {
+        for command in [
+            "npx tsx - <<'TS'\nimport { rmSync } from 'node:fs'; rmSync('/project', {recursive: true, force: true});\nTS",
+            "ts-node <<'TS'\nimport { rmSync } from 'node:fs'; rmSync('/project', {recursive: true, force: true});\nTS",
+            r#"npx tsx -e 'import { execSync } from "node:child_process"; execSync("git reset --hard")'"#,
+            r#"tsx --eval='require("fs").rmSync("/project", {recursive: true})'"#,
+            "deno run - <<'TS'\nawait Deno.remove('/project', {recursive: true});\nTS",
+        ] {
+            let result = evaluate_with_pack_ids_in_dialect(
+                command,
+                &["core.git", "core.filesystem"],
+                ShellDialect::Posix,
+            );
+            assert!(result.is_denied(), "{command}: {:?}", result.pattern_info);
+        }
+        for command in [
+            "npx tsx - <<'TS'\nconst n: number = 1; console.log(n);\nTS",
+            "ts-node -e 'const n: number = 1; console.log(n)'",
+            r#"env printf '%s' tsx -e 'require("fs").rmSync("/project", {recursive: true})'"#,
+            r#"env npx other-tool tsx -e 'require("fs").rmSync("/project", {recursive: true})'"#,
+        ] {
+            let result = evaluate_with_pack_ids_in_dialect(
+                command,
+                &["core.git", "core.filesystem"],
+                ShellDialect::Posix,
+            );
+            assert!(!result.is_denied(), "{command}: {:?}", result.pattern_info);
+        }
+    }
+
     /// `deno eval "<code>"` is Deno's `node -e`; its payload was never
     /// extracted, and `Deno.removeSync` was not modeled either.
     #[test]
