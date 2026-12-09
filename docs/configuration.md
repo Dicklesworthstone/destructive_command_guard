@@ -438,6 +438,8 @@ enabled = false            # opt-in
 redaction_mode = "pattern" # "pattern" | "full" | "none"
 retention_days = 90
 max_size_mb = 500
+auto_prune = false         # opt in to automatic age-based retention
+prune_check_interval_hours = 24
 # database_path = "~/.local/state/dcg/history.db"
 ```
 
@@ -465,6 +467,42 @@ analyze instead of producing recommendations.
 Directories dcg creates for the database are `0700` on Unix. `dcg doctor`
 reports the resolved path, its source, and whether the hook can write there
 (check id `history` in `--format json`).
+
+### Retention and capacity
+
+Set `auto_prune = true` to expire commands older than `retention_days`.
+Automatic cleanup deletes at most 256 expired rows per transaction and returns
+to pending writes between batches. New audit entries are flushed before
+scheduled cleanup, including during short-lived hook shutdown. An unfinished
+backlog remains eligible for the next maintenance turn or hook invocation;
+the daily completion timestamp is recorded only after the backlog is drained.
+Routine cleanup reuses freed pages without a full database `VACUUM` or an
+exclusive WAL checkpoint.
+
+The `max_size_mb` limit applies to logical SQLite pages, including committed
+pages still in the WAL. At capacity, automatic retention attempts one expired
+batch and retries the pending write once. It preserves commands inside the
+retention window. If the write still cannot fit, or automatic retention is
+disabled, DCG prints a warning to stderr once per process that audit entries
+are being dropped. The warning does not require `DCG_LOG` or
+`DCG_HISTORY_DIAGNOSTICS` and does not include command contents. Command
+evaluation continues independently of history storage.
+
+Use `dcg history stats` (or `--json`) to inspect allocated, reusable, and
+configured bytes. For manual cleanup, preview the affected rows and then run
+the same age cutoff with `--yes`:
+
+```bash
+dcg history prune --older-than-days 14 --dry-run
+dcg history prune --older-than-days 14 --yes
+```
+
+Both manual and automatic pruning keep the full-text search index in sync.
+Pruning enables FTS5 `secure-delete` so removing old search entries does not
+need to accumulate deletion records at the size cap. After the first prune,
+external tools that read this search index need SQLite 3.42.0 or newer; DCG's
+bundled SQLite supports it. This setting is not a guarantee of secure erasure
+from the database file, WAL, or backups.
 
 ## Decision Log
 

@@ -17,7 +17,7 @@ use common::fixtures;
 use common::logging::init_test_logging;
 use destructive_command_guard::config::{HistoryConfig, HistoryRedactionMode};
 use destructive_command_guard::history::{
-    CommandEntry, HistoryDb, HistoryWriter, Outcome, SqliteValue,
+    CommandEntry, HistoryDb, HistoryError, HistoryWriter, Outcome, SqliteValue,
 };
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -947,6 +947,226 @@ fn history_max_size_mb_is_a_hard_main_database_cap() {
         commands > 0 && commands < 100,
         "the cap should retain committed rows and reject later growth: {commands}"
     );
+}
+
+fn run_capacity_history_hook(
+    temp: &TempDir,
+    db_path: &std::path::Path,
+    config_path: &std::path::Path,
+    command: &str,
+) -> std::process::Output {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dcg"))
+        .env_clear()
+        .env("HOME", temp.path().join("home"))
+        .env("USERPROFILE", temp.path().join("home"))
+        .env("XDG_CONFIG_HOME", temp.path().join("config"))
+        .env("XDG_STATE_HOME", temp.path().join("state"))
+        .env("TMPDIR", temp.path().join("tmp"))
+        .env("TEMP", temp.path().join("tmp"))
+        .env("TMP", temp.path().join("tmp"))
+        .env("DCG_CONFIG", config_path)
+        .env("DCG_HISTORY_DB", db_path)
+        .env("DCG_ALLOWLIST_SYSTEM_PATH", "")
+        .env("DCG_SELF_HEAL_HOOK", "0")
+        // Persistence/diagnostics coverage, not a hook latency measurement.
+        .env("DCG_HOOK_TIMEOUT_MS", "30000")
+        .current_dir(temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn history capacity hook");
+    let payload = serde_json::json!({
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+    });
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    child.wait_with_output().expect("wait for capacity hook")
+}
+
+#[test]
+fn history_capacity_warning_is_visible_without_opt_in_diagnostics() {
+    let temp = tempfile::tempdir().unwrap();
+    for subdirectory in ["home", "config", "state", "tmp"] {
+        std::fs::create_dir_all(temp.path().join(subdirectory)).unwrap();
+    }
+    let path = temp.path().join("capacity-warning.db");
+    let config_path = temp.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        "[history]\nenabled = true\nauto_prune = false\nmax_size_mb = 1\nredaction_mode = 'none'\n",
+    )
+    .unwrap();
+
+    let control = run_capacity_history_hook(&temp, &path, &config_path, "echo auditcontrol");
+    assert!(control.status.success());
+    assert!(control.stdout.is_empty(), "allowed hook stdout stays empty");
+    assert!(control.stderr.is_empty(), "healthy history stays quiet");
+
+    let db = HistoryDb::open(Some(path.clone())).unwrap();
+    assert_eq!(db.count_commands().unwrap(), 1);
+    // Model an existing database larger than a newly configured cap. No
+    // reusable pages are available, and the old audit row must survive.
+    db.connection()
+        .execute("CREATE TABLE capacity_probe(payload BLOB); INSERT INTO capacity_probe VALUES (zeroblob(2097152));")
+        .unwrap();
+    drop(db);
+
+    let full = run_capacity_history_hook(
+        &temp,
+        &path,
+        &config_path,
+        "echo auditpayloadmuststayprivate",
+    );
+    assert!(
+        full.status.success(),
+        "capacity must not change the verdict"
+    );
+    assert!(full.stdout.is_empty(), "capacity warnings must use stderr");
+    let stderr = String::from_utf8_lossy(&full.stderr);
+    assert_eq!(
+        stderr.matches("[dcg-history] Warning:").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("history storage is full"), "{stderr}");
+    assert!(stderr.contains("dcg history stats"), "{stderr}");
+    assert!(!stderr.contains("auditpayloadmuststayprivate"), "{stderr}");
+    let db = HistoryDb::open(Some(path.clone())).unwrap();
+    assert_eq!(db.count_commands().unwrap(), 1);
+    db.connection()
+        .execute("DELETE FROM capacity_probe")
+        .unwrap();
+    db.vacuum().unwrap();
+    drop(db);
+
+    let recovered = run_capacity_history_hook(&temp, &path, &config_path, "echo auditrecovered");
+    assert!(recovered.status.success());
+    assert!(recovered.stdout.is_empty());
+    assert!(recovered.stderr.is_empty(), "recovered history stays quiet");
+    let db = HistoryDb::open(Some(path)).unwrap();
+    assert_eq!(db.count_commands().unwrap(), 2);
+}
+
+#[test]
+fn history_hook_reclaims_a_full_fts_index_without_raising_the_cap() {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+
+    const CAP: i64 = 1024 * 1024;
+    let temp = tempfile::tempdir().unwrap();
+    for subdirectory in ["home", "config", "state", "tmp"] {
+        std::fs::create_dir_all(temp.path().join(subdirectory)).unwrap();
+    }
+    let path = temp.path().join("fts-capacity-hook.db");
+    let config_path = temp.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        "[history]\nenabled = true\nauto_prune = true\nretention_days = 7\nmax_size_mb = 1\nredaction_mode = 'none'\n",
+    )
+    .unwrap();
+    let db = HistoryDb::open_with_max_size(Some(path.clone()), 1).unwrap();
+    let expired_at = Utc::now() - chrono::Duration::days(30);
+    let parent = db
+        .log_command(&CommandEntry {
+            timestamp: expired_at,
+            command: "expiredneedle parentneedle".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    db.log_command(&CommandEntry {
+        command: "retainedneedle".to_string(),
+        parent_command_id: Some(parent),
+        ..Default::default()
+    })
+    .unwrap();
+
+    // Fill the search index with distinct words, not just unindexed payload.
+    // The ordinary FTS delete-key path can itself hit SQLITE_FULL here.
+    let mut reached_capacity = false;
+    for index in 0..10_000 {
+        let mut command = "expiredneedle".to_string();
+        for token in 0..20 {
+            let digest = Sha256::digest(format!("retention-{index}-{token}").as_bytes());
+            command.push(' ');
+            for byte in &digest[..6] {
+                write!(command, "{byte:02x}").unwrap();
+            }
+        }
+        match db.log_command(&CommandEntry {
+            timestamp: expired_at,
+            command,
+            ..Default::default()
+        }) {
+            Ok(_) => {}
+            Err(HistoryError::Sqlite(rusqlite::Error::SqliteFailure(code, _)))
+                if code.code == rusqlite::ErrorCode::DiskFull =>
+            {
+                reached_capacity = true;
+                break;
+            }
+            Err(error) => panic!("unexpected error filling history: {error}"),
+        }
+    }
+    assert!(reached_capacity);
+    let before = db.count_commands().unwrap();
+    drop(db);
+
+    let output = run_capacity_history_hook(&temp, &path, &config_path, "echo currentneedle");
+    assert!(output.status.success());
+    assert!(output.stdout.is_empty(), "allowed hook stdout stays empty");
+    assert!(
+        output.stderr.is_empty(),
+        "successful retention must not warn: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let db = HistoryDb::open_with_max_size(Some(path), 1).unwrap();
+    assert!(db.count_commands().unwrap() < before);
+    for term in ["retainedneedle", "currentneedle"] {
+        assert_eq!(
+            db.connection()
+                .query_with_params(
+                    "SELECT rowid FROM commands_fts WHERE commands_fts MATCH ?1",
+                    &[SqliteValue::Text(term.to_string())],
+                )
+                .unwrap()
+                .len(),
+            1,
+            "the retained child and the new audit entry must remain searchable"
+        );
+    }
+    let child = db
+        .connection()
+        .query_row("SELECT parent_command_id FROM commands WHERE command = 'retainedneedle'")
+        .unwrap();
+    assert_eq!(child.values(), &[SqliteValue::Null]);
+    assert!(
+        db.connection()
+            .query("PRAGMA foreign_key_check")
+            .unwrap()
+            .is_empty()
+    );
+    let capacity = db
+        .connection()
+        .query_row("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size")
+        .unwrap();
+    assert!(sv_to_i64(&capacity.values()[0]) <= CAP);
+    db.connection()
+        .execute("INSERT INTO commands_fts(commands_fts, rank) VALUES('integrity-check', 1)")
+        .unwrap();
+
+    let remaining = db.prune_older_than_days(7, true).unwrap();
+    assert_eq!(db.prune_older_than_days(7, false).unwrap(), remaining);
+    assert_eq!(db.count_commands().unwrap(), 2);
 }
 
 #[test]

@@ -344,7 +344,7 @@ fn run_dcg_process(
     }
 
     let output = if in_terminal {
-        approval_terminal::run(&mut cmd, "y")
+        approval_terminal::run(&cmd, "y")
     } else {
         let mut child = cmd.spawn().unwrap_or_else(|error| {
             panic!(

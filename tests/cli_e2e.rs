@@ -252,15 +252,25 @@ fn history_stats_reports_the_configured_cap_and_reusable_pages() {
     assert!(initial["storage"]["warning"].is_null());
 
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch("BEGIN; CREATE TABLE capacity_probe(payload BLOB);").unwrap();
-    let page_size: i64 = db.query_row("PRAGMA page_size", [], |row| row.get(0)).unwrap();
-    let pages = || db.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0)).unwrap();
+    db.execute_batch("BEGIN; CREATE TABLE capacity_probe(payload BLOB);")
+        .unwrap();
+    let page_size: i64 = db
+        .query_row("PRAGMA page_size", [], |row| row.get(0))
+        .unwrap();
+    let pages = || {
+        db.query_row("PRAGMA page_count", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
     // Each row occupies a leaf page. Stop at the configured ceiling.
     for _ in 0..LIMIT / page_size {
         if pages() * page_size >= LIMIT {
             break;
         }
-        db.execute("INSERT INTO capacity_probe VALUES (zeroblob(?1))", [page_size - 300]).unwrap();
+        db.execute(
+            "INSERT INTO capacity_probe VALUES (zeroblob(?1))",
+            [page_size - 300],
+        )
+        .unwrap();
     }
     assert_eq!(pages() * page_size, LIMIT);
     db.execute_batch("COMMIT;").unwrap();
@@ -1731,7 +1741,7 @@ mod allow_once_flow_tests {
             } else {
                 "y"
             };
-            let output = approval_terminal::run(&mut cmd, reply);
+            let output = approval_terminal::run(&cmd, reply);
             self.assert_payload_untouched();
             output
         }
@@ -1913,7 +1923,7 @@ mod allow_once_flow_tests {
         }
 
         fn review_grant(&self, args: &[&str]) -> std::process::Output {
-            approval_terminal::run(&mut self.cli_command(args), "y")
+            approval_terminal::run(&self.cli_command(args), "y")
         }
 
         /// Run dcg in hook mode in a different directory (for scoping tests).
@@ -3301,7 +3311,7 @@ mod allow_once_flow_tests {
             if let Some((key, value)) = vars {
                 cmd.env(key, value);
             }
-            let result = approval_terminal::run(&mut cmd, "FORCE");
+            let result = approval_terminal::run(&cmd, "FORCE");
             assert!(!result.status.success(), "{result:?}");
             assert!(result.stdout.is_empty(), "{result:?}");
             let dialog = String::from_utf8_lossy(&result.stderr);
@@ -3314,7 +3324,7 @@ mod allow_once_flow_tests {
 
         let mut human = env.inline_command(env.temp.path());
         human.args(grant_args);
-        let declined = approval_terminal::run(&mut human, "yes");
+        let declined = approval_terminal::run(&human, "yes");
         assert!(!declined.status.success(), "{declined:?}");
         assert!(declined.stdout.is_empty(), "{declined:?}");
         assert!(String::from_utf8_lossy(&declined.stderr).contains("Aborted"));
@@ -3505,7 +3515,7 @@ block = [
             .args(["allow-once", &code, "--yes"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let allow_no_force = approval_terminal::run(&mut review, "y");
+        let allow_no_force = approval_terminal::run(&review, "y");
 
         assert!(
             !allow_no_force.status.success(),
@@ -7585,7 +7595,7 @@ mod config_tests {
             "test",
             "--user",
         ]);
-        let added = approval_terminal::run(&mut review, "y");
+        let added = approval_terminal::run(&review, "y");
         assert!(
             added.status.success(),
             "allowlist add: {}",

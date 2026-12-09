@@ -759,7 +759,7 @@ fn test_allowlist_add_defaults_to_user_and_untrusted_project_write_is_refused() 
     let home = tempfile::tempdir().expect("temp home");
     std::fs::create_dir_all(repo.path().join(".git")).expect("create .git marker");
 
-    let mut review = dcg_command_with_home(
+    let review = dcg_command_with_home(
         &[
             "allowlist",
             "add",
@@ -771,7 +771,7 @@ fn test_allowlist_add_defaults_to_user_and_untrusted_project_write_is_refused() 
         home.path(),
         &[],
     );
-    let default_add = approval_terminal::run(&mut review, "y");
+    let default_add = approval_terminal::run(&review, "y");
     assert!(
         default_add.status.success(),
         "stdout: {}\nstderr: {}",
@@ -801,7 +801,7 @@ fn test_allowlist_add_defaults_to_user_and_untrusted_project_write_is_refused() 
     );
     assert_eq!(parse_json(&applied)["allowlist"]["layer"], "user");
 
-    let mut review = dcg_command_with_home(
+    let review = dcg_command_with_home(
         &[
             "allowlist",
             "add",
@@ -814,7 +814,7 @@ fn test_allowlist_add_defaults_to_user_and_untrusted_project_write_is_refused() 
         home.path(),
         &[],
     );
-    let refused = approval_terminal::run(&mut review, "y");
+    let refused = approval_terminal::run(&review, "y");
     assert!(!refused.status.success());
     let refusal = format!("{}{}", stdout_text(&refused), stderr_text(&refused));
     assert!(refusal.contains("Project allowlists are inactive"));

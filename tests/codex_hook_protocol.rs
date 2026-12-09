@@ -1657,7 +1657,7 @@ fn claude_allow_once_round_trip() {
         .env("TEMP", home_path.join("tmp"))
         .env("TMP", home_path.join("tmp"))
         .env("NO_COLOR", "1");
-    let redeem_output = approval_terminal::run(&mut review, "y");
+    let redeem_output = approval_terminal::run(&review, "y");
 
     assert!(
         redeem_output.status.success(),
@@ -2445,7 +2445,7 @@ fn assert_codex_allow_once_round_trip(
 
     let mut review = codex_review_test_command(home.path());
     review.args(["allow-once", &allow_code]).args(redeem_args);
-    let redeem_output = approval_terminal::run(&mut review, "y");
+    let redeem_output = approval_terminal::run(&review, "y");
     assert!(
         redeem_output.status.success(),
         "allow-once redeem must succeed (exit 0), got exit {}\nstdout: {}\nstderr: {}",

@@ -126,7 +126,7 @@ database_path = "{}"
     }
 
     fn review_suggestions(&self, args: &[&str]) -> std::process::Output {
-        approval_terminal::run(&mut self.suggest_command(args), "y")
+        approval_terminal::run(&self.suggest_command(args), "y")
     }
 
     /// Run dcg suggest-allowlist with given args and extra environment variables.
@@ -146,7 +146,7 @@ database_path = "{}"
         args: &[&str],
         answers: &str,
     ) -> std::process::Output {
-        approval_terminal::run(&mut self.suggest_command(args), answers)
+        approval_terminal::run(&self.suggest_command(args), answers)
     }
 
     /// Check if allowlist file exists.

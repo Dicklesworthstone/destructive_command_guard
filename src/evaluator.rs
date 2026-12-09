@@ -34662,16 +34662,26 @@ fn resolve_variable_bindings(
                     return None;
                 }
                 values = Some(match mode {
-                    VariableResolution::DeleteOperand => vec![literal_assignment_value(raw)
-                        .or_else(|| {
+                    VariableResolution::DeleteOperand => {
+                        vec![literal_assignment_value(raw).or_else(|| {
                             let value = mktemp_scratch_assignment_value(raw)
                                 .or_else(|| mktemp_explicit_tmp_assignment_value(raw))?;
-                            let success_required = posix_scalar_assignment(segment) == Some((name, raw))
-                                && conditional_binding_dominates_redirect(source, end, segment_start);
+                            let success_required = posix_scalar_assignment(segment)
+                                == Some((name, raw))
+                                && conditional_binding_dominates_redirect(
+                                    source,
+                                    end,
+                                    segment_start,
+                                );
                             (success_required
-                                || failed_temp_creation_has_safe_operands(source, segment_ranges, segment_start))
+                                || failed_temp_creation_has_safe_operands(
+                                    source,
+                                    segment_ranges,
+                                    segment_start,
+                                ))
                             .then_some(value)
-                        })?],
+                        })?]
+                    }
                     VariableResolution::Literal
                     | VariableResolution::RedirectLiteral
                     | VariableResolution::QuotedUseLiteral
@@ -34858,7 +34868,9 @@ fn segment_may_rebind_variable(
     let command_word_was_quoted = matches!(first, Cow::Owned(_));
     let original_path_source = matches!(
         mode,
-        VariableResolution::DeleteOperand | VariableResolution::RedirectLiteral | VariableResolution::Redirect { .. }
+        VariableResolution::DeleteOperand
+            | VariableResolution::RedirectLiteral
+            | VariableResolution::Redirect { .. }
     );
     if original_path_source
         && !command_word_was_quoted
@@ -38391,21 +38403,22 @@ fn evaluate_core_filesystem_pack(
     // masked as data by the matching view. Recompute original ranges too:
     // trimming a masked segment can otherwise drop a trailing export operand
     // or an expansion that changes a later redirect (#634).
-    let path_proof_ranges =
-        if matches!(shell_dialect, ShellDialect::Posix | ShellDialect::Unknown)
-            && original_command.len() <= crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
-            && original_command.contains('$')
-            && (original_command.contains('>') || original_command.contains("rm") || original_command.contains("find"))
-        {
-            let ranges = command_segment_ranges(original_command);
-            if ranges.len() <= MAX_REDIRECT_PROOF_SEGMENTS {
-                ranges
-            } else {
-                Vec::new()
-            }
+    let path_proof_ranges = if matches!(shell_dialect, ShellDialect::Posix | ShellDialect::Unknown)
+        && original_command.len() <= crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
+        && original_command.contains('$')
+        && (original_command.contains('>')
+            || original_command.contains("rm")
+            || original_command.contains("find"))
+    {
+        let ranges = command_segment_ranges(original_command);
+        if ranges.len() <= MAX_REDIRECT_PROOF_SEGMENTS {
+            ranges
         } else {
             Vec::new()
-        };
+        }
+    } else {
+        Vec::new()
+    };
 
     for &(segment_start, segment_end) in segment_ranges {
         if deadline_exceeded(deadline) || remaining_below(deadline, &crate::perf::PATTERN_MATCH) {
@@ -38830,14 +38843,16 @@ fn evaluate_core_filesystem_pack(
         if matches!(
             &rm_decision,
             crate::packs::core::filesystem::RmParseDecision::Deny(_)
-        ) && delete_source.is_some_and(|(start, raw)| rm_segment_resolves_to_allowed_literals(
-            original_command,
-            &path_proof_ranges,
-            start,
-            raw,
-            rm_automated_stdin,
-            shell_dialect,
-        )) {
+        ) && delete_source.is_some_and(|(start, raw)| {
+            rm_segment_resolves_to_allowed_literals(
+                original_command,
+                &path_proof_ranges,
+                start,
+                raw,
+                rm_automated_stdin,
+                shell_dialect,
+            )
+        }) {
             rm_decision = crate::packs::core::filesystem::RmParseDecision::Allow;
         } else if let Some(denied) = rm_segment_resolves_to_denied_literals(
             // Same source, same proof, opposite direction (#421). Every rm rule
@@ -39030,10 +39045,20 @@ fn evaluate_core_filesystem_pack(
             deadline,
         ) {
             filesystem_non_pre_rm_non_redirect_pattern_excluding_mv_dynamic
-        } else if delete_source.is_some_and(|(start, raw)| find_delete_resolves_to_temp(
-            original_command, &path_proof_ranges, start, raw, pack, deadline
-        )) {
-            |name| filesystem_non_pre_rm_non_redirect_pattern(name) && name != Some("find-delete-general")
+        } else if delete_source.is_some_and(|(start, raw)| {
+            find_delete_resolves_to_temp(
+                original_command,
+                &path_proof_ranges,
+                start,
+                raw,
+                pack,
+                deadline,
+            )
+        }) {
+            |name| {
+                filesystem_non_pre_rm_non_redirect_pattern(name)
+                    && name != Some("find-delete-general")
+            }
         } else {
             filesystem_non_pre_rm_non_redirect_pattern
         };
@@ -59570,7 +59595,8 @@ mod tests {
                 r#"D=$(mktemp -d) && find "$D" -name '*.tmp' -delete"#,
                 r#"D=$(mktemp -d /tmp/x.XXXXXX) && find "${D}" -type f -delete"#,
             ] {
-                let result = evaluate_with_pack_ids_in_dialect(command, &["core.filesystem"], dialect);
+                let result =
+                    evaluate_with_pack_ids_in_dialect(command, &["core.filesystem"], dialect);
                 assert!(result.is_allowed(), "{dialect:?}: {command}: {result:?}");
             }
             for command in [
@@ -59588,11 +59614,12 @@ mod tests {
                 r#"D=/tmp; find "$D" -delete"#,
                 r#"D=/tmp/build; find "$D/../../etc" -delete"#,
                 r#"D=$(mktemp -d -p /tmp/missing); rm -r -f "$D/sub""#,
-                r#"D=$(mktemp -d -p /tmp/missing); find $D -delete"#,
+                r"D=$(mktemp -d -p /tmp/missing); find $D -delete",
                 r#"export D=$(mktemp -d -p /tmp/missing) && rm -rf "$D/sub""#,
                 r#"D=$(mktemp -d -p /tmp/missing) X=ok && rm -rf "$D/sub""#,
             ] {
-                let result = evaluate_with_pack_ids_in_dialect(command, &["core.filesystem"], dialect);
+                let result =
+                    evaluate_with_pack_ids_in_dialect(command, &["core.filesystem"], dialect);
                 assert!(result.is_denied(), "{dialect:?}: {command}: {result:?}");
             }
         }

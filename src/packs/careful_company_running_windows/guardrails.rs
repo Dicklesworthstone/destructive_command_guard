@@ -117,13 +117,13 @@ pub(crate) enum DcgControlActionProof {
 /// data arguments for command-shaped text.
 pub(crate) fn agent_grant_span(command: &str, dialect: ShellDialect) -> Option<Range<usize>> {
     let names_dcg = command.contains("dcg");
-    if !command.contains("allow") && !(names_dcg && command.contains(['\'', '"', '\\', '`', '^'])) {
+    if !(command.contains("allow") || names_dcg && command.contains(['\'', '"', '\\', '`', '^'])) {
         return None;
     }
-    if !names_dcg
-        && !crate::heredoc::names_interpreter(command, "dcg")
-        && !crate::heredoc::names_interpreter(command, "destructive_command_guard")
-        && !(dialect != ShellDialect::Posix && command.contains(['^', '`']))
+    if !(names_dcg
+        || crate::heredoc::names_interpreter(command, "dcg")
+        || crate::heredoc::names_interpreter(command, "destructive_command_guard")
+        || dialect != ShellDialect::Posix && command.contains(['^', '`']))
     {
         return None;
     }
@@ -456,9 +456,9 @@ fn dcg_segment_action_span(
     let Some(name) = name else {
         return DcgSegmentAction::Unprovable;
     };
-    if !name.eq_ignore_ascii_case("dcg")
-        && !name.eq_ignore_ascii_case("dcg.exe")
-        && !(expected_rule == "agent-grant" && crate::allowlist::is_dcg_binary_name(name))
+    if !(name.eq_ignore_ascii_case("dcg")
+        || name.eq_ignore_ascii_case("dcg.exe")
+        || expected_rule == "agent-grant" && crate::allowlist::is_dcg_binary_name(name))
     {
         return DcgSegmentAction::Unprovable;
     }

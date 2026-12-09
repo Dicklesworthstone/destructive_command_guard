@@ -30,7 +30,8 @@ fn require_temp_path(path: &Path) {
         .unwrap();
     assert!(
         existing != tmp && existing.starts_with(tmp),
-        "expected an isolated test path: {path:?}"
+        "expected an isolated test path: {}",
+        path.display()
     );
 }
 
@@ -84,7 +85,7 @@ fn launch_dcg() {
     std::process::exit(command.status().unwrap().code().unwrap_or(1));
 }
 
-pub fn run(command: &mut Command, reply: &str) -> Output {
+pub fn run(command: &Command, reply: &str) -> Output {
     assert_eq!(Path::new(command.get_program()), crate::dcg_binary());
     let review = Review {
         cwd: command.get_current_dir().expect("fixture cwd").to_owned(),

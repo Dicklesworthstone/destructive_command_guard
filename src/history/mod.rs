@@ -73,7 +73,8 @@ pub const ENV_HISTORY_DISABLED: &str = "DCG_HISTORY_DISABLED";
 /// These report acknowledgement deadlines and intentional busy drops without
 /// recording commands or changing the hook's timeout, retry, or drop policy.
 /// They also let subprocess persistence tests distinguish a known best-effort
-/// omission from unexplained data loss. Normal robot/hook output stays silent.
+/// omission from unexplained data loss. Healthy history stays silent; capacity
+/// drops warn independently of this setting.
 pub const ENV_HISTORY_DIAGNOSTICS: &str = "DCG_HISTORY_DIAGNOSTICS";
 
 /// Maximum admitted entries per writer, including entries in its active batch.
@@ -87,6 +88,9 @@ pub const MAX_PENDING_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 /// Flush requests have separate capacity; timeout does not release a queued
 /// request's slot. Shutdown never needs either an entry or a flush slot.
 pub const MAX_PENDING_HISTORY_FLUSHES: usize = 64;
+
+/// Continue an overdue prune in separate turns, leaving time for new entries.
+const PRUNE_CONTINUATION_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Admission result, not a durability acknowledgement. Accepted entries may
 /// still be dropped by the existing best-effort storage policy.
@@ -152,6 +156,21 @@ fn history_diagnostic(status: &str, detail: std::fmt::Arguments<'_>) {
         // Diagnostics must never turn a closed stderr pipe into a hook panic.
         let _ = writeln!(std::io::stderr(), "[dcg-history] status={status} {detail}");
     }
+}
+
+fn warn_history_capacity_once(dropped: usize) {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        use std::io::Write as _;
+        // Capacity loss must be visible even without opt-in tracing. Keep
+        // commands and paths out of the warning, and tolerate a closed pipe.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "[dcg-history] Warning: history storage is full; dropped {dropped} audit entries. \
+             Check free disk space and `dcg history stats`; prune expired entries \
+             or raise history.max_size_mb."
+        );
+    });
 }
 
 /// Whether [`ENV_HISTORY_DISABLED`] is set to `1` or `true` (case-insensitive).
@@ -788,6 +807,7 @@ fn history_receive_timeout(
     config: &WorkerConfig,
     batch_empty: bool,
     history_disabled: bool,
+    prune_pending: bool,
     last_flush: Instant,
     last_prune_check: Instant,
     now: Instant,
@@ -801,14 +821,21 @@ fn history_receive_timeout(
             .saturating_sub(now.saturating_duration_since(last_flush))
     });
     let prune = config.auto_prune.then(|| {
-        config
-            .prune_check_interval
+        history_prune_interval(config, prune_pending)
             .saturating_sub(now.saturating_duration_since(last_prune_check))
     });
     match (flush, prune) {
         (Some(flush), Some(prune)) => Some(flush.min(prune)),
         (Some(timeout), None) | (None, Some(timeout)) => Some(timeout),
         (None, None) => None,
+    }
+}
+
+fn history_prune_interval(config: &WorkerConfig, prune_pending: bool) -> Duration {
+    if prune_pending {
+        config.prune_check_interval.min(PRUNE_CONTINUATION_INTERVAL)
+    } else {
+        config.prune_check_interval
     }
 }
 
@@ -833,13 +860,9 @@ fn run_history_worker(
     let mut batch = PendingHistoryBatch::new(config.batch_size);
     let mut last_flush = Instant::now();
     let mut last_prune_check = Instant::now();
+    let mut prune_pending = config.auto_prune;
+    let mut initial_receive = true;
     let db_path = db.path().map(std::path::Path::to_path_buf);
-
-    // Reclaim expired rows before installing the cap on an existing database.
-    if config.auto_prune {
-        check_and_prune(&db, config.retention_days);
-        last_prune_check = Instant::now();
-    }
 
     let mut history_disabled = match db.enforce_live_size_limit(config.max_size_bytes) {
         Ok(true) => false,
@@ -867,6 +890,7 @@ fn run_history_worker(
             &config,
             batch.entries.is_empty(),
             history_disabled,
+            prune_pending,
             last_flush,
             last_prune_check,
             Instant::now(),
@@ -874,9 +898,12 @@ fn run_history_worker(
         // recv_timeout(0) still returns a buffered message. Service an expired
         // timer before receiving again, so a constantly readable channel cannot
         // starve a partial-batch flush or periodic maintenance.
-        let message = if timeout == Some(Duration::ZERO) {
+        // On startup, give an already-queued audit entry the first turn even
+        // if opening the database or scheduler delay consumed the timer.
+        let message = if timeout == Some(Duration::ZERO) && !initial_receive {
             Err(mpsc::RecvTimeoutError::Timeout)
         } else {
+            initial_receive = false;
             receive(timeout)
         };
         match message {
@@ -909,6 +936,11 @@ fn run_history_worker(
                 // marker after its final entry. Retained flush handles cannot
                 // extend shutdown by submitting requests after the marker.
                 batch.flush(&mut db, db_path.as_ref(), &mut history_disabled, &config);
+                if config.auto_prune && !history_disabled {
+                    // Short-lived hooks still advance retention, but their new
+                    // audit entries commit before one bounded maintenance batch.
+                    let _ = check_and_prune(&db, config.retention_days);
+                }
                 // This acknowledgement is also a connection-close barrier.
                 // Do not add an exclusive TRUNCATE checkpoint to hook shutdown.
                 drop(db);
@@ -916,24 +948,26 @@ fn run_history_worker(
                 return;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                if !batch.entries.is_empty() && last_flush.elapsed() >= config.flush_interval {
+                let prune_due = config.auto_prune
+                    && last_prune_check.elapsed() >= history_prune_interval(&config, prune_pending);
+                if !batch.entries.is_empty()
+                    && (last_flush.elapsed() >= config.flush_interval || prune_due)
+                {
+                    // Even a young batch takes priority over overdue retention.
                     batch.flush(&mut db, db_path.as_ref(), &mut history_disabled, &config);
                     last_flush = Instant::now();
                 }
 
-                if !history_disabled
-                    && config.auto_prune
-                    && last_prune_check.elapsed() >= config.prune_check_interval
-                {
-                    check_and_prune(&db, config.retention_days);
+                if !history_disabled && prune_due {
+                    prune_pending = check_and_prune(&db, config.retention_days);
                     last_prune_check = Instant::now();
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 debug!("History channel disconnected, performing final flush");
                 batch.flush(&mut db, db_path.as_ref(), &mut history_disabled, &config);
-                if let Err(e) = db.checkpoint_truncate() {
-                    warn!(error = %e, "WAL checkpoint failed on channel disconnect");
+                if config.auto_prune && !history_disabled {
+                    let _ = check_and_prune(&db, config.retention_days);
                 }
                 break;
             }
@@ -1040,6 +1074,7 @@ fn flush_batch_with_recovery(
             history_diagnostic("busy_drop", format_args!("phase=write"));
         }
         FlushOutcome::CapacityReached => {
+            warn_history_capacity_once(batch.len());
             warn!(
                 dropped = batch.len(),
                 "History storage is full; dropping pending entries"
@@ -1222,23 +1257,22 @@ fn flush_individual_entries(
     outcome
 }
 
-/// Check if pruning is needed and perform it.
-fn check_and_prune(db: &HistoryDb, retention_days: u32) {
+/// Advance automatic retention by at most one batch. A full batch asks the
+/// worker to schedule another turn; only a drained backlog is marked complete.
+/// Errors wait for the normal check interval rather than creating a retry loop.
+fn check_and_prune(db: &HistoryDb, retention_days: u32) -> bool {
     // Check if enough time has passed since last prune
     match db.should_auto_prune() {
         Ok(true) => {
             debug!(retention_days = retention_days, "Starting auto-prune");
-            match db.prune_older_than_days(u64::from(retention_days), false) {
+            match db.prune_expired_batch(u64::from(retention_days)) {
                 Ok(pruned_count) => {
-                    debug!(pruned = pruned_count, "Auto-prune completed");
-                    if pruned_count > 0 {
-                        if let Err(e) = db.vacuum() {
-                            warn!(error = %e, "Failed to reclaim pages after auto-prune");
-                        }
-                        if let Err(e) = db.checkpoint_truncate() {
-                            warn!(error = %e, "Failed to truncate WAL after auto-prune");
-                        }
+                    debug!(pruned = pruned_count, "Auto-prune batch completed");
+                    if pruned_count == u64::from(schema::PRUNE_BATCH_SIZE) {
+                        return true;
                     }
+                    // SQLite reuses freed pages for subsequent writes. Avoid
+                    // rewriting the whole database or blocking WAL readers here.
                     if let Err(e) = db.record_prune_timestamp() {
                         warn!(error = %e, "Failed to record prune timestamp");
                     }
@@ -1255,6 +1289,7 @@ fn check_and_prune(db: &HistoryDb, retention_days: u32) {
             warn!(error = %e, "Failed to check if auto-prune is needed");
         }
     }
+    false
 }
 
 fn redact_for_history(command: &str, mode: HistoryRedactionMode) -> String {
@@ -1545,7 +1580,11 @@ mod tests {
             );
 
             let config = WorkerConfig::default();
-            assert!(recover_history_db(&mut db, Some(&path), config.max_size_bytes));
+            assert!(recover_history_db(
+                &mut db,
+                Some(&path),
+                config.max_size_bytes
+            ));
             let mut disabled = false;
             flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, &config);
             assert!(!disabled);
@@ -1584,7 +1623,11 @@ mod tests {
         // Reopening removes the TEMP trigger. Retrying the original batch
         // would now duplicate "committed" AND incorrectly insert "rejected".
         let config = WorkerConfig::default();
-        assert!(recover_history_db(&mut db, Some(&path), config.max_size_bytes));
+        assert!(recover_history_db(
+            &mut db,
+            Some(&path),
+            config.max_size_bytes
+        ));
         let mut disabled = false;
         flush_batch_with_recovery(&mut db, &mut batch, Some(&path), &mut disabled, &config);
         assert!(!disabled);
@@ -1699,7 +1742,7 @@ mod tests {
         let started = Instant::now();
         let much_later = started + Duration::from_secs(7 * 24 * 3600);
         assert_eq!(
-            history_receive_timeout(&config, true, false, started, started, much_later),
+            history_receive_timeout(&config, true, false, false, started, started, much_later),
             None,
             "an expired empty-batch timer must not busy-spin"
         );
@@ -1708,7 +1751,7 @@ mod tests {
             ..config
         };
         assert_eq!(
-            history_receive_timeout(&config, true, true, started, started, much_later),
+            history_receive_timeout(&config, true, true, true, started, started, much_later),
             None,
             "a disabled worker must wait for messages, not run maintenance"
         );
@@ -1719,12 +1762,13 @@ mod tests {
         let config = WorkerConfig::default();
         let started = Instant::now();
         assert_eq!(
-            history_receive_timeout(&config, false, false, started, started, started),
+            history_receive_timeout(&config, false, false, false, started, started, started),
             Some(config.flush_interval)
         );
         assert_eq!(
             history_receive_timeout(
                 &config,
+                false,
                 false,
                 false,
                 started,
@@ -1747,20 +1791,113 @@ mod tests {
         let started = Instant::now();
         let now = started + Duration::from_secs(25);
         assert_eq!(
-            history_receive_timeout(&config, true, false, now, started, now),
+            history_receive_timeout(&config, true, false, false, now, started, now),
             Some(Duration::from_secs(5)),
             "an idle writer must still wake for pruning"
         );
         assert_eq!(
-            history_receive_timeout(&config, false, false, now, started, now),
+            history_receive_timeout(&config, false, false, false, now, started, now),
             Some(Duration::from_secs(5)),
             "maintenance must not wait for a younger batch"
         );
         assert_eq!(
-            history_receive_timeout(&config, false, false, now, now, now),
+            history_receive_timeout(&config, false, false, false, now, now, now),
             Some(Duration::from_secs(10)),
             "flushing must not wait for a later maintenance check"
         );
+    }
+
+    #[test]
+    fn unfinished_pruning_schedules_another_bounded_turn() {
+        let config = WorkerConfig {
+            auto_prune: true,
+            ..WorkerConfig::default()
+        };
+        let started = Instant::now();
+        assert_eq!(
+            history_receive_timeout(&config, true, false, true, started, started, started),
+            Some(PRUNE_CONTINUATION_INTERVAL),
+            "an unfinished backlog must not wait for the next daily check"
+        );
+        assert_eq!(
+            history_receive_timeout(&config, true, false, false, started, started, started),
+            Some(config.prune_check_interval),
+            "a finished or failed prune must not spin on a continuation timer"
+        );
+    }
+
+    #[test]
+    fn auto_prune_advances_one_batch_and_records_only_completion() {
+        let db = HistoryDb::open_in_memory().unwrap();
+        let expired_count = schema::PRUNE_BATCH_SIZE * 2 + 1;
+        let expired = CommandEntry {
+            timestamp: chrono::Utc::now() - chrono::Duration::days(30),
+            command: "expired".to_string(),
+            bypass_code: Some("x".repeat(4096)),
+            ..Default::default()
+        };
+        let entries = vec![expired; usize::try_from(expired_count).unwrap()];
+        db.log_commands_batch(&entries).unwrap();
+        db.log_command(&CommandEntry {
+            command: "retained".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let pages_before = db.connection().query_row("PRAGMA page_count").unwrap();
+
+        assert!(check_and_prune(&db, 7));
+        assert_eq!(
+            db.prune_older_than_days(7, true).unwrap(),
+            u64::from(schema::PRUNE_BATCH_SIZE) + 1
+        );
+        assert!(db.should_auto_prune().unwrap());
+        assert_eq!(
+            db.connection()
+                .query_row("PRAGMA page_count")
+                .unwrap()
+                .values(),
+            pages_before.values(),
+            "routine retention must leave reusable pages instead of vacuuming"
+        );
+        assert!(check_and_prune(&db, 7));
+        assert!(db.should_auto_prune().unwrap());
+        assert!(!check_and_prune(&db, 7));
+        assert_eq!(db.count_commands().unwrap(), 1);
+        assert!(!db.should_auto_prune().unwrap());
+        assert!(
+            db.connection()
+                .query("SELECT rowid FROM commands_fts WHERE commands_fts MATCH 'expired'")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            db.connection()
+                .query("SELECT rowid FROM commands_fts WHERE commands_fts MATCH 'retained'")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn failed_auto_prune_preserves_the_backlog_without_immediate_retries() {
+        let db = HistoryDb::open_in_memory().unwrap();
+        db.log_command(&CommandEntry {
+            timestamp: chrono::Utc::now() - chrono::Duration::days(30),
+            command: "expired".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        db.connection()
+            .execute(
+                "CREATE TEMP TRIGGER reject_retention BEFORE DELETE ON commands
+                 BEGIN SELECT RAISE(ABORT, 'injected prune failure'); END;",
+            )
+            .unwrap();
+        assert!(!check_and_prune(&db, 7));
+        assert_eq!(db.count_commands().unwrap(), 1);
+        assert!(db.should_auto_prune().unwrap());
+        assert!(db.connection().is_autocommit());
     }
 
     fn persisted_test_commands(path: &Path) -> Vec<String> {
@@ -1775,6 +1912,65 @@ mod tests {
             .expect("query persisted commands")
             .collect::<Result<Vec<String>, _>>()
             .expect("read persisted commands")
+    }
+
+    #[test]
+    fn startup_retention_follows_the_new_audit_entry_and_flush_barrier() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("startup-retention.db");
+        let db = HistoryDb::open(Some(path.clone())).unwrap();
+        db.log_command(&CommandEntry {
+            timestamp: chrono::Utc::now() - chrono::Duration::days(30),
+            command: "expired".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(test_entry_message(CommandEntry {
+                command: "currentaudit".to_string(),
+                ..Default::default()
+            }))
+            .unwrap();
+        let (flush_tx, flush_rx) = mpsc::channel();
+        sender.send(test_flush_message(flush_tx)).unwrap();
+        let (shutdown_tx, shutdown_rx) = mpsc::channel();
+        sender.send(HistoryMessage::Shutdown(shutdown_tx)).unwrap();
+        let config = WorkerConfig {
+            auto_prune: true,
+            retention_days: 7,
+            ..WorkerConfig::default()
+        };
+        let mut received = 0;
+        run_history_worker(db, config, |_| {
+            if received == 0 {
+                assert_eq!(
+                    persisted_test_commands(&path),
+                    vec!["expired"],
+                    "startup must accept the pending entry before maintenance"
+                );
+            }
+            if received == 2 {
+                flush_rx
+                    .try_recv()
+                    .expect("flush ack precedes the next receive");
+                assert!(
+                    persisted_test_commands(&path)
+                        .iter()
+                        .any(|s| s == "currentaudit"),
+                    "the new audit entry must already be committed"
+                );
+            }
+            received += 1;
+            receiver
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        });
+        assert_eq!(received, 3);
+        shutdown_rx.try_recv().unwrap();
+        assert_eq!(persisted_test_commands(&path), vec!["currentaudit"]);
+        let observer = HistoryDb::open(Some(path)).unwrap();
+        assert!(!observer.should_auto_prune().unwrap());
     }
 
     #[test]

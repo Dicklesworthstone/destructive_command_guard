@@ -118,7 +118,7 @@ pub const CURRENT_SCHEMA_VERSION: u32 = 6;
 pub const DEFAULT_DB_FILENAME: &str = "history.db";
 
 /// Maximum expired entries deleted in one write transaction.
-const PRUNE_BATCH_SIZE: u32 = 256;
+pub(super) const PRUNE_BATCH_SIZE: u32 = 256;
 
 fn prune_cutoff(days: u64) -> Option<SqliteValue> {
     Utc::now()
@@ -845,7 +845,7 @@ impl HistoryDb {
     ) -> Result<Self, HistoryError> {
         let db = Self::open(path)?;
         let max_bytes = u64::from(max_size_mb.max(1)).saturating_mul(1024 * 1024);
-        let _under_limit = db.enforce_size_limit(max_bytes)?;
+        let _under_limit = db.enforce_live_size_limit(max_bytes)?;
         Ok(db)
     }
 
@@ -911,54 +911,6 @@ impl HistoryDb {
             Some(p) => Ok(std::fs::metadata(p)?.len()),
             None => Ok(0),
         }
-    }
-
-    /// Configure SQLite's hard main-database page limit.
-    ///
-    /// If an existing database is already over the requested limit and has
-    /// free pages, compact it once before applying the limit. Returns `false`
-    /// when live data still exceeds the cap; callers should stop writing rather
-    /// than allowing the file to continue growing.
-    pub(crate) fn enforce_size_limit(&self, max_bytes: u64) -> Result<bool, HistoryError> {
-        if self.path.is_none() {
-            return Ok(true);
-        }
-
-        // The main file can be smaller than committed logical pages still in
-        // the WAL. Do not require an exclusive TRUNCATE checkpoint on every
-        // open: readers may pin the WAL, and the check must remain accurate.
-        let page_size_row = self.conn.query_row("PRAGMA page_size")?;
-        let page_size = u64::try_from(sv_to_i64(&page_size_row.values()[0]))
-            .unwrap_or(4096)
-            .max(1);
-        let max_pages = (max_bytes / page_size).max(1);
-        let page_count = self.conn.query_row("PRAGMA page_count")?;
-        let mut current_pages =
-            u64::try_from(sv_to_i64(&page_count.values()[0])).unwrap_or(u64::MAX);
-
-        if current_pages > max_pages {
-            let freelist = self.conn.query_row("PRAGMA freelist_count")?;
-            if sv_to_i64(&freelist.values()[0]) > 0 {
-                self.vacuum()?;
-                let page_count = self.conn.query_row("PRAGMA page_count")?;
-                current_pages =
-                    u64::try_from(sv_to_i64(&page_count.values()[0])).unwrap_or(u64::MAX);
-            }
-        }
-
-        // SQLite silently refuses to lower max_page_count below the current
-        // database size. Read the effective limit rather than assuming that
-        // executing the PRAGMA installed the requested cap.
-        let installed = self
-            .conn
-            .query_row(&format!("PRAGMA max_page_count={max_pages};"))?;
-        let installed_pages = u64::try_from(sv_to_i64(&installed.values()[0])).unwrap_or(u64::MAX);
-
-        let journal_limit = (max_bytes / 10).clamp(page_size, 16 * 1024 * 1024);
-        self.conn
-            .execute(&format!("PRAGMA journal_size_limit={journal_limit};"))?;
-
-        Ok(current_pages <= max_pages && installed_pages <= max_pages)
     }
 
     /// Count total commands in the database.
@@ -1111,9 +1063,29 @@ impl HistoryDb {
             return Ok(0);
         }
 
-        let params = [cutoff.clone(), SqliteValue::Integer(i64::from(PRUNE_BATCH_SIZE))];
+        let params = [
+            cutoff.clone(),
+            SqliteValue::Integer(i64::from(PRUNE_BATCH_SIZE)),
+        ];
         self.conn.execute("BEGIN IMMEDIATE")?;
         let result = (|| {
+            // The default FTS5 delete path appends delete keys and may need a
+            // new segment at COMMIT. At the page cap that can make deletion
+            // fail with SQLITE_FULL even though these rows are expired.
+            // Remove postings in place instead, without raising the page cap.
+            // Configure lazily inside this transaction so empty/read-only
+            // maintenance and ordinary opens do not acquire a write lock.
+            let secure_delete = self
+                .conn
+                .query("SELECT v FROM commands_fts_config WHERE k = 'secure-delete'")?;
+            if secure_delete
+                .first()
+                .is_none_or(|row| sv_to_i64(&row.values()[0]) != 1)
+            {
+                self.conn.execute(
+                    "INSERT INTO commands_fts(commands_fts, rank) VALUES('secure-delete', 1)",
+                )?;
+            }
             // Keep newer children when their parent expires. Both selections
             // see the same ids because this transaction holds the write lock.
             self.conn.execute_with_params(
@@ -4819,7 +4791,10 @@ mod tests {
             db.prune_older_than_days(7, true).unwrap(),
             u64::from(PRUNE_BATCH_SIZE) + 1
         );
-        assert_eq!(db.prune_expired_batch(7).unwrap(), u64::from(PRUNE_BATCH_SIZE));
+        assert_eq!(
+            db.prune_expired_batch(7).unwrap(),
+            u64::from(PRUNE_BATCH_SIZE)
+        );
         assert_eq!(db.count_commands().unwrap(), 2);
         assert_eq!(db.prune_older_than_days(7, false).unwrap(), 1);
 
@@ -4828,7 +4803,12 @@ mod tests {
             .query_row("SELECT parent_command_id FROM commands")
             .unwrap();
         assert_eq!(child.values(), &[SqliteValue::Null]);
-        assert!(db.conn.query("PRAGMA foreign_key_check").unwrap().is_empty());
+        assert!(
+            db.conn
+                .query("PRAGMA foreign_key_check")
+                .unwrap()
+                .is_empty()
+        );
         let hits = db
             .conn
             .query("SELECT rowid FROM commands_fts WHERE commands_fts MATCH 'expiredneedle'")
@@ -4837,6 +4817,203 @@ mod tests {
 
         db.conn.execute("PRAGMA query_only = ON").unwrap();
         assert_eq!(db.prune_expired_batch(7).unwrap(), 0);
+    }
+
+    #[test]
+    fn prune_at_capacity_reclaims_fts_pages_and_preserves_recent_children() {
+        const CAP: u64 = 1024 * 1024;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("fts-retention-capacity.db");
+        let db = HistoryDb::open(Some(path.clone())).unwrap();
+        db.conn.execute("PRAGMA foreign_keys = ON").unwrap();
+        let expired_at = Utc::now() - Duration::days(30);
+        let parent = db
+            .log_command(&CommandEntry {
+                timestamp: expired_at,
+                command: "expiredneedle parentneedle".to_string(),
+                ..test_entry()
+            })
+            .unwrap();
+        db.log_command(&CommandEntry {
+            command: "retainedneedle".to_string(),
+            parent_command_id: Some(parent),
+            ..test_entry()
+        })
+        .unwrap();
+
+        // Distinct indexed words reproduce FTS delete-key growth. A repeated
+        // token with a large unindexed payload frees space too easily and
+        // does not exercise the full-text failure at the hard page cap.
+        let mut expired_count = 1_u64;
+        let mut reached_capacity = false;
+        for index in 0..10_000 {
+            let mut command = "expiredneedle".to_string();
+            for token in 0..20 {
+                command.push(' ');
+                command.push_str(&command_hash_for(&format!("retention-{index}-{token}"))[..12]);
+            }
+            match db.log_command_with_live_limit(
+                &CommandEntry {
+                    timestamp: expired_at,
+                    command,
+                    ..test_entry()
+                },
+                CAP,
+            ) {
+                Ok(_) => expired_count += 1,
+                Err(HistoryError::Sqlite(rusqlite::Error::SqliteFailure(code, _)))
+                    if code.code == rusqlite::ErrorCode::DiskFull =>
+                {
+                    reached_capacity = true;
+                    break;
+                }
+                Err(error) => panic!("unexpected error filling history: {error}"),
+            }
+        }
+        assert!(reached_capacity);
+        assert!(expired_count > u64::from(PRUNE_BATCH_SIZE));
+        let page_limit_before = db.conn.query_row("PRAGMA max_page_count").unwrap();
+        assert_eq!(
+            db.prune_expired_batch(7).unwrap(),
+            u64::from(PRUNE_BATCH_SIZE)
+        );
+        assert!(db.conn.is_autocommit());
+        assert_eq!(
+            db.count_commands().unwrap(),
+            expired_count + 1 - u64::from(PRUNE_BATCH_SIZE)
+        );
+        let remaining_expired = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM commands_fts WHERE commands_fts MATCH 'expiredneedle'")
+            .unwrap();
+        assert_eq!(
+            sv_to_i64(&remaining_expired.values()[0]),
+            i64::try_from(expired_count - u64::from(PRUNE_BATCH_SIZE)).unwrap()
+        );
+        let child = db
+            .conn
+            .query_row(
+                "SELECT parent_command_id FROM commands
+                 WHERE id IN (SELECT rowid FROM commands_fts
+                              WHERE commands_fts MATCH 'retainedneedle')",
+            )
+            .unwrap();
+        assert_eq!(child.values(), &[SqliteValue::Null]);
+        assert!(
+            db.conn
+                .query("PRAGMA foreign_key_check")
+                .unwrap()
+                .is_empty()
+        );
+        db.log_command_with_live_limit(
+            &CommandEntry {
+                command: "currentneedle".to_string(),
+                ..test_entry()
+            },
+            CAP,
+        )
+        .unwrap();
+        db.conn
+            .execute("INSERT INTO commands_fts(commands_fts, rank) VALUES('integrity-check', 1)")
+            .unwrap();
+        let page_limit_after = db.conn.query_row("PRAGMA max_page_count").unwrap();
+        assert_eq!(page_limit_before.values(), page_limit_after.values());
+        let capacity = db.storage_capacity(1).unwrap();
+        assert!(capacity.allocated_bytes <= CAP);
+        assert!(capacity.reusable_bytes > 0);
+        drop(db);
+
+        let reopened = HistoryDb::open(Some(path)).unwrap();
+        assert!(reopened.enforce_live_size_limit(CAP).unwrap());
+        let current = reopened
+            .conn
+            .query("SELECT rowid FROM commands_fts WHERE commands_fts MATCH 'currentneedle'")
+            .unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(
+            reopened.prune_expired_batch(7).unwrap(),
+            (expired_count - u64::from(PRUNE_BATCH_SIZE)).min(u64::from(PRUNE_BATCH_SIZE))
+        );
+        reopened
+            .conn
+            .execute("INSERT INTO commands_fts(commands_fts, rank) VALUES('integrity-check', 1)")
+            .unwrap();
+    }
+
+    #[test]
+    fn failed_prune_rolls_back_fts_settings_deletions_and_parent_unlinks() {
+        let db = HistoryDb::open_in_memory().unwrap();
+        db.conn.execute("PRAGMA foreign_keys = ON").unwrap();
+        let old = CommandEntry {
+            timestamp: Utc::now() - Duration::days(30),
+            command: "rollbackparentneedle".to_string(),
+            ..test_entry()
+        };
+        let parent = db.log_command(&old).unwrap();
+        db.log_command(&CommandEntry {
+            command: "rollbackvictimneedle".to_string(),
+            ..old
+        })
+        .unwrap();
+        db.log_command(&CommandEntry {
+            command: "rollbackchildneedle".to_string(),
+            parent_command_id: Some(parent),
+            ..test_entry()
+        })
+        .unwrap();
+        db.conn
+            .execute(
+                "CREATE TEMP TRIGGER reject_retention_delete BEFORE DELETE ON commands
+                 WHEN old.command = 'rollbackvictimneedle'
+                 BEGIN SELECT RAISE(ABORT, 'injected prune failure'); END",
+            )
+            .unwrap();
+
+        assert!(db.prune_expired_batch(7).is_err());
+        assert!(db.conn.is_autocommit());
+        assert_eq!(db.count_commands().unwrap(), 3);
+        assert!(
+            db.conn
+                .query("SELECT v FROM commands_fts_config WHERE k = 'secure-delete'")
+                .unwrap()
+                .is_empty()
+        );
+        let child = db
+            .conn
+            .query_row(
+                "SELECT parent_command_id FROM commands WHERE command = 'rollbackchildneedle'",
+            )
+            .unwrap();
+        assert_eq!(child.values(), &[SqliteValue::Integer(parent)]);
+        for token in [
+            "rollbackparentneedle",
+            "rollbackvictimneedle",
+            "rollbackchildneedle",
+        ] {
+            let hits = db
+                .conn
+                .query_with_params(
+                    "SELECT rowid FROM commands_fts WHERE commands_fts MATCH ?1",
+                    &[text_sv(token)],
+                )
+                .unwrap();
+            assert_eq!(hits.len(), 1);
+        }
+        db.conn
+            .execute("DROP TRIGGER reject_retention_delete")
+            .unwrap();
+        assert_eq!(db.prune_expired_batch(7).unwrap(), 2);
+        assert_eq!(db.count_commands().unwrap(), 1);
+        assert!(
+            db.conn
+                .query("PRAGMA foreign_key_check")
+                .unwrap()
+                .is_empty()
+        );
+        db.conn
+            .execute("INSERT INTO commands_fts(commands_fts, rank) VALUES('integrity-check', 1)")
+            .unwrap();
     }
 
     #[test]

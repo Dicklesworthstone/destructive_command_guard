@@ -18,9 +18,10 @@ use crate::evaluator::{
 use crate::exit_codes::{EXIT_DENIED, EXIT_WARNING};
 use crate::highlight::{HighlightSpan, format_highlighted_command, should_use_color};
 use crate::history::{
-    CommandEntry, ENV_HISTORY_DISABLED, ExportOptions, HistoryCapacity, HistoryDb, HistoryPathSource,
-    HistoryStats, HistoryWriter, InteractiveAllowlistAuditEntry, InteractiveAllowlistOptionType,
-    Outcome, ResolvedHistoryPath, SuggestionAction, SuggestionAuditEntry,
+    CommandEntry, ENV_HISTORY_DISABLED, ExportOptions, HistoryCapacity, HistoryDb,
+    HistoryPathSource, HistoryStats, HistoryWriter, InteractiveAllowlistAuditEntry,
+    InteractiveAllowlistOptionType, Outcome, ResolvedHistoryPath, SuggestionAction,
+    SuggestionAuditEntry,
 };
 use crate::interactive::{
     AllowlistScope, InteractiveConfig, InteractiveResult, check_interactive_available,
@@ -23562,14 +23563,22 @@ fn confirm_allowlist_entry(
     path: &std::path::Path,
     entry: &toml_edit::Table,
 ) -> std::io::Result<()> {
-    println!("Add this exception to {path:?}?");
+    // Approval prompts need quoted, escaped paths, including non-UTF-8 bytes.
+    struct QuotedPath<'a>(&'a std::path::Path);
+    impl std::fmt::Display for QuotedPath<'_> {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Debug::fmt(self.0, f)
+        }
+    }
+
+    println!("Add this exception to {}?", QuotedPath(path));
     if !entry.contains_key("paths") {
         println!("  Path scope: all directories covered by this allowlist");
     }
     if !entry.contains_key("expires_at") {
         println!("  Expires: never");
     }
-    for (key, value) in entry.iter() {
+    for (key, value) in entry {
         // Keep fields on separate lines while escaping controls in untrusted values.
         println!("  {key} = {}", value.to_string().escape_debug());
     }

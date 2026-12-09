@@ -2906,7 +2906,7 @@ fn typescript_runner<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<(us
             let mut options = true;
             for (index, word) in words.enumerate() {
                 match unquoted_word(word) {
-                    "--yes" | "-y" | "--no-install" if options => continue,
+                    "--yes" | "-y" | "--no-install" if options => {}
                     "--" if options => options = false,
                     package => {
                         // An npm package spec is not an executable path. A
@@ -6229,7 +6229,14 @@ fn extract_ssh_inline_scripts(
                 let runs_ssh = quoted
                     || positions.get_or_init(|| command_word_positions(command, tokens))[index];
                 if runs_ssh
-                    && !push_joined_payload(command, payload, limits, extracted, skip_reasons, "ssh")
+                    && !push_joined_payload(
+                        command,
+                        payload,
+                        limits,
+                        extracted,
+                        skip_reasons,
+                        "ssh",
+                    )
                 {
                     return;
                 }
@@ -28124,7 +28131,10 @@ EOF";
             // A file-only command substitution supplies an argument. A real
             // redirect in the outer command or an executable child still goes.
             ("kill $(< job.pid)", None),
-            ("kill $( < 'job pid' ) 2>log", Some("kill $( < 'job pid' )      ")),
+            (
+                "kill $( < 'job pid' ) 2>log",
+                Some("kill $( < 'job pid' )      "),
+            ),
             ("echo $(<file wc)", Some("echo $(      wc)")),
             ("echo $(< \"$file\")", Some("echo $(         )")),
             ("cat <<EOF", None),

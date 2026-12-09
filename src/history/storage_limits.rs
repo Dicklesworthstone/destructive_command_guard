@@ -27,7 +27,11 @@ impl HistoryDb {
             "SELECT page_count * page_size, freelist_count * page_size
              FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
         )?;
-        let [SqliteValue::Integer(allocated), SqliteValue::Integer(reusable)] = row.values() else {
+        let [
+            SqliteValue::Integer(allocated),
+            SqliteValue::Integer(reusable),
+        ] = row.values()
+        else {
             return Err(HistoryError::IntegrityCheckFailed(
                 "SQLite returned invalid history page counts".to_string(),
             ));
@@ -37,12 +41,18 @@ impl HistoryDb {
             HistoryError::IntegrityCheckFailed("negative history database size".to_string())
         })?;
         let reusable_bytes = (*reusable).try_into().map_err(|_| {
-            HistoryError::IntegrityCheckFailed("negative reusable history database size".to_string())
+            HistoryError::IntegrityCheckFailed(
+                "negative reusable history database size".to_string(),
+            )
         })?;
         let warning = if allocated_bytes > limit_bytes {
-            Some("History exceeds history.max_size_mb. New entries may be dropped until space is reclaimed or the limit is raised.")
+            Some(
+                "History exceeds history.max_size_mb. New entries may be dropped until space is reclaimed or the limit is raised.",
+            )
         } else if allocated_bytes == limit_bytes && reusable_bytes == 0 {
-            Some("History has reached history.max_size_mb with no reusable pages. New entries that need more pages may be dropped.")
+            Some(
+                "History has reached history.max_size_mb with no reusable pages. New entries that need more pages may be dropped.",
+            )
         } else {
             None
         };
@@ -56,10 +66,12 @@ impl HistoryDb {
 
     /// Install the worker's page cap without a routine TRUNCATE checkpoint.
     ///
-    /// As with the synchronous maintenance path, compact a database with free
-    /// pages once if it is over budget. Healthy under-budget opens perform only
-    /// pragma queries and connection-local configuration. Ordinary WAL close
-    /// handling and autocheckpointing remain enabled.
+    /// Compact an over-budget database only when its free pages can bring it
+    /// back within the limit. Rewriting a database that still cannot accept
+    /// writes would repeat the same expensive work on every hook invocation.
+    /// Healthy under-budget opens perform only pragma queries and
+    /// connection-local configuration. Ordinary WAL close handling and
+    /// autocheckpointing remain enabled.
     pub(crate) fn enforce_live_size_limit(&self, max_bytes: u64) -> Result<bool, HistoryError> {
         if self.path().is_none() {
             return Ok(true);
@@ -71,12 +83,7 @@ impl HistoryDb {
         }
 
         let page_size = history_page_size(self)?;
-        let max_pages = (max_bytes / page_size).max(1);
-        if pragma_integer(self, "PRAGMA main.page_count")? > max_pages
-            && pragma_integer(self, "PRAGMA main.freelist_count")? > 0
-        {
-            self.vacuum()?;
-        }
+        self.compact_reclaimable_overage(max_bytes)?;
 
         let installed = install_page_limit(self, max_bytes, page_size)?;
         let journal_limit = (max_bytes / 10).clamp(page_size, 16 * 1024 * 1024);
@@ -367,6 +374,43 @@ mod tests {
     }
 
     #[test]
+    fn over_cap_live_data_does_not_trigger_futile_compaction() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("unreclaimable.db");
+        let db = HistoryDb::open(Some(path.clone())).unwrap();
+        add_payload(&db);
+        db.connection()
+            .execute("DELETE FROM size_probe WHERE rowid = 1")
+            .unwrap();
+
+        let page_size = pragma_integer(&db, "PRAGMA main.page_size").unwrap();
+        let pages = pragma_integer(&db, "PRAGMA main.page_count").unwrap();
+        let free = pragma_integer(&db, "PRAGMA main.freelist_count").unwrap();
+        let wal_before = wal_length(&path);
+        assert!(free > 0);
+        assert!((pages - free) * page_size > CAP);
+
+        assert!(!db.enforce_live_size_limit(CAP).unwrap());
+        assert_eq!(
+            pragma_integer(&db, "PRAGMA main.page_count").unwrap(),
+            pages
+        );
+        assert_eq!(
+            pragma_integer(&db, "PRAGMA main.freelist_count").unwrap(),
+            free
+        );
+        assert_eq!(wal_length(&path), wal_before);
+        assert!(db.connection().is_autocommit());
+        assert_eq!(
+            db.connection()
+                .query_row("SELECT COUNT(*) FROM size_probe")
+                .unwrap()
+                .values(),
+            &[SqliteValue::Integer(31)]
+        );
+    }
+
+    #[test]
     fn installed_limit_rejects_growth_and_retains_committed_rows() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("growth-cap.db");
@@ -634,7 +678,10 @@ mod tests {
                 .unwrap();
             assert!(unexpected.is_empty());
 
-            other.connection().execute("DELETE FROM size_probe").unwrap();
+            other
+                .connection()
+                .execute("DELETE FROM size_probe")
+                .unwrap();
             writer.log(CommandEntry {
                 command: "afterreclamation".to_string(),
                 ..Default::default()
