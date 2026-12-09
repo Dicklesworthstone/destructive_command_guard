@@ -21932,7 +21932,9 @@ fn mask_proven_interpreter_documentation_with_outcome<'a>(
     };
     if command.len() > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
         || (!complete_context && !command.contains("<<"))
-        || !(names_interpreter(b"python") || names_interpreter(b"node"))
+        || !(names_interpreter(b"python")
+            || names_interpreter(b"node")
+            || command.contains("execSync") && (command.contains("tsx") || command.contains("bun")))
         || check_triggers(command) == TriggerResult::NoTrigger
     {
         return DocumentationMaskOutcome::Complete(Cow::Borrowed(command));
@@ -22083,6 +22085,17 @@ fn mask_proven_interpreter_documentation_inner(
     };
     let mut output: Option<Vec<u8>> = None;
     for content in contents {
+        if complete_context && let Some(literals) = local_exec_logger_ranges(command, &content) {
+            let bytes = output.get_or_insert_with(|| command.as_bytes().to_vec());
+            for range in literals {
+                for byte in &mut bytes[range] {
+                    if !matches!(*byte, b'\r' | b'\n') {
+                        *byte = b' ';
+                    }
+                }
+            }
+            continue;
+        }
         if !matches!(
             content.language,
             crate::heredoc::ScriptLanguage::Python | crate::heredoc::ScriptLanguage::JavaScript
@@ -43765,7 +43778,71 @@ fn heredoc_content_is_exempt(
         );
         return true; // this heredoc is just data
     }
-    false
+    if !local_exec_logger_candidate(content)
+        || !matches!(
+            context.shell_dialect,
+            ShellDialect::Posix | ShellDialect::Unknown
+        )
+        || context.nested_command_depth != 0
+        || command.len() > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
+        || !interpreter_data_has_complete_context(command)
+    {
+        return false;
+    }
+    let mut budget = crate::ast_matcher::protected_scan_budget_for(content.content.len());
+    if let Some(deadline) = context.deadline {
+        let Some(remaining) = deadline.remaining() else {
+            return false;
+        };
+        budget = budget.min(remaining / 2);
+    }
+    thread_local! {
+        static ACTIVE: std::sync::Arc<std::sync::atomic::AtomicBool> =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    }
+    let command = command.to_owned();
+    let content = content.clone();
+    run_documentation_mask_worker(ACTIVE.with(std::sync::Arc::clone), budget, move || {
+        local_exec_logger_ranges(&command, &content)
+    })
+    .is_some()
+}
+
+fn local_exec_logger_candidate(content: &crate::heredoc::ExtractedContent) -> bool {
+    matches!(
+        content.language,
+        crate::heredoc::ScriptLanguage::JavaScript | crate::heredoc::ScriptLanguage::TypeScript
+    ) && content.content.contains("execSync")
+        && content.content.contains("console")
+}
+
+/// A method spelling alone cannot distinguish a local logger from a Node
+/// process API. Only a complete source and its isolated receiver can withdraw
+/// the name-based finding: the very same logger piped to a shell runs its text.
+fn local_exec_logger_ranges(
+    command: &str,
+    content: &crate::heredoc::ExtractedContent,
+) -> Option<Vec<Range<usize>>> {
+    let range = content.content_range.as_ref()?;
+    if !local_exec_logger_candidate(content) || command.get(range.clone())? != content.content {
+        return None;
+    }
+    let isolated = match content.heredoc_type {
+        None => crate::heredoc::isolated_js_eval_word(command, content),
+        Some(crate::heredoc::HeredocType::Standard) if content.quoted => {
+            crate::heredoc::range_is_quoted_interpreter_source(command, range, content.language)
+        }
+        _ => false,
+    };
+    if !isolated {
+        return None;
+    }
+    Some(
+        crate::ast_matcher::local_exec_logger_literals(&content.content, content.language)?
+            .into_iter()
+            .map(|literal| range.start + literal.start..range.start + literal.end)
+            .collect(),
+    )
 }
 
 /// Protected-write backstop for incomplete heredoc extraction (#461).
@@ -56029,6 +56106,54 @@ mod tests {
                 ShellDialect::Posix,
             );
             assert!(!result.is_denied(), "{command}: {:?}", result.pattern_info);
+        }
+    }
+
+    #[test]
+    fn local_exec_method_must_only_log_to_an_isolated_receiver() {
+        let body = r#"const audit = { execSync(label) { console.log(label) } }; audit.execSync("git reset --hard")"#;
+        let typed = body.replacen("execSync(label)", "execSync(label: string)", 1);
+        for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+            for command in [
+                format!("node -e '{body}'"),
+                format!("bun -e '{typed}'"),
+                format!("tsx -e '{typed}'"),
+                format!("npx tsx -e '{typed}'"),
+                format!("node - <<'JS'\n{body}\nJS"),
+                format!("tsx - <<'TS'\n{typed}\nTS"),
+            ] {
+                let result = evaluate_with_pack_ids_in_dialect(&command, &["core.git"], dialect);
+                assert!(result.is_allowed(), "{command}: {dialect:?}: {result:?}");
+            }
+            for command in [
+                format!("node -e '{body}' | sh"),
+                format!("node - <<'JS' | sh\n{body}\nJS"),
+                format!("node -e '{body}' > runner.sh && sh runner.sh"),
+                format!(
+                    "node -e '{}'",
+                    body.replace(
+                        "console.log(label)",
+                        "require(\"child_process\").execSync(label)"
+                    )
+                ),
+                format!(
+                    "node -e '{}'",
+                    body.replace("audit.execSync(\"", "other.execSync(\"")
+                ),
+                format!(
+                    "node -e '{}'",
+                    body.replace(
+                        "; audit.",
+                        "; audit.execSync = require(\"child_process\").execSync; audit."
+                    )
+                ),
+                String::from(
+                    r#"npx tsx -e 'import { execSync } from "node:child_process"; execSync("git reset --hard")'"#,
+                ),
+            ] {
+                let result = evaluate_with_pack_ids_in_dialect(&command, &["core.git"], dialect);
+                assert!(result.is_denied(), "{command}: {dialect:?}: {result:?}");
+            }
         }
     }
 

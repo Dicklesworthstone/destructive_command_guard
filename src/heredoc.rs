@@ -11512,7 +11512,7 @@ pub(crate) fn range_is_quoted_interpreter_source(
     if range.start >= range.end
         || !matches!(
             language,
-            ScriptLanguage::Python | ScriptLanguage::JavaScript
+            ScriptLanguage::Python | ScriptLanguage::JavaScript | ScriptLanguage::TypeScript
         )
         || !command.contains("<<")
         || command.len() > MAX_SUBSTITUTION_SOURCE_BYTES
@@ -11594,7 +11594,13 @@ pub(crate) fn range_is_quoted_interpreter_source(
         let Some(target) = extract_heredoc_target_command(command, heredoc.operator_start) else {
             return false;
         };
-        is_non_shell_interpreter_stdin_command(&target)
+        // The language proof checks what a directly invoked TypeScript
+        // runner executes. It does not exempt these receivers from the
+        // independent raw-shell checks on interpreter stdin.
+        let typed_runner = language == ScriptLanguage::TypeScript
+            && matches!(target.as_str(), "tsx" | "ts-node")
+            && trusted_literal_script_program(&target);
+        (is_non_shell_interpreter_stdin_command(&target) || typed_runner)
             && !stdin_data_sink_may_be_overridden(command, heredoc.operator_start, &target)
             && heredoc_program_is_isolated(command, &root, heredoc.operator_start, language)
     })
@@ -13234,6 +13240,45 @@ fn trusted_literal_script_program(program: &str) -> bool {
     } else {
         std::env::var_os(format!("BASH_FUNC_{basename}%%")).is_none()
     }
+}
+
+/// A standalone JavaScript/TypeScript eval with a literal source operand.
+/// No prefix assignment, preload, redirect, pipeline or later consumer may
+/// change what a local console logger does with its output.
+pub(crate) fn isolated_js_eval_word(command: &str, source: &ExtractedContent) -> bool {
+    let Some(word) = source.word_range.as_ref() else {
+        return false;
+    };
+    let (Some(prefix), Some(raw), Some(tail)) = (
+        command.get(..word.start),
+        command.get(word.clone()),
+        command.get(word.end..),
+    ) else {
+        return false;
+    };
+    if prefix.contains(['\r', '\n']) || !tail.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
+        return false;
+    }
+    let words: Vec<_> = prefix
+        .split([' ', '\t'])
+        .filter(|word| !word.is_empty())
+        .collect();
+    let runtime = match words.as_slice() {
+        [
+            runtime @ ("node" | "nodejs" | "bun" | "tsx" | "ts-node"),
+            "-e" | "--eval",
+        ] => *runtime,
+        ["npx", runtime @ ("tsx" | "ts-node"), "-e" | "--eval"]
+            if trusted_literal_script_program("npx") =>
+        {
+            *runtime
+        }
+        _ => return false,
+    };
+    trusted_literal_script_program(runtime)
+        && ScriptLanguage::from_command(runtime) == source.language
+        && crate::normalize::decode_posix_literal_word(raw).as_deref()
+            == Some(source.content.as_str())
 }
 
 fn literal_mkdir_setup<D: ast_grep_core::Doc>(node: &ast_grep_core::Node<'_, D>) -> bool {

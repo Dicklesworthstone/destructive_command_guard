@@ -147,7 +147,7 @@ fn pathlib_document_write_payloads<D: ast_grep_core::Doc>(
         {
             return None;
         }
-        let destination = single_python_string_argument(&receiver)?;
+        let destination = single_string_argument(&receiver)?;
         let filename = static_interpreter_literal(&destination, ScriptLanguage::Python, 0)?;
         // A general file can be an executable, startup file, or configuration.
         // A documentation suffix on a path in a hooks/config directory does not
@@ -161,14 +161,14 @@ fn pathlib_document_write_payloads<D: ast_grep_core::Doc>(
         {
             return None;
         }
-        let payload = single_python_string_argument(&call)?;
+        let payload = single_string_argument(&call)?;
         static_interpreter_literal(&payload, ScriptLanguage::Python, 0)?;
         ranges.push(payload.range());
     }
     (!ranges.is_empty()).then_some(ranges)
 }
 
-fn single_python_string_argument<'a, D: ast_grep_core::Doc>(
+fn single_string_argument<'a, D: ast_grep_core::Doc>(
     call: &ast_grep_core::Node<'a, D>,
 ) -> Option<ast_grep_core::Node<'a, D>> {
     let arguments = call.field("arguments")?;
@@ -189,17 +189,26 @@ fn documentation_ast(
 ) -> Option<
     ast_grep_core::AstGrep<ast_grep_core::tree_sitter::StrDoc<ast_grep_language::SupportLang>>,
 > {
-    use ast_grep_core::AstGrep;
     use ast_grep_language::SupportLang;
 
-    if code.len() > 256 * 1024 {
-        return None;
-    }
     let grammar = match language {
         ScriptLanguage::Python => SupportLang::Python,
         ScriptLanguage::JavaScript => SupportLang::JavaScript,
         _ => return None,
     };
+    bounded_source_ast(code, grammar)
+}
+
+fn bounded_source_ast(
+    code: &str,
+    grammar: ast_grep_language::SupportLang,
+) -> Option<
+    ast_grep_core::AstGrep<ast_grep_core::tree_sitter::StrDoc<ast_grep_language::SupportLang>>,
+> {
+    use ast_grep_core::AstGrep;
+    if code.len() > 256 * 1024 {
+        return None;
+    }
     let ast = {
         let _phase = crate::perf::phase(crate::perf::ProfilePhase::AstParse);
         AstGrep::try_new(code, grammar).ok()?
@@ -211,6 +220,86 @@ fn documentation_ast(
         }
     }
     Some(ast)
+}
+
+/// A local method named like Node's process API can just log a string. Prove
+/// the complete program: one constant object with that method and calls on
+/// the same binding with primitive string literals. A mutation, another
+/// consumer, a computed operand or any other executable code voids the proof.
+/// The caller also proves stdout has no shell consumer and bounds the parse.
+pub(crate) fn local_exec_logger_literals(
+    code: &str,
+    language: ScriptLanguage,
+) -> Option<Vec<std::ops::Range<usize>>> {
+    use ast_grep_language::SupportLang;
+
+    let grammar = match language {
+        ScriptLanguage::JavaScript => SupportLang::JavaScript,
+        ScriptLanguage::TypeScript => SupportLang::TypeScript,
+        _ => return None,
+    };
+    let ast = bounded_source_ast(code, grammar)?;
+    let root = ast.root();
+    let mut statements = root
+        .children()
+        .filter(|node| node.is_named() && node.kind() != "comment");
+    let declaration = statements.next()?;
+    if declaration.kind() != "lexical_declaration" {
+        return None;
+    }
+    // Read the grammar's leaves so whitespace, comments and optional
+    // semicolons do not change the method identity. No spread, getter,
+    // default parameter, rebound console or additional method can match.
+    let words = declaration
+        .dfs()
+        .filter(|node| node.is_leaf() && !matches!(node.kind().as_ref(), "comment" | ";"))
+        .map(|node| code.get(node.range()))
+        .collect::<Option<Vec<_>>>()?;
+    let [
+        "const",
+        receiver,
+        "=",
+        "{",
+        method,
+        "(",
+        parameter,
+        rest @ ..,
+    ] = words.as_slice()
+    else {
+        return None;
+    };
+    let rest = rest.strip_prefix(&[":", "string"]).unwrap_or(rest);
+    let [")", "{", "console", ".", "log", "(", logged, ")", "}", "}"] = rest else {
+        return None;
+    };
+    if parameter != logged
+        || *parameter == "console"
+        || *receiver == "console"
+        || *method != "execSync"
+    {
+        return None;
+    }
+    let mut literals = Vec::new();
+    for statement in statements {
+        let call = literal_statement(statement)?;
+        if call.kind() != "call_expression" {
+            return None;
+        }
+        let member = call.field("function")?;
+        if member.kind() != "member_expression"
+            || !member
+                .field("object")
+                .is_some_and(|object| object.kind() == "identifier" && object.text() == *receiver)
+            || !member.field("property").is_some_and(|property| {
+                property.kind() == "property_identifier" && property.text() == *method
+            })
+        {
+            return None;
+        }
+        let range = single_string_argument(&call)?.range();
+        literals.push(range.start + 1..range.end - 1);
+    }
+    (!literals.is_empty()).then_some(literals)
 }
 
 struct DocumentationProof {
