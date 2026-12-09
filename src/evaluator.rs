@@ -33976,6 +33976,9 @@ fn conditional_binding_dominates_redirect(source: &str, end: usize, use_start: u
 enum VariableResolution {
     /// Literal bindings shared by argv, rm, mv, and redirect proofs.
     Literal,
+    /// A deletion target can also be a freshly created directory whose
+    /// literal mktemp template or explicit parent is under /tmp (#662).
+    DeleteOperand,
     /// Literal redirect bindings from original source, with scope and
     /// expansion-effect checks before lifting the dynamic-path denial.
     RedirectLiteral,
@@ -34622,7 +34625,9 @@ fn resolve_variable_bindings(
             if let Some(raw) = binding {
                 if matches!(
                     mode,
-                    VariableResolution::RedirectLiteral | VariableResolution::Redirect { .. }
+                    VariableResolution::DeleteOperand
+                        | VariableResolution::RedirectLiteral
+                        | VariableResolution::Redirect { .. }
                 ) && (!source
                     .get(..start)
                     .is_some_and(redirect_proof_has_simple_scope)
@@ -34638,6 +34643,11 @@ fn resolve_variable_bindings(
                     return None;
                 }
                 values = Some(match mode {
+                    VariableResolution::DeleteOperand => vec![
+                        literal_assignment_value(raw)
+                            .or_else(|| mktemp_scratch_assignment_value(raw))
+                            .or_else(|| mktemp_explicit_tmp_assignment_value(raw))?,
+                    ],
                     VariableResolution::Literal
                     | VariableResolution::RedirectLiteral
                     | VariableResolution::QuotedUseLiteral
@@ -34664,7 +34674,9 @@ fn resolve_variable_bindings(
             if posix_for_loop_binds(segment, name) {
                 if matches!(
                     mode,
-                    VariableResolution::RedirectLiteral | VariableResolution::Redirect { .. }
+                    VariableResolution::DeleteOperand
+                        | VariableResolution::RedirectLiteral
+                        | VariableResolution::Redirect { .. }
                 ) && !source
                     .get(..start)
                     .is_some_and(redirect_proof_has_simple_scope)
@@ -34820,11 +34832,11 @@ fn segment_may_rebind_variable(
     // the segment inert. Fail closed instead, matching what that function
     // already does for any argument list it cannot read statically.
     let command_word_was_quoted = matches!(first, Cow::Owned(_));
-    let original_redirect_source = matches!(
+    let original_path_source = matches!(
         mode,
-        VariableResolution::RedirectLiteral | VariableResolution::Redirect { .. }
+        VariableResolution::DeleteOperand | VariableResolution::RedirectLiteral | VariableResolution::Redirect { .. }
     );
-    if original_redirect_source
+    if original_path_source
         && !command_word_was_quoted
         && literal_declaration_preserves_variable(segment, name)
     {
@@ -34832,7 +34844,7 @@ fn segment_may_rebind_variable(
         // inside a quoted value are data rather than a hidden write to NAME.
         return false;
     }
-    if original_redirect_source && posix_output_redirects_for_proof(segment, true).is_none() {
+    if original_path_source && posix_output_redirects_for_proof(segment, true).is_none() {
         // A previous statement can assign during expansion or allocate a
         // named descriptor too. Checking just the redirecting command would
         // retain a stale binding across either effect.
@@ -36004,7 +36016,7 @@ fn mktemp_scratch_assignment_value(raw: &str) -> Option<String> {
 }
 
 /// Recognize directory-creating `mktemp` substitutions with an explicit,
-/// literal `/tmp` location (#536), only for the bounded redirect proof.
+/// literal `/tmp` location for redirect and deletion proofs (#536, #662).
 ///
 /// Keep the original template (including its random `X` run) as an inert
 /// representative of the minted path. Its literal components and depth must
@@ -36282,7 +36294,7 @@ fn resolve_proven_variables_in_segment(
                     &tail[consumed..]
                 };
                 let mode = match direction {
-                    ResolutionDirection::MayAllow => VariableResolution::Literal,
+                    ResolutionDirection::MayAllow => VariableResolution::DeleteOperand,
                     ResolutionDirection::DenyOnly => VariableResolution::DenyOnlyLiteral,
                 };
                 let values = match resolve_variable_bindings(
@@ -36369,6 +36381,85 @@ fn rm_segment_resolves_to_allowed_literals(
         ),
         crate::packs::core::filesystem::RmParseDecision::Allow
     )
+}
+
+/// Re-evaluate a single variable search root for the common, non-following
+/// `find … -delete` form (#662). Each accepted predicate takes a known
+/// number of arguments. Thus a second root, an executing action, or an
+/// option changing how find traverses links never earns this exemption.
+fn find_delete_resolves_to_temp(
+    source: &str,
+    ranges: &[(usize, usize)],
+    start: usize,
+    segment: &str,
+    pack: &crate::packs::Pack,
+    deadline: Option<&Deadline>,
+) -> bool {
+    if !segment.starts_with("find") || !segment.contains("-delete") {
+        return false;
+    }
+    let tokens = tokenize_for_shell_dialect(segment, ShellDialect::Posix);
+    if tokens.iter().any(|t| t.kind != NormalizeTokenKind::Word) {
+        return false;
+    }
+    let mut words = tokens.iter().filter_map(|token| token.text(segment));
+    if words.next() != Some("find") {
+        return false;
+    }
+    let Some(root) = words.next() else {
+        return false;
+    };
+    let raw = root
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(root);
+    let Some((name, consumed)) = parse_leading_posix_variable(raw) else {
+        return false;
+    };
+    if consumed != raw.len() {
+        return false;
+    }
+    loop {
+        match words.next() {
+            Some("-delete") if words.next().is_none() => break,
+            Some("-name" | "-iname" | "-type" | "-mindepth" | "-maxdepth") => {
+                if words
+                    .next()
+                    .and_then(crate::normalize::decode_posix_literal_word)
+                    .is_none()
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    let Some(values) = resolve_variable_bindings(
+        source,
+        ranges,
+        start,
+        name,
+        VariableResolution::DeleteOperand,
+    ) else {
+        return false;
+    };
+    let [path] = values.as_slice() else {
+        return false;
+    };
+    // Require a real descendant, even though the literal find regex also
+    // recognizes /tmp itself. Splice only a path that remains one argv word.
+    if !value_is_inert_when_substituted(path)
+        || !["/tmp/", "/var/tmp/"].iter().any(|prefix| {
+            path.strip_prefix(prefix).is_some_and(|tail| {
+                tail.split('/').any(|part| !part.is_empty() && part != ".")
+                    && !tail.split('/').any(|part| part == "..")
+            })
+        })
+    {
+        return false;
+    }
+    let literal = format!("find {path}{}", &segment[tokens[1].byte_range.end..]);
+    pack.matches_safe_with_deadline(&literal, deadline)
 }
 
 /// The rm decision for a segment once its proven `$VAR`s are spliced in, when
@@ -38228,11 +38319,11 @@ fn evaluate_core_filesystem_pack(
     // masked as data by the matching view. Recompute original ranges too:
     // trimming a masked segment can otherwise drop a trailing export operand
     // or an expansion that changes a later redirect (#634).
-    let redirect_proof_ranges =
+    let path_proof_ranges =
         if matches!(shell_dialect, ShellDialect::Posix | ShellDialect::Unknown)
             && original_command.len() <= crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
-            && original_command.contains('>')
             && original_command.contains('$')
+            && (original_command.contains('>') || original_command.contains("rm") || original_command.contains("find"))
         {
             let ranges = command_segment_ranges(original_command);
             if ranges.len() <= MAX_REDIRECT_PROOF_SEGMENTS {
@@ -38510,7 +38601,7 @@ fn evaluate_core_filesystem_pack(
         let redirect_source = dialect_source;
         let proven_variable_redirect =
             normalized_offset.is_some_and(|base| {
-                redirect_proof_ranges
+                path_proof_ranges
                     .iter()
                     .filter(|&&(start, end)| {
                         start <= base.saturating_add(segment_start)
@@ -38520,7 +38611,7 @@ fn evaluate_core_filesystem_pack(
                     .is_some_and(|&(start, end)| {
                         statically_safe_variable_redirect(
                             original_command,
-                            &redirect_proof_ranges,
+                            &path_proof_ranges,
                             start,
                             &original_command[start..end],
                             shell_dialect,
@@ -38656,25 +38747,25 @@ fn evaluate_core_filesystem_pack(
         // exemption already allows is not a dynamic path (#396). The proof runs
         // the same classifier over the resolved text, so only a command that
         // would independently be allowed is allowed here.
+        let delete_source = normalized_offset.and_then(|base| {
+            let start = base.checked_add(segment_start)?;
+            let end = base.checked_add(segment_end)?;
+            if !dialect_segment.contains('$') || !path_proof_ranges.contains(&(start, end)) {
+                return None;
+            }
+            Some((start, original_command.get(start..end)?))
+        });
         if matches!(
             &rm_decision,
             crate::packs::core::filesystem::RmParseDecision::Deny(_)
-        ) && rm_segment_resolves_to_allowed_literals(
-            // The SAME source the redirect proof uses, and for the same reason.
-            // `command_for_packs` has already been through
-            // `sanitize_for_pattern_matching`, which blanks the arguments of
-            // every `all_args_data` command — `printf` among them. Handing that
-            // to the binding proof meant `printf_can_bind_variable` could never
-            // see a `-v`, so EVERY printf was judged inert and
-            // `p=/tmp/safe; printf -v p /; rm -rf "$p"` was allowed. Real bash
-            // rebinds `p` to `/` there, so that is `rm -rf /`.
-            redirect_source,
-            segment_ranges,
-            segment_start,
-            dialect_segment,
+        ) && delete_source.is_some_and(|(start, raw)| rm_segment_resolves_to_allowed_literals(
+            original_command,
+            &path_proof_ranges,
+            start,
+            raw,
             rm_automated_stdin,
             shell_dialect,
-        ) {
+        )) {
             rm_decision = crate::packs::core::filesystem::RmParseDecision::Allow;
         } else if let Some(denied) = rm_segment_resolves_to_denied_literals(
             // Same source, same proof, opposite direction (#421). Every rm rule
@@ -38867,6 +38958,10 @@ fn evaluate_core_filesystem_pack(
             deadline,
         ) {
             filesystem_non_pre_rm_non_redirect_pattern_excluding_mv_dynamic
+        } else if delete_source.is_some_and(|(start, raw)| find_delete_resolves_to_temp(
+            original_command, &path_proof_ranges, start, raw, pack, deadline
+        )) {
+            |name| filesystem_non_pre_rm_non_redirect_pattern(name) && name != Some("find-delete-general")
         } else {
             filesystem_non_pre_rm_non_redirect_pattern
         };
@@ -59248,6 +59343,40 @@ mod tests {
                 "non-qualifying scratch shapes must stay denied: {command:?}: {:?}",
                 result.pattern_info
             );
+        }
+    }
+
+    #[test]
+    fn temp_deletion_uses_the_same_proven_root_across_commands_issue_662() {
+        for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+            for command in [
+                r#"D=$(mktemp -d) && touch "$D/a" && rm -r -f "$D""#,
+                r#"D=$(mktemp -d /tmp/x.XXXXXX) && rm -rf "$D""#,
+                r#"D=$(mktemp -d -p /tmp) && rm --recursive --force "$D""#,
+                r#"D=$(mktemp -d) && find "$D" -name '*.tmp' -delete"#,
+                r#"D=$(mktemp -d /tmp/x.XXXXXX) && find "${D}" -type f -delete"#,
+            ] {
+                let result = evaluate_with_pack_ids_in_dialect(command, &["core.filesystem"], dialect);
+                assert!(result.is_allowed(), "{dialect:?}: {command}: {result:?}");
+            }
+            for command in [
+                r#"D=$(mktemp -d -p /etc); rm -r -f "$D""#,
+                r#"D=$(mktemp -d /tmp/../etc/x.XXXXXX); rm -rf "$D""#,
+                r#"D=$(mktemp -d -p /tmp); rm -r -f "$D" /etc/x"#,
+                r#"D=$(mktemp -d -p /tmp); printf -v D /etc; rm -rf "$D""#,
+                r#"D=$(mktemp -d); D=/etc; find "$D" -delete"#,
+                r#"D=$(mktemp -d); find "$D" /etc -delete"#,
+                r#"D=$(mktemp -d); find -H "$D" -delete"#,
+                r#"D=$(mktemp -d); find -L "$D" -delete"#,
+                r#"D=$(mktemp -d); find "$D" -follow -delete"#,
+                r#"D=$(mktemp -d); find "$D" -exec rm /etc/x \; -delete"#,
+                r#"D=$(mktemp -d); find "$D" -delete; find /etc -delete"#,
+                r#"D=/tmp; find "$D" -delete"#,
+                r#"D=/tmp/build; find "$D/../../etc" -delete"#,
+            ] {
+                let result = evaluate_with_pack_ids_in_dialect(command, &["core.filesystem"], dialect);
+                assert!(result.is_denied(), "{dialect:?}: {command}: {result:?}");
+            }
         }
     }
 

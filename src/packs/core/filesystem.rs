@@ -3952,9 +3952,8 @@ fn parse_rm_segment_with_option_scanning(
         return RmParseDecision::Allow;
     }
 
-    // Recursive-only commands use the combined-style literal-temp policy:
-    // double quotes preserve a static /tmp path, while expansions and
-    // traversal remain denied. Existing force-form behavior is unchanged.
+    // Target safety depends on the operand, including its shell expansion
+    // semantics. Grouping the recursive and force options cannot change it.
     //
     // `--` deliberately does NOT disqualify the temp exemption (issue #395).
     // The POSIX end-of-options marker is what a careful script writes so an
@@ -3963,11 +3962,7 @@ fn parse_rm_segment_with_option_scanning(
     // decided entirely by operand content below, so `rm -rf -- /tmp/build` is
     // judged exactly like `rm -rf /tmp/build`, while `rm -rf -- ~/x` and
     // `rm -rf -- -rf /tmp/x` still deny — neither operand set is all-temp.
-    let path_style = flag_state.force_style.unwrap_or(RmFlagStyle::Combined);
-    let safe_paths = !paths.is_empty()
-        && paths
-            .iter()
-            .all(|path| path_is_safe_for_style(path, path_style));
+    let safe_paths = paths.iter().all(path_is_safe_temp_operand);
 
     if safe_paths {
         return RmParseDecision::Allow;
@@ -3975,7 +3970,7 @@ fn parse_rm_segment_with_option_scanning(
 
     let is_critical = paths
         .iter()
-        .any(|path| path_is_root_home(path) && !path_is_safe_for_style(path, path_style));
+        .any(|path| path_is_root_home(path) && !path_is_safe_temp_operand(path));
 
     let (pattern_name, reason, severity) = match (is_critical, flag_state.force_style) {
         (true, Some(RmFlagStyle::Combined)) => (
@@ -4525,11 +4520,7 @@ fn rm_targets_exempted_for_rule(pattern_name: &str, paths: &[PathToken<'_>]) -> 
     true
 }
 
-fn path_is_safe_for_style(path: &PathToken<'_>, style: RmFlagStyle) -> bool {
-    if path.quote == QuoteKind::Double && style != RmFlagStyle::Combined {
-        return false;
-    }
-
+fn path_is_safe_temp_operand(path: &PathToken<'_>) -> bool {
     match path.quote {
         QuoteKind::None => path_is_safe_unquoted(path.unquoted),
         QuoteKind::Double => path_is_safe_double_quoted(path.unquoted),
@@ -10552,7 +10543,7 @@ mod tests {
             r#""/var/tmp/./""#,
         ];
 
-        for flags in ["-r", "-rf"] {
+        for flags in ["-r", "-rf", "-r -f", "--recursive --force"] {
             for path in root_only_paths {
                 let command = format!("rm {flags} {path}");
                 assert!(
@@ -10575,6 +10566,8 @@ mod tests {
             "rm -rf /var/tmp/foo",
             r#"rm -rf "/tmp/foo""#,
             r#"rm -rf "/var/tmp/foo""#,
+            r#"rm -r -f "/tmp/foo""#,
+            r#"rm --recursive --force "/var/tmp/foo""#,
         ] {
             assert_rm_parser_allows(command);
             assert!(
