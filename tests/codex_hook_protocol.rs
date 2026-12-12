@@ -3242,6 +3242,8 @@ fn redirected_home_receives_every_hook_write() {
         .env("PATH", std::env::var("PATH").unwrap_or_default())
         .env("HOME", home.path())
         .env("USERPROFILE", home.path())
+        // A build-tree binary self-heals only on explicit request (bd-r0j4).
+        .env("DCG_SELF_HEAL_HOOK", "1")
         .env("NO_COLOR", "1")
         .env("DCG_HOOK_TIMEOUT_MS", SEMANTIC_TEST_TIMEOUT_MS)
         .stdin(Stdio::piped())
@@ -3300,6 +3302,70 @@ fn redirected_home_receives_every_hook_write() {
         "pending record at {} must hold the denied command",
         pending.display()
     );
+}
+
+/// A dcg run from its build tree must not take over the user's hook (bd-r0j4).
+///
+/// Self-heal used to register whichever binary ran in hook mode. A `cargo
+/// run` or piped repro with the real HOME replaced the installed dcg in the
+/// real settings with a `debug/dcg` build; after the build tree was cleaned the
+/// hook named a missing file and every command ran unguarded. With self-heal
+/// left at its default, the build-tree binary still evaluates and denies, and
+/// the settings file stays byte-identical.
+#[test]
+fn build_tree_binary_never_replaces_the_installed_hook() {
+    let home = make_hermetic_home();
+    let claude_dir = home.path().join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    let settings = claude_dir.join("settings.json");
+    let installed = r#"{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [{ "type": "command", "command": "dcg" }]
+      }
+    ]
+  }
+}
+"#;
+    std::fs::write(&settings, installed).unwrap();
+
+    let mut cmd = Command::new(dcg_binary());
+    cmd.env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("NO_COLOR", "1")
+        .env("DCG_HOOK_TIMEOUT_MS", SEMANTIC_TEST_TIMEOUT_MS)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("failed to spawn dcg process");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            with_payload_cwd(
+                &build_claude_payload("git reset --hard HEAD~1"),
+                home.path(),
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("\"permissionDecision\":\"deny\""),
+        "the build-tree binary must still deny; stderr={stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        installed,
+        "a build-tree binary rewrote the installed hook; stderr={stderr}"
+    );
+    assert!(!stderr.contains("repaired automatically"), "{stderr}");
 }
 
 // ---------------------------------------------------------------------------

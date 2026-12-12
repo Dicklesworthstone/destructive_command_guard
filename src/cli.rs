@@ -21643,8 +21643,48 @@ fn ensure_hook_registered_inner(
         crate::agent::Agent::ClaudeCode | crate::agent::Agent::Unknown => claude_settings_path(),
         _ => default_claude_settings_path(),
     };
+    if is_cargo_build_output(&current_dcg_executable()?) && !self_heal_explicitly_enabled() {
+        return Ok(());
+    }
     let lock_path = self_heal_lock_path(&settings_path);
     ensure_hook_registered_at(&settings_path, &lock_path)
+}
+
+/// Whether `executable` is an artifact in a directory Cargo builds into.
+///
+/// Self-heal registers the running binary as the user's hook. Run from a
+/// build tree (`cargo run`, a piped repro, an integration test without
+/// `DCG_SELF_HEAL_HOOK=0`), it replaced the installed dcg in the real
+/// settings with that build. Once the build tree was cleaned the hook named
+/// a missing file, Claude Code ran every command unguarded, and nothing
+/// healed it because the installed dcg was no longer invoked (bd-r0j4: root
+/// on two fleet workers pointed at reaped `debug/dcg` builds).
+///
+/// Cargo marks each artifact directory with `.cargo-lock` (classic layout:
+/// also `.fingerprint/`, with test binaries in `deps/`) and writes a
+/// `<binary>.d` dep-info file beside uplifted binaries.
+fn is_cargo_build_output(executable: &std::path::Path) -> bool {
+    let Some(directory) = executable.parent() else {
+        return false;
+    };
+    let artifacts = if directory.file_name().is_some_and(|name| name == "deps") {
+        directory.parent().unwrap_or(directory)
+    } else {
+        directory
+    };
+    artifacts.join(".cargo-lock").is_file()
+        || artifacts.join(".fingerprint").is_dir()
+        || executable.with_extension("d").is_file()
+}
+
+/// `DCG_SELF_HEAL_HOOK` set to a true value lets a build-tree binary heal,
+/// for tests that redirect HOME to check self-heal itself.
+fn self_heal_explicitly_enabled() -> bool {
+    std::env::var("DCG_SELF_HEAL_HOOK")
+        .ok()
+        .as_deref()
+        .and_then(crate::config::parse_env_bool)
+        == Some(true)
 }
 
 /// Path to the advisory lock file that serializes concurrent self-heal
@@ -37833,6 +37873,49 @@ added_at = 2026-08-01T12:00:00Z
             settings.get("permissions").is_some(),
             "existing keys should be preserved"
         );
+    }
+
+    #[test]
+    fn build_tree_binaries_are_cargo_build_output_installed_ones_are_not() {
+        let root = tempfile::tempdir().unwrap();
+        let place = |relative: &str, markers: &[&str]| {
+            let executable = root.path().join(relative);
+            let directory = executable.parent().unwrap();
+            std::fs::create_dir_all(directory).unwrap();
+            std::fs::write(&executable, b"").unwrap();
+            for marker in markers {
+                let marker = root.path().join(marker);
+                if marker.extension().is_some_and(|ext| ext == "d")
+                    || marker.file_name().is_some_and(|name| name == ".cargo-lock")
+                {
+                    std::fs::write(marker, b"").unwrap();
+                } else {
+                    std::fs::create_dir_all(marker).unwrap();
+                }
+            }
+            executable
+        };
+        // The layout found on vmi1152480: .cargo-lock and dcg.d, no .fingerprint.
+        let uplifted = place(
+            "target-revdcg/debug/dcg",
+            &[
+                "target-revdcg/debug/.cargo-lock",
+                "target-revdcg/debug/dcg.d",
+            ],
+        );
+        assert!(is_cargo_build_output(&uplifted));
+        let test_binary = place("t/debug/deps/dcg-0123abcd", &["t/debug/.cargo-lock"]);
+        assert!(is_cargo_build_output(&test_binary));
+        let classic = place("c/release/dcg", &["c/release/.fingerprint"]);
+        assert!(is_cargo_build_output(&classic));
+        let dep_info_only = place("odd/dcg", &["odd/dcg.d"]);
+        assert!(is_cargo_build_output(&dep_info_only));
+
+        let installed = place(".local/bin/dcg", &[]);
+        assert!(!is_cargo_build_output(&installed));
+        // A directory merely named deps is not a build tree.
+        let deps_named = place("opt/deps/dcg", &[]);
+        assert!(!is_cargo_build_output(&deps_named));
     }
 
     #[test]

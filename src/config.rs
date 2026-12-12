@@ -6288,7 +6288,7 @@ history_window = "24h"
     }
 }
 
-fn parse_env_bool(value: &str) -> Option<bool> {
+pub(crate) fn parse_env_bool(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "y" | "on" => Some(true),
         "0" | "false" | "no" | "n" | "off" => Some(false),
