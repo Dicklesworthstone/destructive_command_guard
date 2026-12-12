@@ -21,6 +21,19 @@ fn dcg_binary() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_BIN_EXE_dcg"))
 }
 
+/// The path dcg records for itself when it installs a hook. Linux reports a
+/// running executable with symlinks resolved, so a checkout reached through a
+/// linked directory is recorded by its real path.
+fn recorded_dcg_path() -> String {
+    let binary = dcg_binary();
+    let recorded = if cfg!(target_os = "linux") {
+        binary.canonicalize().expect("resolve the test binary")
+    } else {
+        binary
+    };
+    recorded.to_string_lossy().into_owned()
+}
+
 /// Helper to run dcg with arguments and capture output.
 ///
 /// Hermetic, for the same reason `tests/golden_artifacts.rs` is: without an
@@ -788,23 +801,24 @@ fn fail_closed_oversized_input_is_denied() {
     );
 }
 
-/// Run a `dcg` subcommand with an isolated HOME/XDG and capture output.
-fn run_dcg_subcmd(args: &[&str]) -> std::process::Output {
+/// Run a `dcg` subcommand with an isolated HOME/XDG on a terminal where the
+/// operator confirms any approval dialog, and capture output.
+fn run_dcg_subcmd_confirmed(args: &[&str]) -> std::process::Output {
     let temp = tempfile::tempdir().expect("failed to create temp dir");
     let home_dir = temp.path().join("home");
     let xdg_config_dir = temp.path().join("xdg_config");
     std::fs::create_dir_all(&home_dir).unwrap();
     std::fs::create_dir_all(&xdg_config_dir).unwrap();
-    Command::new(dcg_binary())
+    let mut command = Command::new(dcg_binary());
+    command
         .env_clear()
         .env("HOME", &home_dir)
         .env("USERPROFILE", &home_dir)
         .env("XDG_CONFIG_HOME", &xdg_config_dir)
         .env("DCG_ALLOWLIST_SYSTEM_PATH", "")
         .current_dir(temp.path())
-        .args(args)
-        .output()
-        .expect("failed to run dcg subcommand")
+        .args(args);
+    approval_terminal::run(&command, "y")
 }
 
 #[test]
@@ -812,14 +826,15 @@ fn allow_rejects_group_prefix_pack_id() {
     // Regression (issue #162): a bare group prefix like `core` can never match
     // (allowlist matching is on the full concrete pack id), so it must be
     // rejected rather than written as a silent no-op entry.
-    let bad = run_dcg_subcmd(&["allow", "--reason", "test", "core:reset-hard"]);
+    let bad = run_dcg_subcmd_confirmed(&["allow", "--reason", "test", "core:reset-hard"]);
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(
-        !bad.status.success(),
-        "`dcg allow core:reset-hard` must be rejected (group prefix never matches)"
+        !bad.status.success() && bad_stderr.contains("Unknown pack ID 'core'"),
+        "`dcg allow core:reset-hard` must be rejected (group prefix never matches).\nstderr: {bad_stderr}"
     );
 
     // The exact concrete pack id is still accepted.
-    let good = run_dcg_subcmd(&["allow", "--reason", "ok", "core.git:reset-hard"]);
+    let good = run_dcg_subcmd_confirmed(&["allow", "--reason", "ok", "core.git:reset-hard"]);
     assert!(
         good.status.success(),
         "`dcg allow core.git:reset-hard` (valid concrete pack) must succeed.\nstderr: {}",
@@ -7307,7 +7322,7 @@ mod config_tests {
             .and_then(|h| h.get("PreToolUse"))
             .and_then(|arr| arr.as_array())
             .expect("PreToolUse array");
-        let expected_dcg = dcg_binary().to_string_lossy().into_owned();
+        let expected_dcg = recorded_dcg_path();
         let has_dcg = hooks.iter().any(|entry| {
             entry.get("matcher").and_then(|m| m.as_str()) == Some("Bash|PowerShell|Monitor")
                 && entry
@@ -7393,7 +7408,7 @@ mod config_tests {
             .expect("hook command");
         assert_ne!(command, "dcg");
         assert!(
-            command.contains(binary.to_string_lossy().as_ref()),
+            command.contains(&recorded_dcg_path()),
             "hook must name the exact test binary: {command}"
         );
 
