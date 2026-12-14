@@ -866,6 +866,17 @@ fn compute_normalized_offset(command_for_match: &str, normalized: &str) -> Optio
     None
 }
 
+/// Whether `target`, a redirect destination found in `command`, directly
+/// follows (across spaces and tabs) a `=>` whose `>` is in `arrows`, the
+/// arrow operators of a proven written JavaScript script (#704).
+fn destination_follows_written_arrow(command: &str, arrows: &[usize], target: MatchSpan) -> bool {
+    let Some(before) = command.get(..target.start) else {
+        return false;
+    };
+    let before = before.trim_end_matches([' ', '\t']);
+    before.ends_with("=>") && arrows.contains(&(before.len() - 1))
+}
+
 fn map_span_with_offset(
     span: MatchSpan,
     offset: Option<usize>,
@@ -38981,6 +38992,9 @@ fn evaluate_core_filesystem_pack(
     let mut powershell_credential_scanned = false;
     let mut powershell_truncation_scanned = false;
     let mut powershell_analysis_incomplete = false;
+    // The `>` bytes JavaScript parses as arrows in a proven written script,
+    // computed at most once (#704).
+    let mut written_arrow_offsets: Option<Vec<usize>> = None;
     // What normalization stripped ahead of the command, e.g. `env -C ~/.ssh `
     // (#480): it still decides the directory the first segment runs in.
     let stripped_prefix = normalized_offset
@@ -39201,6 +39215,31 @@ fn evaluate_core_filesystem_pack(
                     protected_hits.extend(hits.into_iter().map(|hit| (hit, 0, writer_offset)));
                 }
                 Err(_) => powershell_analysis_incomplete = true,
+            }
+        }
+        // A JavaScript arrow inside a call (`xs.map((x) => `${x}`)`) sits in
+        // a nested segment, where the segment pass reads `=>` as a redirect
+        // and the template literal as its dynamic destination. Only the
+        // POSIX reading drops a hit whose operator the written script's own
+        // AST proves to be an arrow (#519, #704); every other operator, and
+        // the PowerShell reading of the same text, keeps its denial.
+        if shell_dialect == ShellDialect::Posix
+            && !protected_hits.is_empty()
+            && original_command.contains("=>")
+        {
+            let arrows = written_arrow_offsets.get_or_insert_with(|| {
+                crate::heredoc::written_javascript_arrow_offsets(original_command)
+            });
+            if !arrows.is_empty() {
+                protected_hits.retain(|(hit, base, offset)| {
+                    let span = MatchSpan {
+                        start: hit.span.start + base,
+                        end: hit.span.end + base,
+                    };
+                    !map_span_with_offset(span, *offset, original_len).is_some_and(|target| {
+                        destination_follows_written_arrow(original_command, arrows, target)
+                    })
+                });
             }
         }
         // Embedded interpreter code is delivered out-of-band, so no single
