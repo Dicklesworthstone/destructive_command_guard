@@ -3681,6 +3681,22 @@ fn operator_denial_trailer(pack: Option<&str>, pattern: Option<&str>) -> Option<
         .map(str::to_string)
 }
 
+/// The closing instruction a pack (#416) or the operator (#679) configured
+/// for a denial by `pack`/`pattern`, leaving out dcg's built-in default.
+///
+/// A harness that shows the agent only the rule's short reason, such as the
+/// Oh My Pi bridge (#716), appends this so the operator's instruction for
+/// blocked work reaches every agent, not only the Claude Code hook's.
+#[must_use]
+pub(crate) fn configured_denial_trailer(
+    pack: Option<&str>,
+    pattern: Option<&str>,
+) -> Option<String> {
+    pack.and_then(|pack_id| crate::packs::external_denial_trailer(pack_id, pattern))
+        .map(str::to_string)
+        .or_else(|| operator_denial_trailer(pack, pattern))
+}
+
 /// Format the denial message for the JSON output (plain text).
 ///
 /// When an allow-once code was minted for this denial, the message names the

@@ -1374,8 +1374,24 @@ fn omp_bridge_test_output(
             let pattern = result.pattern_info.as_ref();
             OmpBridgeTestOutput {
                 decision: resolved_mode.unwrap_or(DecisionMode::Deny).label(),
-                reason: pattern
-                    .map(|info| bounded_omp_bridge_evaluation_reason(result, &info.reason)),
+                // The bridge shows the agent this reason and the rule id and
+                // nothing else, so a configured closing instruction rides on
+                // the reason (#716), as it does in the Claude Code hook.
+                reason: pattern.map(|info| {
+                    match crate::hook::configured_denial_trailer(
+                        info.pack_id.as_deref(),
+                        info.pattern_name.as_deref(),
+                    ) {
+                        Some(trailer) => std::borrow::Cow::Owned(
+                            bounded_omp_bridge_evaluation_reason(
+                                result,
+                                &format!("{} {trailer}", info.reason),
+                            )
+                            .into_owned(),
+                        ),
+                        None => bounded_omp_bridge_evaluation_reason(result, &info.reason),
+                    }
+                }),
                 rule_id: pattern.and_then(|info| {
                     info.pack_id.as_ref().and_then(|pack| {
                         info.pattern_name
@@ -31033,6 +31049,62 @@ command = "dcg"
         };
         let encoded = serde_json::to_string(&maximum).expect("serialize maximum compact envelope");
         assert_eq!(encoded.len() + 1, OMP_CHILD_STDOUT_MAX_BYTES);
+    }
+
+    #[test]
+    fn omp_bridge_reason_carries_the_configured_denial_trailer_issue_716() {
+        let deny = |pack: &str, pattern: &str| {
+            let mut denied = EvaluationResult::allowed();
+            denied.decision = EvaluationDecision::Deny;
+            denied.pattern_info = Some(crate::evaluator::PatternMatch {
+                pack_id: Some(pack.to_string()),
+                pattern_name: Some(pattern.to_string()),
+                severity: None,
+                reason: "destroys uncommitted changes.".to_string(),
+                source: MatchSource::Pack,
+                matched_span: None,
+                matched_text_preview: None,
+                explanation: None,
+                suggestions: &[],
+            });
+            denied
+        };
+        let reason_of = |result: &EvaluationResult| {
+            omp_bridge_test_output(result, Some(DecisionMode::Deny))
+                .reason
+                .map(std::borrow::Cow::into_owned)
+        };
+
+        let mut config = crate::config::Config::default();
+        config.output.denial_trailer = Some("GLOBAL: see runbook.md".to_string());
+        config.rules.insert(
+            "core.git:reset-hard".to_string(),
+            crate::config::RuleConfig {
+                denial_trailer: Some("RULE: stash first.".to_string()),
+                ..crate::config::RuleConfig::default()
+            },
+        );
+        let scope = crate::config::DenialTrailerScope::install(&config);
+        let rule_level = reason_of(&deny("core.git", "reset-hard"));
+        let global = reason_of(&deny("core.git", "clean-force"));
+        drop(scope);
+        let _none = crate::config::DenialTrailerScope::install(&crate::config::Config::default());
+        let unconfigured = reason_of(&deny("core.git", "clean-force"));
+
+        assert_eq!(
+            rule_level.as_deref(),
+            Some("destroys uncommitted changes. RULE: stash first.")
+        );
+        assert_eq!(
+            global.as_deref(),
+            Some("destroys uncommitted changes. GLOBAL: see runbook.md")
+        );
+        // Without a configured trailer the compact reason is unchanged; the
+        // built-in trailer stays a hook-only default.
+        assert_eq!(
+            unconfigured.as_deref(),
+            Some("destroys uncommitted changes.")
+        );
     }
 
     #[test]
