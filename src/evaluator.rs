@@ -37475,6 +37475,20 @@ fn first_unquoted_output_redirect(command: &str, dialect: ShellDialect) -> Optio
                 continue;
             }
         }
+        // In POSIX.1-2024 / bash / zsh, $'...' consumes escaped
+        // apostrophes rather than closing at \\'. The redirect search must
+        // agree with the command-argument tokenizer and quoted-data spans.
+        // Only the POSIX view has this quoting form; PowerShell and Cmd do not.
+        if dialect == ShellDialect::Posix
+            && !in_single
+            && !in_double
+            && byte == b'$'
+            && bytes.get(index + 1) == Some(&b'\'')
+        {
+            index = crate::context::skip_ansi_c_quoted(bytes, index + 2);
+            continue;
+        }
+
         let escaped = match dialect {
             ShellDialect::Posix => byte == b'\\' && !in_single,
             ShellDialect::PowerShell => byte == b'`' && !in_single,
