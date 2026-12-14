@@ -2421,6 +2421,7 @@ fn extract_content_with_scan_view(
     // Extract here-strings (<<<)
     extract_herestrings(
         command,
+        scan_view,
         limits,
         start_time,
         timeout,
@@ -8527,6 +8528,7 @@ fn ssh_remote_payload(
 /// Extract here-strings (<<<).
 fn extract_herestrings(
     command: &str,
+    scan_view: &str,
     limits: &ExtractionLimits,
     start_time: Instant,
     timeout: Duration,
@@ -8541,6 +8543,21 @@ fn extract_herestrings(
     }
 
     let mut hit_limit = false;
+    // A here-string operator written inside a body that only becomes data
+    // is text, as a heredoc operator there is (#604): `cat > notes.md
+    // <<'EOF'` documenting `` `<<<` `` was mined as a live here-string, and
+    // its lone backquote then failed to parse as shell (#698). The data view
+    // blanks exactly those bodies. A body that a proven interpreter later
+    // runs with script arguments keeps every operator, as in
+    // `extract_heredocs`; so does a view that is the raw text.
+    let mut written_body_runs: Option<bool> = None;
+    let mut written_as_data = |operator: usize| {
+        scan_view.len() == command.len()
+            && scan_view.as_bytes().get(operator) == Some(&b' ')
+            && !*written_body_runs.get_or_insert_with(|| {
+                written_heredoc_interpreter_with_argv(command, true).is_some()
+            })
+    };
 
     // Helper to extract from a given pattern (quoted patterns have content in group 1)
     let mut extract_quoted = |pattern: &Regex, is_quoted: bool| {
@@ -8548,12 +8565,15 @@ fn extract_herestrings(
             if record_timeout_if_needed(start_time, timeout, limits.timeout_ms, skip_reasons) {
                 return;
             }
+
+            let full_match = cap.get(0).unwrap();
+            if written_as_data(full_match.start()) {
+                continue;
+            }
             if extracted.len() >= limits.max_heredocs {
                 hit_limit = true;
                 break;
             }
-
-            let full_match = cap.get(0).unwrap();
             let content_match = cap.get(1).unwrap();
             let quoted_word =
                 is_quoted.then(|| content_match.start().saturating_sub(1)..content_match.end() + 1);
