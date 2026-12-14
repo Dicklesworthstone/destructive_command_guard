@@ -12828,10 +12828,50 @@ pub(crate) fn written_javascript_arrow_offsets(command: &str) -> Vec<usize> {
     if source.language != ScriptLanguage::JavaScript {
         return Vec::new();
     }
-    let Some(body) = command.get(source.body.clone()) else {
+    javascript_arrow_offsets_in(command, &source.body)
+}
+
+/// The `>` bytes of `=>` arrows in JavaScript that the command provably runs:
+/// a written script (above), or a quoted heredoc that a JavaScript interpreter
+/// reads as its program from stdin (`node - <<'EOF'`, #704). The stdin proof
+/// is the one every inert-body consumer uses: the heredoc belongs directly to
+/// the interpreter, its delimiter is quoted, and nothing replaces its stdin.
+pub(crate) fn proven_javascript_arrow_offsets(command: &str) -> Vec<usize> {
+    let mut offsets = written_javascript_arrow_offsets(command);
+    if !command.contains("=>") || !command.contains("<<") {
+        return offsets;
+    }
+    let Some(heredocs) = active_heredocs(command) else {
+        return offsets;
+    };
+    if heredocs.len() > ExtractionLimits::structural_scan().max_heredocs {
+        return offsets;
+    }
+    for heredoc in &heredocs {
+        let javascript = extract_heredoc_target_command(command, heredoc.operator_start)
+            .is_some_and(|target| {
+                let name = target.rsplit(['/', '\\']).next().unwrap_or(&target);
+                ScriptLanguage::from_command(name) == ScriptLanguage::JavaScript
+            });
+        if !javascript {
+            continue;
+        }
+        if let Some(body) = inert_interpreter_stdin_body(command, heredoc) {
+            offsets.extend(javascript_arrow_offsets_in(command, &body));
+        }
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    offsets
+}
+
+/// The `=>` operators of `body`, a range of `command`, when it parses as
+/// JavaScript without error; otherwise none.
+fn javascript_arrow_offsets_in(command: &str, body: &Range<usize>) -> Vec<usize> {
+    let Some(text) = command.get(body.clone()) else {
         return Vec::new();
     };
-    let Ok(ast) = AstGrep::try_new(body, SupportLang::JavaScript) else {
+    let Ok(ast) = AstGrep::try_new(text, SupportLang::JavaScript) else {
         return Vec::new();
     };
     if ast.root().get_inner_node().has_error() {
@@ -12840,7 +12880,7 @@ pub(crate) fn written_javascript_arrow_offsets(command: &str) -> Vec<usize> {
     ast.root()
         .dfs()
         .filter(|node| node.kind().as_ref() == "=>")
-        .map(|node| source.body.start + node.range().start + 1)
+        .map(|node| body.start + node.range().start + 1)
         .collect()
 }
 

@@ -39381,8 +39381,9 @@ fn evaluate_core_filesystem_pack(
     let mut powershell_credential_scanned = false;
     let mut powershell_truncation_scanned = false;
     let mut powershell_analysis_incomplete = false;
-    // The `>` bytes JavaScript parses as arrows in a proven written script,
-    // computed at most once (#704).
+    // The `>` bytes JavaScript parses as arrows in a proven written script or
+    // a quoted heredoc `node -` reads as its program, computed at most once
+    // (#704).
     let mut written_arrow_offsets: Option<Vec<usize>> = None;
     // What normalization stripped ahead of the command, e.g. `env -C ~/.ssh `
     // (#480): it still decides the directory the first segment runs in.
@@ -39638,7 +39639,7 @@ fn evaluate_core_filesystem_pack(
             && original_command.contains("=>")
         {
             let arrows = written_arrow_offsets.get_or_insert_with(|| {
-                crate::heredoc::written_javascript_arrow_offsets(original_command)
+                crate::heredoc::proven_javascript_arrow_offsets(original_command)
             });
             if !arrows.is_empty() {
                 protected_hits.retain(|(hit, base, offset)| {

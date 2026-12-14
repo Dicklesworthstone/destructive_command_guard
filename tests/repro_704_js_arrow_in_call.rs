@@ -72,3 +72,52 @@ fn real_redirects_and_shell_readers_keep_the_denial_issue_704() {
         assert!(denied(&cmd), "must stay denied: {cmd:?}");
     }
 }
+
+fn stdin(program: &str, delimiter: &str, body: &str) -> String {
+    format!("{program} <<{delimiter}\n{body}\nEOF")
+}
+
+#[test]
+fn an_arrow_in_a_program_node_reads_from_stdin_is_not_a_redirect_issue_704() {
+    for body in [
+        "const names = (xs) => xs.map((x) => `${x}.txt`);",
+        "f(x => `a`);",
+    ] {
+        for program in ["node -", "node", "nodejs -"] {
+            let cmd = stdin(program, "'EOF'", body);
+            assert!(!denied(&cmd), "must be allowed: {cmd:?}");
+        }
+    }
+}
+
+#[test]
+fn stdin_bodies_that_are_not_proven_programs_keep_the_denial_issue_704() {
+    let arrow = "const names = (xs) => xs.map((x) => `${x}.txt`);";
+    let cases = [
+        // An unquoted delimiter lets the shell run the backquotes first.
+        stdin("node -", "EOF", arrow),
+        // A shell reads the body as shell.
+        stdin("bash -s", "'EOF'", arrow),
+        // With -e the program is the expression; the heredoc is data.
+        stdin(
+            "node -e 'process.stdin.pipe(process.stdout)'",
+            "'EOF'",
+            arrow,
+        ),
+        // A wrapper is not a direct interpreter owner.
+        stdin("env node -", "'EOF'", arrow),
+        // The body's own shell call is still judged.
+        stdin(
+            "node -",
+            "'EOF'",
+            &format!(
+                "{arrow}\nrequire('child_process').execSync('echo k > ~/.ssh/authorized_keys');"
+            ),
+        ),
+        // A real redirect of node's output keeps its denial.
+        format!("node - > ~/.aws/credentials <<'EOF'\n{arrow}\nEOF"),
+    ];
+    for cmd in cases {
+        assert!(denied(&cmd), "must stay denied: {cmd:?}");
+    }
+}
