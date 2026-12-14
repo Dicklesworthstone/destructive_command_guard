@@ -322,9 +322,19 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
         // parted partition edits. GNU Parted accepts global options before
         // the device and one or more commands after it, so an initial read-only
         // command like `print` must not hide a later mutating command.
+        //
+        // `parted` must stand as its own word (#701): start of text, or after
+        // whitespace, a shell operator, a bracket, a quote, `=`, a path `/` or
+        // a backslash (`\parted` runs parted, bypassing an alias), and then
+        // followed by whitespace, a quote or the end. Without that,
+        // `departed` in `ls src/*departed*.ts 2>/dev/null | head` matched, with
+        // the `/dev/null` redirect standing in for the device. The rule stays
+        // unscoped on purpose: an `executables` scope would drop the
+        // `ssh host parted ...` and `xargs parted ...` forms this text match
+        // still sees.
         destructive_pattern!(
             "parted-modify",
-            r#"parted\b[^\n;&|]*?['"]?/dev/\S+['"]?(?:\s+--)?\s+(?:(?!\s*(?:align-check|help|h|print|p|quit|q|select|unit|u)\b)|[^\n;&|]*\b(?:print|p)\b\s+(?:(?:devices|free|list|all|\d+)\s+\S+|(?!devices\b|free\b|list\b|all\b|\d+\b)\S+)|[^\n;&|]*\b(?:disk_set|disk_toggle|mklabel|mktable|mkpart|name|rescue|resizepart|rm|set|toggle|type)\b)"#,
+            r#"(?<![^\s;&|()'"`/=\\])parted(?=[\s'"]|$)[^\n;&|]*?['"]?/dev/\S+['"]?(?:\s+--)?\s+(?:(?!\s*(?:align-check|help|h|print|p|quit|q|select|unit|u)\b)|[^\n;&|]*\b(?:print|p)\b\s+(?:(?:devices|free|list|all|\d+)\s+\S+|(?!devices\b|free\b|list\b|all\b|\d+\b)\S+)|[^\n;&|]*\b(?:disk_set|disk_toggle|mklabel|mktable|mkpart|name|rescue|resizepart|rm|set|toggle|type)\b)"#,
             "parted can modify partition tables and cause data loss."
         ),
         // The GPT-native tools. `sfdisk-modify` and `fdisk-edit` cover the
@@ -965,6 +975,40 @@ mod tests {
 
         assert_no_match(&pack, "parted /dev/sda unit s print free");
         assert_no_match(&pack, "parted -l");
+    }
+
+    /// #701: a word that merely ends in `parted` (or a file named
+    /// `x.parted.log`) next to a `/dev/null` redirect is not a parted call.
+    #[test]
+    fn parted_rule_needs_parted_as_its_own_word_issue_701() {
+        let pack = create_pack();
+        for cmd in [
+            "ls src/*departed*.ts 2>/dev/null | head",
+            "grep -l x src/*departed*.ts 2>/dev/null | head",
+            "npx prettier --write scenarios/departed.mts >/dev/null && echo $?",
+            "ls src/x.parted.log 2>/dev/null | head",
+            "cat notes/parted.md >/dev/null && echo ok",
+        ] {
+            assert!(pack.check(cmd).is_none(), "not a parted command: {cmd}");
+        }
+        for cmd in [
+            "parted /dev/sda rm 1",
+            "sudo parted -s /dev/sda mklabel gpt",
+            "/usr/sbin/parted /dev/sda rm 1",
+            "ssh host parted /dev/sda rm 1",
+            "ssh host 'parted /dev/sda rm 1'",
+            "(parted /dev/sda rm 1)",
+            "P=1;parted /dev/sda rm 1",
+            "\"parted\" /dev/sda rm 1",
+            "\\parted /dev/sda rm 1",
+            "xargs \\parted -s /dev/sda rm 1 </dev/null",
+            "find / -maxdepth 0 -exec \\parted -s /dev/sda mklabel gpt \\;",
+        ] {
+            let matched = pack
+                .check(cmd)
+                .unwrap_or_else(|| panic!("parted mutation must block: {cmd}"));
+            assert_eq!(matched.name, Some("parted-modify"), "wrong rule for {cmd}");
+        }
     }
 
     #[test]
