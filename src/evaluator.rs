@@ -38013,6 +38013,186 @@ fn redirect_targets_are_new_home_files_with_home(
     })
 }
 
+/// Whether `target` can only be created by the redirect because its parent is
+/// missing now and is made by `mkdir` earlier in the same command (#714).
+///
+/// [`path_is_new_file_under_home`] needs an existing parent, since a command
+/// before the redirect could create the parent with files in it (`mv`,
+/// `cp -r`, `git clone`). Here the caller has proven every earlier command is
+/// a literal `mkdir`, which only ever makes empty directories, so no file can
+/// exist at `target` when the shell opens it. The nearest existing ancestor
+/// must still resolve inside the home directory.
+fn path_is_new_file_under_home_after_mkdir(target: &Path, home: &Path) -> bool {
+    if NonlocalFilesystemScope::active() {
+        return false;
+    }
+    let absent = |path: &Path| {
+        matches!(fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if !absent(target)
+        || target
+            .components()
+            .any(|component| component.as_os_str() == ".git")
+    {
+        return false;
+    }
+    let Some(parent) = target.parent() else {
+        return false;
+    };
+    if !absent(parent) {
+        return false;
+    }
+    let canonical_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+    if canonical_home.parent().is_none() {
+        return false;
+    }
+    let mut ancestor = parent;
+    loop {
+        let Some(next) = ancestor.parent() else {
+            return false;
+        };
+        ancestor = next;
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    fs::canonicalize(ancestor).is_ok_and(|ancestor| ancestor.starts_with(&canonical_home))
+}
+
+/// Whether `prefix`, the source before the redirect's command, consists only
+/// of literal `mkdir` commands joined by `&&`, `;` or newlines, and ends with
+/// one of those separators (#714).
+fn source_prefix_only_makes_directories(prefix: &str) -> bool {
+    if prefix.trim().is_empty() || prefix.len() > 4096 {
+        return false;
+    }
+    let ranges = command_segment_ranges(prefix);
+    if ranges.is_empty() || ranges.len() > MAX_REDIRECT_PROOF_SEGMENTS {
+        return false;
+    }
+    let separator = |gap: &str| {
+        matches!(gap.trim(), "&&" | ";") || (gap.trim().is_empty() && gap.contains('\n'))
+    };
+    let mut last = 0;
+    for (index, &(start, end)) in ranges.iter().enumerate() {
+        let gap = &prefix[last..start];
+        let gap_ok = if index == 0 {
+            gap.trim().is_empty()
+        } else {
+            separator(gap)
+        };
+        if !gap_ok || !segment_is_literal_mkdir(&prefix[start..end]) {
+            return false;
+        }
+        last = end;
+    }
+    separator(&prefix[last..])
+}
+
+/// A bare `mkdir` with literal operands and only `-p`/`-v` options: no
+/// expansion, quoting, redirection or grouping that could do anything but
+/// make empty directories.
+fn segment_is_literal_mkdir(segment: &str) -> bool {
+    if segment.contains([
+        '$', '`', '(', ')', '<', '>', '*', '?', '[', ']', '{', '}', '|', '&', ';', '\\', '"', '\'',
+        '\n', '=',
+    ]) {
+        return false;
+    }
+    let mut words = segment.split_whitespace();
+    if words.next() != Some("mkdir") {
+        return false;
+    }
+    let mut operands = 0usize;
+    for word in words {
+        if word.starts_with('-') {
+            if !matches!(
+                word,
+                "-p" | "--parents" | "-v" | "--verbose" | "-pv" | "-vp"
+            ) {
+                return false;
+            }
+        } else {
+            operands += 1;
+        }
+    }
+    operands > 0
+}
+
+/// The #714 proof for the redirect whose `>` is at `operator` in `source`:
+/// every command before the redirect's own command is a literal `mkdir`, and
+/// every target of that command is a new home file, at least one of them in
+/// a directory those `mkdir`s create.
+fn home_redirect_after_mkdir_in_source(
+    source: &str,
+    operator: usize,
+    dialect: ShellDialect,
+    home: &Path,
+) -> bool {
+    if !matches!(dialect, ShellDialect::Posix | ShellDialect::Unknown)
+        || source.len() > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
+    {
+        return false;
+    }
+    let ranges = command_segment_ranges(source);
+    if ranges.len() > MAX_REDIRECT_PROOF_SEGMENTS {
+        return false;
+    }
+    let Some(&(start, end)) = ranges
+        .iter()
+        .find(|&&(start, end)| start <= operator && operator < end)
+    else {
+        return false;
+    };
+    if !source_prefix_only_makes_directories(&source[..start]) {
+        return false;
+    }
+    let Some(targets) = unquoted_output_redirect_targets(&source[start..end], dialect) else {
+        return false;
+    };
+    let mut after_mkdir = false;
+    for raw in targets {
+        let Some(target) = literal_home_redirect_path(&raw, home) else {
+            return false;
+        };
+        if path_is_new_file_under_home_after_mkdir(&target, home) {
+            after_mkdir = true;
+        } else if !path_is_new_file_under_home(&target, home) {
+            return false;
+        }
+    }
+    after_mkdir
+}
+
+/// Map the matched redirect back to the original source and apply
+/// [`home_redirect_after_mkdir_in_source`].
+fn home_redirect_parents_made_by_mkdir(
+    command: &str,
+    dialect: ShellDialect,
+    home: &Path,
+    source_context: Option<(&str, usize)>,
+    matched_span: Option<MatchSpan>,
+) -> bool {
+    let (Some((source, base)), Some(span)) = (source_context, matched_span) else {
+        return false;
+    };
+    let Some(mapped) = map_span_with_offset(span, Some(base), source.len()) else {
+        return false;
+    };
+    let Some(matched) = command.get(span.start..span.end) else {
+        return false;
+    };
+    if source.get(mapped.start..mapped.end) != Some(matched) {
+        return false;
+    }
+    matched.find('>').is_some_and(|index| {
+        home_redirect_after_mkdir_in_source(source, mapped.start + index, dialect, home)
+    })
+}
+
 /// Prove each output independently without changing the policy for any target
 /// (#681). A literal companion that this rule does not govern, such as
 /// `/dev/null` or `/tmp/out`, cannot invalidate a new-home-file proof. Append
@@ -38158,6 +38338,13 @@ fn redirect_targets_are_new_home_files(
     crate::config::home_dir().is_some_and(|home| {
         redirect_targets_are_new_home_files_with_home(command, dialect, &home)
             || home_redirect_companions_are_proven_in_source(
+                command,
+                dialect,
+                &home,
+                source_context,
+                matched_span,
+            )
+            || home_redirect_parents_made_by_mkdir(
                 command,
                 dialect,
                 &home,
@@ -56548,6 +56735,44 @@ mod tests {
             "xargs git branch -d feature",
             "branch-force-delete",
         );
+    }
+
+    #[test]
+    fn a_redirect_into_a_directory_made_by_mkdir_is_creation_issue_714() {
+        let home = tempfile::tempdir().expect("temp home");
+        std::fs::create_dir_all(home.path().join("existing")).expect("existing dir");
+        std::fs::write(home.path().join("existing/file.json"), "{}").expect("existing file");
+        let check = |source: &str| {
+            let operator = source.find(" > ").expect("redirect") + 1;
+            home_redirect_after_mkdir_in_source(source, operator, ShellDialect::Posix, home.path())
+        };
+        for source in [
+            "mkdir -p ~/new-dir && echo '{}' > ~/new-dir/f.json",
+            "mkdir ~/new-dir && echo '{}' > ~/new-dir/f.json",
+            "mkdir -p ~/a/b/c; echo hi > ~/a/b/c/f.txt",
+            "mkdir -p ~/new-dir && cat > ~/new-dir/f.json <<'EOF'\n{}\nEOF",
+            "mkdir -pv ~/x ~/y\necho hi > ~/y/f.txt",
+        ] {
+            assert!(check(source), "expected creation: {source:?}");
+        }
+        for source in [
+            // No mkdir: a missing parent stays denied as before.
+            "echo hi > ~/new-dir/f.json",
+            // Commands that can put files in the new directory.
+            "mv ~/stuff ~/new-dir && echo hi > ~/new-dir/f.json",
+            "mkdir -p ~/new-dir && cp -r ~/x ~/new-dir && echo hi > ~/new-dir/f.json",
+            "sudo mkdir -p ~/new-dir && echo hi > ~/new-dir/f.json",
+            "mkdir -p $D && echo hi > ~/new-dir/f.json",
+            // `||` runs the redirect when mkdir fails.
+            "mkdir -p ~/new-dir || echo hi > ~/new-dir/f.json",
+            // An existing file is the truncation the rule is for.
+            "mkdir -p ~/existing && echo hi > ~/existing/file.json",
+            // `.git` internals and paths outside the home directory.
+            "mkdir -p ~/new-dir/.git && echo hi > ~/new-dir/.git/config",
+            "mkdir -p /etc/dcg-new && echo hi > /etc/dcg-new/f",
+        ] {
+            assert!(!check(source), "expected no carve-out: {source:?}");
+        }
     }
 
     fn assert_xargs_branch_rule(command: &str, segment: &str, expected: &str) {
