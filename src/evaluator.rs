@@ -10643,6 +10643,27 @@ fn container_pipeline_command_start(
     Some(index)
 }
 
+/// Whether a Docker-family command's subcommand is provably not `exec` (#707).
+///
+/// Every word up to and including the subcommand must be literal, since an
+/// expansion there could be an option that moves the subcommand or the
+/// subcommand itself. Words after it are operands of that subcommand and
+/// cannot turn it into `exec`. `container` (the management group) and a
+/// missing subcommand stay unproven.
+fn container_subcommand_is_static_non_exec(executable: &str, args: &[String]) -> bool {
+    let dynamic =
+        |word: &str| word.is_empty() || word.contains(['$', '`', '*', '?', '[', '{', '~', '\\']);
+    let mut flags = ContainerPipelineFlags::default();
+    let Some(index) = container_pipeline_command_start(executable, args, 0, &mut flags) else {
+        return false;
+    };
+    let Some(subcommand) = args.get(index) else {
+        return false;
+    };
+    !args[..=index].iter().any(|word| dynamic(word))
+        && !matches!(subcommand.as_str(), "exec" | "container")
+}
+
 /// Recover an exec consumer without treating the container, resource name,
 /// or an option value as its executable. Exec preserves argv, unlike SSH's
 /// remote command string: quote the recovered words before recursive parsing.
@@ -11027,6 +11048,14 @@ fn pipeline_shell_input_mode_at_depth(command: &str, depth: usize) -> PipelineSh
             };
         }
         if names_carrier {
+            // A container CLI whose subcommand is literal and not `exec`
+            // never runs its stdin, whatever later operands expand to:
+            // `echo pw | docker login --password-stdin "$R"` (#707).
+            if matches!(executable.as_str(), "docker" | "podman" | "nerdctl")
+                && container_subcommand_is_static_non_exec(&executable, &args)
+            {
+                return PipelineShellInputMode::NotShell;
+            }
             return PipelineShellInputMode::Unverified;
         }
     }
