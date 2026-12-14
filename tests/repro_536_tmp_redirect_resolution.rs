@@ -706,7 +706,6 @@ fn loop_subshell_proofs_preserve_scope_and_path_boundaries_issue_634() {
         "for w in ../../etc/passwd; do (echo hi > /tmp/$w); done",
         "for w in a b; do (w=../../etc/passwd; echo hi > /tmp/$w); done",
         "for w in a b; do (read w; echo hi > /tmp/$w); done",
-        "for w in a b; do (echo ready; echo hi > /tmp/s-$w); done",
         "for w in a b; do (false && D=/tmp/$w; echo hi > $D/a); done",
         "for w in a b; do (echo hi > /tmp/s-$w); trap 'w=../../etc/passwd' DEBUG; done",
         r#"for w in a b; do (foo > "$UNKNOWN" 2> "/tmp/s-$w"); done"#,
@@ -720,6 +719,13 @@ fn loop_subshell_proofs_preserve_scope_and_path_boundaries_issue_634() {
     ] {
         assert_denied(command);
     }
+    // A statement before the use cannot change the loop variable when nothing
+    // in the loop rebinds it: the whole loop goes through the binding scan, so
+    // the header's literal reaches the redirect (#702; this row was denied
+    // while only a lone subshell statement had that analysis).
+    let command = "for w in a b; do (echo ready; echo hi > /tmp/s-$w); done";
+    let (decision, rule) = hook(command);
+    assert_eq!(decision, "allow", "{command:?}: {rule}");
 }
 
 #[test]

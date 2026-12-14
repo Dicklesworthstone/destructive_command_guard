@@ -34486,9 +34486,26 @@ fn literal_loop_redirect_values(
     if ast.root().get_inner_node().has_error() {
         return None;
     }
-    let loop_node = ast.root().children().find(|node| {
-        node.kind().as_ref() == "for_statement" && node.range().contains(&segment_start)
-    })?;
+    // A top-level loop, or one that ends a top-level `&&`/`||` list
+    // (`mkdir -p /tmp/w && for n in …`): the loop runs after the earlier
+    // links, which stay in the binding scan below (#702).
+    let mut loop_node = ast
+        .root()
+        .children()
+        .find(|node| node.range().contains(&segment_start))?;
+    for _ in 0..MAX_REDIRECT_BINDING_DEPTH {
+        if loop_node.kind().as_ref() != "list" {
+            break;
+        }
+        let link = loop_node
+            .children()
+            .filter(ast_grep_core::Node::is_named)
+            .find(|node| node.range().contains(&segment_start))?;
+        loop_node = link;
+    }
+    if loop_node.kind().as_ref() != "for_statement" {
+        return None;
+    }
     if !redirect_proof_has_simple_scope(source.get(..loop_node.range().start)?) {
         return None;
     }
@@ -34497,25 +34514,69 @@ fn literal_loop_redirect_values(
         .get(loop_node.range().start..body.range().start)?
         .trim_end_matches(|c: char| c.is_ascii_whitespace() || c == ';');
     let (loop_name, _) = parse_posix_for_loop_header(header)?;
+    if name == loop_name {
+        // The header assigns the loop variable afresh at the start of every
+        // iteration. If no command in the loop can rebind it (an assignment,
+        // `read`, `printf -v`, `declare`, arithmetic, a `${…:=}` operator, a
+        // second header), install a trap or alias, or change IFS, the redirect
+        // sees the header's literal wherever it sits in the body: after other
+        // statements, in a pipeline or `&&` list, in an `if` branch, in a
+        // subshell or brace group (#702).
+        loop_body_command_at(source, &body, segment_start)?;
+        // A function body or `case` arm hides its commands from the segment
+        // scan (they are not segment heads), and a C-style header rebinds
+        // through arithmetic. Refuse those loops outright.
+        if loop_node.dfs().any(|node| {
+            matches!(
+                node.kind().as_ref(),
+                "function_definition" | "case_statement" | "c_style_for_statement"
+            )
+        }) {
+            return None;
+        }
+        // The values the body opens with: the header's literals, which reach
+        // the first body command even after `&&`/`||` (#625). This also scans
+        // every segment before the loop and, because the command loops, every
+        // segment after the body opens.
+        let values = resolve_variable_bindings(
+            source,
+            segment_ranges,
+            body.range().start,
+            &loop_name,
+            VariableResolution::RedirectLiteral,
+        )?;
+        // Then the whole body, explicitly, including the segment that opens
+        // at `do`, which that scan treats as the use itself.
+        let body_range = body.range();
+        for &(start, end) in segment_ranges {
+            if start < body_range.start || end > body_range.end {
+                continue;
+            }
+            let segment = source
+                .get(start..end)
+                .map(str::trim)?
+                .trim_start_matches(|c: char| c == '(' || c.is_ascii_whitespace());
+            if segment.is_empty() {
+                continue;
+            }
+            if posix_for_loop_binds(segment, name)
+                || segment_may_rebind_variable(
+                    source,
+                    segment,
+                    name,
+                    VariableResolution::RedirectLiteral,
+                )
+            {
+                return None;
+            }
+        }
+        return Some(values);
+    }
     let statements: Vec<_> = body
         .children()
         .filter(ast_grep_core::Node::is_named)
         .collect();
-    // The header assigns the loop variable afresh at the start of every
-    // iteration, so a redirect that is the first body statement sees the
-    // header's literal whatever later statements do; they stay in the
-    // whole-body mutation checks below (traps, aliases, rebinding) (#702).
-    let first = statements.first()?;
-    let redirect_is_first = name == loop_name
-        && statements.len() > 1
-        && (first.range().start == segment_start
-            || (body.range().start == segment_start
-                && source.get(segment_start..first.range().start)?.trim() == "do"));
-    let outer_redirect = if redirect_is_first {
-        first
-    } else {
-        statements.last()?
-    };
+    let outer_redirect = statements.last()?;
     let mut redirect = outer_redirect.clone();
     let mut use_starts_at_redirect = redirect.range().start == segment_start
         || (body.range().start == segment_start
@@ -34548,18 +34609,14 @@ fn literal_loop_redirect_values(
     }
     // Include the whole body in the shared mutation checks: a trap or alias
     // installed after a redirect can change the next iteration's expansion.
-    let loop_values = resolve_variable_bindings(
+    resolve_variable_bindings(
         source,
         segment_ranges,
         loop_node.range().end,
         &loop_name,
         VariableResolution::RedirectLiteral,
     )?;
-    if redirect_is_first {
-        return Some(loop_values);
-    }
     match statements.as_slice() {
-        [_] if name == loop_name => Some(loop_values),
         [assignment, _] if assignment.kind().as_ref() == "variable_assignment" => {
             let text = assignment.text();
             let (assigned_name, raw) = posix_scalar_assignment(text.as_ref())?;
@@ -35246,6 +35303,57 @@ fn command_defines_function(source: &str) -> bool {
         .any(|pair| pair[0].text(source) == Some("(") && pair[1].text(source) == Some(")"))
 }
 
+/// The command inside a `for` body that a use at `use_start` belongs to
+/// (#702), reached only through constructs that run in the loop's shell or in
+/// a child that inherits the loop variable: statement lists, subshells, brace
+/// groups, pipelines, `&&`/`||` lists and `if`/`elif`/`else` branches. A nested
+/// loop, `case`, function body or substitution is not followed. A segment may
+/// begin at the keyword that opens its statement (`do`, `then`, `else`,
+/// `elif`, `{`, `(`), so text made only of those words is skipped.
+fn loop_body_command_at<'r, D: Doc>(
+    source: &str,
+    body: &ast_grep_core::Node<'r, D>,
+    use_start: usize,
+) -> Option<ast_grep_core::Node<'r, D>> {
+    let opens_at_use = |start: usize| {
+        start == use_start
+            || (start > use_start
+                && source.get(use_start..start).is_some_and(|prefix| {
+                    prefix
+                        .split_whitespace()
+                        .all(|word| matches!(word, "do" | "then" | "else" | "elif" | "{" | "("))
+                }))
+    };
+    let mut node = body.clone();
+    // One step more than the nesting bound: the first step only leaves the
+    // `do … done` group itself.
+    for _ in 0..=MAX_REDIRECT_BINDING_DEPTH {
+        let child = node
+            .children()
+            .filter(ast_grep_core::Node::is_named)
+            .find(|child| {
+                child.range().contains(&use_start) || opens_at_use(child.range().start)
+            })?;
+        match child.kind().as_ref() {
+            "command" | "redirected_statement" if opens_at_use(child.range().start) => {
+                return Some(child);
+            }
+            // `a | b > f` parses as one redirect around the whole pipeline;
+            // the use is the stage inside it.
+            "redirected_statement"
+            | "subshell"
+            | "compound_statement"
+            | "pipeline"
+            | "list"
+            | "if_statement"
+            | "elif_clause"
+            | "else_clause" => node = child,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// Whether one segment could assign or mutate `name`, or run something whose
 /// effect on it cannot be read statically. Shared by the binding scan's
 /// segments before the use and, for a use that may repeat, the segments after
@@ -35418,23 +35526,37 @@ fn shell_maintained_posix_variable(name: &str) -> bool {
 /// the parent shell (v0.9.1 review false negative — `while read f; …` was
 /// invisible to the first-word hazard scan).
 fn hazard_first_word(segment: &str) -> Cow<'_, str> {
-    let mut words = segment.split_ascii_whitespace();
-    loop {
-        match words.next() {
-            Some(
-                "do" | "then" | "else" | "while" | "until" | "if" | "elif" | "{" | "!" | "command"
-                | "builtin" | "time",
-            ) => {}
+    for word in segment.split_ascii_whitespace() {
+        // A subshell opens like a brace group: `( read f` and `(read f` still
+        // run `read` on the variable the rest of that subshell uses (#702).
+        let word = word.trim_start_matches('(');
+        if word.is_empty()
+            || matches!(
+                word,
+                "do" | "then"
+                    | "else"
+                    | "while"
+                    | "until"
+                    | "if"
+                    | "elif"
+                    | "{"
+                    | "!"
+                    | "command"
+                    | "builtin"
+                    | "time"
+            )
             // A redirection and an environment assignment may both precede the
             // command word, and neither changes which command runs:
             // `2>/dev/null printf -v p /etc` and `LC_ALL=C printf -v p /etc`
             // rebind `p` exactly as the bare spelling does. Skipping them costs
             // nothing, because neither shape can itself be a mutator name.
-            Some(word) if word_is_redirect_or_assignment_prefix(word) => {}
-            Some(word) => return dequoted_command_word(word),
-            None => return Cow::Borrowed(""),
+            || word_is_redirect_or_assignment_prefix(word)
+        {
+            continue;
         }
+        return dequoted_command_word(word);
     }
+    Cow::Borrowed("")
 }
 
 /// Whether a word sits before the command word without being it: a redirection
@@ -70309,6 +70431,70 @@ mod tests {
             "for n in 1 2; do echo hi > /tmp/w/c$n.log; trap 'n=../../etc/passwd' DEBUG; done",
             // A second binding of `n` in the body keeps the conservative denial.
             "for n in 1 2; do echo hi > /tmp/w/c$n.log; n=../../etc/passwd; done",
+        ] {
+            let result = evaluate_with_pack_ids_in_dialect(
+                command,
+                &["core.filesystem"],
+                ShellDialect::Posix,
+            );
+            assert!(
+                result.is_denied(),
+                "must stay denied: {command:?}: {:?}",
+                result.pattern_info
+            );
+        }
+    }
+
+    #[test]
+    fn a_loop_redirect_anywhere_in_the_body_keeps_its_proof_issue_702() {
+        // The binding scan runs to the loop's end, so nothing in the body can
+        // rebind `n`; the redirect sees the header's literal wherever it sits.
+        for command in [
+            "for n in 1 2; do echo ok; echo hi > /tmp/w/c$n.log; done",
+            "for n in 1 2; do cat a.txt | grep b > /tmp/w/c$n.log; done",
+            "for n in 1 2; do if true; then echo hi > /tmp/w/c$n.log; fi; done",
+            "mkdir -p /tmp/w && for n in 1 2; do echo hi > /tmp/w/c$n.log; done",
+            "for n in a b; do echo start; (echo hi > \"/tmp/w/$n.txt\"); done",
+            "for n in a b; do test -d /tmp/w && echo hi > /tmp/w/$n.txt; done",
+            "for n in a b; do { date; echo hi > /tmp/w/$n.txt; }; done",
+            "for n in a b; do (echo ready; echo hi > /tmp/w/s-$n); done",
+            "true || for n in 1 2; do echo ok; echo hi > /tmp/w/c$n.log; done",
+        ] {
+            let result = evaluate_with_pack_ids_in_dialect(
+                command,
+                &["core.filesystem"],
+                ShellDialect::Posix,
+            );
+            assert!(
+                result.is_allowed(),
+                "loop-proven redirect must be allowed: {command:?}: {:?}",
+                result.pattern_info
+            );
+        }
+        for command in [
+            // Anything in the loop that can rebind `n` withdraws the proof.
+            "for n in 1 2; do read n; echo hi > /tmp/w/c$n.log; done",
+            "for n in 1 2; do n=../../etc/passwd; echo hi > /tmp/w/$n; done",
+            "for n in 1 2; do printf -v n %s ../../etc/passwd; echo hi > /tmp/w/$n; done",
+            "for n in 1 2; do eval \"$X\"; echo hi > /tmp/w/c$n.log; done",
+            "f() { n=../../etc/passwd; }; for n in 1 2; do f; echo hi > /tmp/w/$n; done",
+            // Including in a subshell with the use, spaced or not.
+            "for n in 1 2; do (read n; echo hi > /tmp/w/$n); done",
+            "for n in 1 2; do ( read n; echo hi > /tmp/w/$n ); done",
+            "for n in 1 2; do echo ok | (read n; echo hi > /tmp/w/$n); done",
+            // Commands the segment scan cannot see as heads refuse the loop.
+            "for n in 1 2; do case x in x) read n;; esac; echo hi > /tmp/w/$n; done",
+            "for n in 1 2; do f() { read n; }; f; echo hi > /tmp/w/$n; done",
+            // An earlier `&&` link still goes through the scan: a DEBUG trap
+            // runs after every header assignment.
+            "trap 'n=../../etc/passwd' DEBUG && for n in 1 2; do echo hi > /tmp/w/$n; done",
+            // A candidate value is still judged.
+            "for n in 1 ../../etc/passwd; do echo ok; echo hi > /tmp/w/$n; done",
+            // Constructs the descent does not follow keep the denial.
+            "for n in 1 2; do case x in x) echo hi > /tmp/w/c$n.log;; esac; done",
+            "for n in 1 2; do while :; do echo hi > /tmp/w/c$n.log; done; done",
+            // A use before the loop is not bound by its header.
+            "echo hi > /tmp/w/c$n.log && for n in 1 2; do :; done",
         ] {
             let result = evaluate_with_pack_ids_in_dialect(
                 command,
