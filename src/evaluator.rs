@@ -17659,7 +17659,75 @@ fn modeled_posix_invocation_may_mutate_bindings(command: &str) -> bool {
         }
         // Arithmetic and parameter expansions can also assign in the parent
         // shell even when the receiving command itself is an external tool.
-        || contains_dynamic_shell_output(command)
+        // A command named by a path (`/opt/x/tool`) is always a file to run,
+        // never a builtin or a function that could rebind, so only its
+        // arguments' assigning expansions count (#710); any other name keeps
+        // the broad reading.
+        || if first.contains('/') {
+            posix_words_may_assign(command)
+        } else {
+            contains_dynamic_shell_output(command)
+        }
+}
+
+/// Whether expanding `command`'s words can assign a variable in the current
+/// shell (#710): an arithmetic expansion (`$((x=1))`, `$[…]`), a
+/// parameter expansion other than a plain name, positional or special
+/// parameter (`${x:=y}`, `${x=y}`, bash's `${ cmd; }`), or a command
+/// substitution (conservatively). A plain `$NAME`, `"$NAME"`, `${NAME}`, `$1`
+/// or `$@` only reads. Single-quoted text is literal.
+fn posix_words_may_assign(command: &str) -> bool {
+    let bytes = command.as_bytes();
+    let mut index = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_single {
+            if byte == b'\'' {
+                in_single = false;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\\' => {
+                index += 2;
+                continue;
+            }
+            b'\'' if !in_double => in_single = true,
+            b'"' => in_double = !in_double,
+            b'`' => return true,
+            // `$'…'` escapes its quotes with a backslash (#696); skip it whole
+            // so a following expansion is not read as quoted.
+            b'$' if !in_double && bytes.get(index + 1) == Some(&b'\'') => {
+                index = crate::context::skip_ansi_c_quoted(bytes, index + 2);
+                continue;
+            }
+            b'$' => match bytes.get(index + 1) {
+                Some(b'(' | b'[') => return true,
+                Some(b'{') => {
+                    let Some(close) = bytes[index + 2..].iter().position(|&b| b == b'}') else {
+                        return true;
+                    };
+                    let inner = &command[index + 2..index + 2 + close];
+                    let plain = (inner.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                        && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                        || (!inner.is_empty() && inner.chars().all(|c| c.is_ascii_digit()))
+                        || matches!(inner, "@" | "*" | "#" | "?" | "$" | "!" | "-");
+                    if !plain {
+                        return true;
+                    }
+                    index += 3 + close;
+                    continue;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        index += 1;
+    }
+    false
 }
 
 fn invalidate_modeled_posix_bindings(
@@ -56786,6 +56854,32 @@ mod tests {
             "mkdir -p /etc/dcg-new && echo hi > /etc/dcg-new/f",
         ] {
             assert!(!check(source), "expected no carve-out: {source:?}");
+        }
+    }
+
+    #[test]
+    fn only_assigning_expansions_can_rebind_after_a_path_executable_issue_710() {
+        for command in [
+            r#"/opt/x/tool zoom "$B""#,
+            "/opt/x/tool zoom $B ${B} $1 $@ \"${10}\"",
+            "/opt/x/tool zoom 'a ${x:=y} $((x=1))'",
+            r"/opt/x/tool zoom $'it\'s'",
+            "/opt/x/tool *.txt ~/x {a,b}",
+        ] {
+            assert!(!posix_words_may_assign(command), "{command:?}");
+        }
+        for command in [
+            "/opt/x/tool zoom ${S:=bash}",
+            "/opt/x/tool zoom ${S=bash}",
+            "/opt/x/tool zoom \"${S:-x}\"",
+            "/opt/x/tool zoom $((S=1))",
+            "/opt/x/tool zoom $[S=1]",
+            "/opt/x/tool zoom $(true)",
+            "/opt/x/tool zoom `true`",
+            r"/opt/x/tool zoom $'\''${S:=bash}",
+            "/opt/x/tool zoom ${S",
+        ] {
+            assert!(posix_words_may_assign(command), "{command:?}");
         }
     }
 
