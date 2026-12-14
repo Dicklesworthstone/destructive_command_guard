@@ -12158,13 +12158,68 @@ fn heredoc_program_is_isolated<D: ast_grep_core::Doc>(
                     return false;
                 }
             }
-            "command" if node.range() != owner_range && command_may_run_generated_code(&node) => {
+            "command"
+                if node.range() != owner_range
+                    && !runs_to_completion_before(&node, owner_range.start)
+                    && command_may_run_generated_code(&node) =>
+            {
                 return false;
             }
             _ => {}
         }
     }
     true
+}
+
+/// Whether `node` is a plain program run that finishes before the interpreter
+/// command starting at `owner_start` begins (#705): it ends earlier in the
+/// text, names a literal program that is not a builtin able to change shell
+/// state for later commands (`trap … EXIT`, `exec > >(sh)`, `alias`, `set`,
+/// …), and holds no command or process substitution that could still be
+/// running. Such a command cannot run a file the interpreter writes later.
+/// The caller has already refused loops, functions and background jobs, and
+/// requires the interpreter's statement to sit in `&&`/`||` lists at the
+/// top level, so text order is execution order here.
+fn runs_to_completion_before<D: ast_grep_core::Doc>(
+    node: &ast_grep_core::Node<'_, D>,
+    owner_start: usize,
+) -> bool {
+    const STATE_BUILTINS: &[&str] = &[
+        "exec", "trap", "alias", "unalias", "set", "shopt", "source", ".", "eval", "enable",
+        "builtin", "command", "export", "declare", "typeset", "local", "readonly", "hash",
+        "coproc", "ulimit", "umask", "cd", "pushd", "popd",
+    ];
+    let substitution = |kind: &str| {
+        matches!(
+            kind,
+            "command_substitution" | "process_substitution" | "coproc"
+        )
+    };
+    if node.range().end > owner_start || node.dfs().any(|child| substitution(child.kind().as_ref()))
+    {
+        return false;
+    }
+    // A command nested in a substitution (`exec > >(sh)`) can outlive the
+    // statement that holds it.
+    let mut ancestor = node.parent();
+    while let Some(parent) = ancestor {
+        if substitution(parent.kind().as_ref()) {
+            return false;
+        }
+        ancestor = parent.parent();
+    }
+    let Some(name) = node
+        .children()
+        .find(|child| child.kind().as_ref() == "command_name")
+    else {
+        return false;
+    };
+    let name = name.text();
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        && !STATE_BUILTINS.contains(&name.as_ref())
 }
 
 /// Whether the command line `text` (an interpreter's closed process call,
