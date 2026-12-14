@@ -41,3 +41,33 @@ fn exec_or_dynamic_subcommands_stay_denied_issue_707() {
         assert!(denied(cmd), "must stay denied: {cmd:?}");
     }
 }
+
+#[test]
+fn a_quoted_variable_container_with_a_non_shell_command_issue_707() {
+    for cmd in [
+        r#"C=app; echo hi | docker exec -i "$C" cat"#,
+        r#"echo hi | docker exec -i "$C" cat"#,
+        r#"echo hi | docker exec -i "${C}" cat"#,
+        r#"echo hi | podman exec -i "$C" cat"#,
+        r#"echo hi | docker container exec -i "$C" cat"#,
+        r#"echo hi | docker exec -i -u root "$C" cat"#,
+    ] {
+        assert!(!denied(cmd), "must be allowed: {cmd:?}");
+    }
+    for cmd in [
+        // Unquoted, the expansion can split into `c sh -s`.
+        r#"echo 'git reset --hard' | docker exec -i $C cat"#,
+        // The slot word may be a flag, making `app` the container and `sh`
+        // the command, or an option taking `app` as its value.
+        r#"echo 'git reset --hard' | docker exec -i "$C" app sh"#,
+        r#"echo 'git reset --hard' | docker exec -i "$C" app x sh"#,
+        // A shell, a second expansion, or a redirect is never inferred.
+        r#"echo 'git reset --hard' | docker exec -i "$C" bash -s"#,
+        r#"echo 'git reset --hard' | docker exec -i "$C" "$SH""#,
+        r#"echo 'git reset --hard' | docker exec -i "$C" sh < /dev/stdin"#,
+        // An option word after the slot is outside the bounded table.
+        r#"echo 'git reset --hard' | docker exec -i "$C" app -Q sh"#,
+    ] {
+        assert!(denied(cmd), "must stay denied: {cmd:?}");
+    }
+}

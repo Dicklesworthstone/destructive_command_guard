@@ -10675,6 +10675,119 @@ fn container_subcommand_is_static_non_exec(executable: &str, args: &[String]) ->
         && !matches!(subcommand.as_str(), "exec" | "container")
 }
 
+/// `docker exec -i "$C" cat` (#707): a Docker-family exec whose container slot
+/// is one double-quoted expansion, the command's only one, with every other
+/// word literal.
+///
+/// Quoted, the expansion is exactly one word, whatever it holds. As the
+/// container, the command is everything after it. But it may also be an
+/// option, which moves the grammar: a flag (or `--`) makes the next positional
+/// the container, an option with a value takes the next word as that value,
+/// and Podman's `--latest` drops the container slot entirely. Every command
+/// those parses can run must be one that never reads its stdin as shell
+/// source; otherwise the answer is that reading's mode, or `Unverified` when
+/// an option word after the slot is outside the bounded option table.
+fn container_exec_quoted_slot_input_mode(
+    command: &str,
+    executable: &str,
+    args: &[String],
+    depth: usize,
+) -> Option<PipelineShellInputMode> {
+    // A redirect would sit in `args` as an argv word (`sh < script.sh` is not
+    // `sh` with a script operand), so any `<`/`>` keeps the refusal.
+    if !matches!(executable, "docker" | "podman" | "nerdctl")
+        || depth >= MAX_EMBEDDED_SHELL_DEPTH
+        || command.matches('$').count() != 1
+        || command.contains(['`', '<', '>'])
+    {
+        return None;
+    }
+    let literal =
+        |word: &str| !word.is_empty() && !word.contains(['$', '`', '*', '?', '[', '{', '~', '\\']);
+    let mut flags = ContainerPipelineFlags::default();
+    let mut index = container_pipeline_command_start(executable, args, 0, &mut flags)?;
+    if args.get(index)? == "container" {
+        index = container_pipeline_command_start(executable, args, index + 1, &mut flags)?;
+    }
+    if args.get(index)? != "exec" {
+        return None;
+    }
+    index += 1;
+    while let Some(argument) = args.get(index) {
+        if !argument.starts_with('-') || argument == "-" {
+            break;
+        }
+        if argument == "--" {
+            return None;
+        }
+        index = consume_container_pipeline_option(executable, args, index, true, &mut flags)?;
+    }
+    let slot = args.get(index)?;
+    let rest = &args[index + 1..];
+    let name = slot.strip_prefix('$')?;
+    let name = name
+        .strip_prefix('{')
+        .map_or(Some(name), |braced| braced.strip_suffix('}'))?;
+    if name.is_empty()
+        || name.starts_with(|c: char| c.is_ascii_digit())
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        || !args[..index].iter().all(|word| literal(word))
+        || rest.is_empty()
+        || !rest.iter().all(|word| literal(word) && word != "--")
+    {
+        return None;
+    }
+    // The single `$` must be that slot, double-quoted as a whole word: an
+    // unquoted expansion can split into several words (`c sh -s`).
+    let quoted = format!("\"{slot}\"");
+    let at = command.find(&quoted)?;
+    let bounded_before = command[..at].ends_with(|c: char| c.is_ascii_whitespace());
+    let bounded_after = command[at + quoted.len()..]
+        .chars()
+        .next()
+        .is_none_or(|c| c.is_ascii_whitespace());
+    if !bounded_before || !bounded_after {
+        return None;
+    }
+    // Where option parsing resumes after the slot word: at `rest[0]` when the
+    // word was a flag, at `rest[1]` when it was an option that took `rest[0]`.
+    let mut commands: Vec<&[String]> = vec![rest];
+    for resume in [0, 1] {
+        let mut position = resume;
+        while let Some(argument) = rest.get(position) {
+            if !argument.starts_with('-') || argument == "-" {
+                break;
+            }
+            let mut ignored = ContainerPipelineFlags::default();
+            let Some(next) =
+                consume_container_pipeline_option(executable, rest, position, true, &mut ignored)
+            else {
+                return Some(PipelineShellInputMode::Unverified);
+            };
+            position = next;
+        }
+        // Without a container slot (`--latest`), then with one.
+        commands.push(rest.get(position..).unwrap_or(&[]));
+        commands.push(rest.get(position + 1..).unwrap_or(&[]));
+    }
+    let mut first = None;
+    for words in commands {
+        if words.is_empty() {
+            // No command at all: the client refuses to start the exec.
+            continue;
+        }
+        let mode = pipeline_shell_input_mode_at_depth(&posix_command_from_argv(words), depth + 1);
+        if !matches!(
+            mode,
+            PipelineShellInputMode::NotShell | PipelineShellInputMode::DoesNotReadStdin
+        ) {
+            return Some(mode);
+        }
+        first.get_or_insert(mode);
+    }
+    first
+}
+
 /// Recover an exec consumer without treating the container, resource name,
 /// or an option value as its executable. Exec preserves argv, unlike SSH's
 /// remote command string: quote the recovered words before recursive parsing.
@@ -11066,6 +11179,12 @@ fn pipeline_shell_input_mode_at_depth(command: &str, depth: usize) -> PipelineSh
                 && container_subcommand_is_static_non_exec(&executable, &args)
             {
                 return PipelineShellInputMode::NotShell;
+            }
+            // An exec into a quoted variable container (#707).
+            if let Some(mode) =
+                container_exec_quoted_slot_input_mode(command, &executable, &args, depth)
+            {
+                return mode;
             }
             return PipelineShellInputMode::Unverified;
         }
