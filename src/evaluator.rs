@@ -34461,7 +34461,21 @@ fn literal_loop_redirect_values(
         .children()
         .filter(ast_grep_core::Node::is_named)
         .collect();
-    let outer_redirect = statements.last()?;
+    // The header assigns the loop variable afresh at the start of every
+    // iteration, so a redirect that is the first body statement sees the
+    // header's literal whatever later statements do; they stay in the
+    // whole-body mutation checks below (traps, aliases, rebinding) (#702).
+    let first = statements.first()?;
+    let redirect_is_first = name == loop_name
+        && statements.len() > 1
+        && (first.range().start == segment_start
+            || (body.range().start == segment_start
+                && source.get(segment_start..first.range().start)?.trim() == "do"));
+    let outer_redirect = if redirect_is_first {
+        first
+    } else {
+        statements.last()?
+    };
     let mut redirect = outer_redirect.clone();
     let mut use_starts_at_redirect = redirect.range().start == segment_start
         || (body.range().start == segment_start
@@ -34501,6 +34515,9 @@ fn literal_loop_redirect_values(
         &loop_name,
         VariableResolution::RedirectLiteral,
     )?;
+    if redirect_is_first {
+        return Some(loop_values);
+    }
     match statements.as_slice() {
         [_] if name == loop_name => Some(loop_values),
         [assignment, _] if assignment.kind().as_ref() == "variable_assignment" => {
@@ -70019,6 +70036,46 @@ mod tests {
             let result = evaluate_with_pack_ids_in_dialect(
                 command,
                 &["core.filesystem", "core.git"],
+                ShellDialect::Posix,
+            );
+            assert!(
+                result.is_denied(),
+                "must stay denied: {command:?}: {:?}",
+                result.pattern_info
+            );
+        }
+    }
+
+    #[test]
+    fn a_loop_redirect_that_opens_the_body_keeps_its_proof_issue_702() {
+        // The header sets `n` afresh each iteration, so commands after the
+        // redirect cannot reach it.
+        for command in [
+            "for n in 1 2; do echo hi > /tmp/w/c$n.log; echo ok; done",
+            "for n in a b; do echo hi > \"/tmp/w/$n.txt\"; ls /tmp/w; date; done",
+        ] {
+            let result = evaluate_with_pack_ids_in_dialect(
+                command,
+                &["core.filesystem"],
+                ShellDialect::Posix,
+            );
+            assert!(
+                result.is_allowed(),
+                "loop-proven redirect must be allowed: {command:?}: {:?}",
+                result.pattern_info
+            );
+        }
+        for command in [
+            // A candidate value is still judged.
+            "for n in 1 ../../etc/passwd; do echo hi > /tmp/w/$n; echo ok; done",
+            // A trap installed later in the body runs before the next redirect.
+            "for n in 1 2; do echo hi > /tmp/w/c$n.log; trap 'n=../../etc/passwd' DEBUG; done",
+            // A second binding of `n` in the body keeps the conservative denial.
+            "for n in 1 2; do echo hi > /tmp/w/c$n.log; n=../../etc/passwd; done",
+        ] {
+            let result = evaluate_with_pack_ids_in_dialect(
+                command,
+                &["core.filesystem"],
                 ShellDialect::Posix,
             );
             assert!(
