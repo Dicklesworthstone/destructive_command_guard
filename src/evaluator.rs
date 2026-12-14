@@ -34887,10 +34887,16 @@ fn resolve_variable_bindings(
                 end,
                 binding_scopes.as_ref(),
             )
-                || (matches!(mode, VariableResolution::Redirect { .. })
-                    && source
-                        .get(..start)
-                        .is_some_and(|prefix| prefix.trim_end().ends_with("&&"))
+                // A binding reached through an unbroken `&&` chain runs
+                // before every later link, so the use only runs after it: a
+                // redirect target (#536), or an mv whose every use of the
+                // name is double-quoted (#711).
+                || (matches!(
+                    mode,
+                    VariableResolution::Redirect { .. } | VariableResolution::QuotedUseLiteral
+                ) && source
+                    .get(..start)
+                    .is_some_and(|prefix| prefix.trim_end().ends_with("&&"))
                     && conditional_binding_dominates_redirect(source, end, segment_start))
                 || loop_header_reaches_first_use
                 || (posix_for_loop_binds(segment, name)
@@ -69873,6 +69879,49 @@ mod tests {
             assert!(
                 result.is_allowed(),
                 "loop-proven mv/redirect must be allowed: {command:?}: {:?}",
+                result.pattern_info
+            );
+        }
+    }
+
+    #[test]
+    fn a_literal_binding_later_in_an_and_chain_proves_quoted_mv_operands_issue_711() {
+        // `mv` runs only if the assignment before it in the `&&` chain ran,
+        // so `D` is the literal there, whatever precedes the assignment.
+        for command in [
+            r#"cd sub && D=src/app && mv "$D/A.ts" "$D/B.ts""#,
+            r#"true && D=src/app && mv "$D/A.ts" "$D/B.ts""#,
+            r#"D=src/app && cd sub && mv "$D/A.ts" "$D/B.ts""#,
+        ] {
+            let result = evaluate_with_pack_ids_in_dialect(
+                command,
+                &["core.filesystem", "core.git"],
+                ShellDialect::Posix,
+            );
+            assert!(
+                result.is_allowed(),
+                "chain-proven mv must be allowed: {command:?}: {:?}",
+                result.pattern_info
+            );
+        }
+        for command in [
+            // After `;` the mv runs even when `cd` failed and `D` is unset.
+            r#"cd sub && D=src/app; mv "$D/A.ts" "$D/B.ts""#,
+            // `||` runs the next link when the previous one failed.
+            r#"cd sub || D=src/app && mv "$D/A.ts" "$D/B.ts""#,
+            // A sensitive literal is still judged by what it names.
+            r#"cd sub && D=/etc && mv "$D/hosts" "$D/hosts.old""#,
+            // An unquoted use keeps the old proof only (a value could split).
+            r#"cd sub && D=src/app && mv $D/A.ts $D/B.ts"#,
+        ] {
+            let result = evaluate_with_pack_ids_in_dialect(
+                command,
+                &["core.filesystem", "core.git"],
+                ShellDialect::Posix,
+            );
+            assert!(
+                result.is_denied(),
+                "must stay denied: {command:?}: {:?}",
                 result.pattern_info
             );
         }
