@@ -45,6 +45,7 @@ fn ansi_c_quote_does_not_mask_executing_commands_after_argument() {
         r"grep -e $'\'' f ; git clean -fdx",
         r"echo $'it\'s' > /etc/passwd",
         r"echo $'\'' > .git/config",
+        r"bash -c $'rm -rf /'",
     ] {
         let result = evaluate_posix(command);
         assert!(
@@ -106,6 +107,7 @@ fn ansi_c_quote_parser_keeps_live_suffix_and_quoted_redirect_separate() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn ansi_c_quote_bypass_is_denied_by_real_pretooluse_hook() {
     use std::io::Write;
