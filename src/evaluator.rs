@@ -37753,6 +37753,154 @@ fn substitute_posix_variable(segment: &str, name: &str, value: &str) -> String {
     result
 }
 
+/// Every distinct variable the segment references, each with whether all of
+/// its references sit inside double quotes, provided each `$` begins a plain
+/// `$NAME` / `${NAME}` reference. Any other expansion syntax refuses, as in
+/// [`single_posix_variable_reference`].
+fn posix_variable_references(segment: &str) -> Option<Vec<(String, bool)>> {
+    let bytes = segment.as_bytes();
+    let mut names: Vec<(String, bool)> = Vec::new();
+    let mut in_double_quotes = false;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'"' {
+            in_double_quotes = !in_double_quotes;
+            index += 1;
+            continue;
+        }
+        if bytes[index] != b'$' {
+            index += 1;
+            continue;
+        }
+        let (reference, consumed) = parse_leading_posix_variable(&segment[index..])?;
+        match names.iter_mut().find(|(name, _)| name == reference) {
+            Some((_, all_quoted)) => *all_quoted &= in_double_quotes,
+            None => names.push((reference.to_string(), in_double_quotes)),
+        }
+        index += consumed;
+    }
+    Some(names)
+}
+
+/// Replace every `$NAME` / `${NAME}` reference with its bound value, in one
+/// pass, so a value is never rescanned for references. Callers must have
+/// proven via [`posix_variable_references`] that every `$` is such a
+/// reference.
+fn substitute_posix_variables(segment: &str, bindings: &[(&str, &str)]) -> String {
+    let bytes = segment.as_bytes();
+    let mut result = String::with_capacity(segment.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == b'$'
+            && let Some((reference, consumed)) = parse_leading_posix_variable(&segment[index..])
+            && let Some((_, value)) = bindings.iter().find(|(name, _)| *name == reference)
+        {
+            result.push_str(value);
+            index += consumed;
+            continue;
+        }
+        let ch = segment[index..]
+            .chars()
+            .next()
+            .expect("index is on a char boundary");
+        result.push(ch);
+        index += ch.len_utf8();
+    }
+    result
+}
+
+/// Whether every variable in `segment` is bound to literal values and every
+/// combination of them, substituted into the segment, leaves `still_denied`
+/// false (#703). This is the #242 proof for several names: each candidate
+/// command is judged as its spelled-out form, and `still_denied` may refuse
+/// more than the written-out command would, never less.
+///
+/// Single quotes, backquotes, backslashes and `$(` refuse the proof, as do
+/// values holding `$`, quotes, backslashes or backquotes, since textual
+/// substitution could change their meaning. Every name must resolve through
+/// [`resolve_variable_bindings`]; an unquoted use of a glob-bearing value
+/// refuses; at most four names and 64 combinations are enumerated.
+fn literal_bindings_clear_segment(
+    source: &str,
+    segment_ranges: &[(usize, usize)],
+    segment_start: usize,
+    segment: &str,
+    dialect: ShellDialect,
+    still_denied: impl Fn(&str) -> bool,
+) -> bool {
+    const MAX_NAMES: usize = 4;
+    const MAX_COMBINATIONS: usize = 64;
+    if !matches!(dialect, ShellDialect::Posix | ShellDialect::Unknown)
+        || !segment.contains('$')
+        || segment.contains(['\'', '`', '\\'])
+        || segment.contains("$(")
+    {
+        return false;
+    }
+    let Some(names) = posix_variable_references(segment) else {
+        return false;
+    };
+    if names.is_empty() || names.len() > MAX_NAMES {
+        return false;
+    }
+    if command_may_install_trap(source, segment_ranges) {
+        return false;
+    }
+    let mut candidates: Vec<(String, Vec<String>)> = Vec::with_capacity(names.len());
+    let mut combinations = 1usize;
+    for (name, all_quoted) in names {
+        let mode = if all_quoted {
+            VariableResolution::QuotedUseLiteral
+        } else {
+            VariableResolution::Literal
+        };
+        let Some(values) =
+            resolve_variable_bindings(source, segment_ranges, segment_start, &name, mode)
+        else {
+            return false;
+        };
+        if values.is_empty()
+            || values
+                .iter()
+                .any(|value| value.contains(['$', '"', '\'', '\\', '`']))
+            || (!all_quoted
+                && values
+                    .iter()
+                    .any(|value| value_expands_when_unquoted(value)))
+        {
+            return false;
+        }
+        combinations = combinations.saturating_mul(values.len());
+        if combinations > MAX_COMBINATIONS {
+            return false;
+        }
+        candidates.push((name, values));
+    }
+    let mut chosen = vec![0usize; candidates.len()];
+    loop {
+        let bindings: Vec<(&str, &str)> = candidates
+            .iter()
+            .zip(&chosen)
+            .map(|((name, values), &at)| (name.as_str(), values[at].as_str()))
+            .collect();
+        if still_denied(&substitute_posix_variables(segment, &bindings)) {
+            return false;
+        }
+        let mut position = 0usize;
+        loop {
+            let Some(at) = chosen.get_mut(position) else {
+                return true;
+            };
+            *at += 1;
+            if *at < candidates[position].1.len() {
+                break;
+            }
+            *at = 0;
+            position += 1;
+        }
+    }
+}
+
 /// Statically prove that every value a `$VAR` operand can take keeps this
 /// segment allowed by the filesystem pack, so `mv-dynamic-path` need not fail
 /// closed on it (issue #242).
@@ -39127,9 +39275,9 @@ fn evaluate_core_filesystem_pack(
         } else {
             let masked =
                 mask_nested_segment_ranges(dialect_segment, segment_start, &nested_segment_ranges);
-            let credential_hit =
+            let classify_posix_segment = |text: &str| {
                 crate::packs::core::credential_files::classify_credential_file_write(
-                    masked.as_ref(),
+                    text,
                     shell_dialect,
                 )
                 .or_else(|| {
@@ -39139,7 +39287,7 @@ fn evaluate_core_filesystem_pack(
                         dialect_source,
                         segment_ranges,
                         segment_start,
-                        masked.as_ref(),
+                        text,
                         stripped_prefix,
                         shell_dialect,
                     )?;
@@ -39150,11 +39298,32 @@ fn evaluate_core_filesystem_pack(
                     .map(|hit| {
                         crate::packs::core::credential_files::CredentialFileWrite {
                             // The span indexes the anchored text; point at the segment.
-                            span: 0..masked.len(),
+                            span: 0..text.len(),
                             ..hit
                         }
                     })
-                });
+                })
+            };
+            // `D=/tmp/wt; for f in a.txt b.txt; do cp "$f" "$D/$f"; done`:
+            // with every operand bound to literals, the denial is lifted only
+            // when each spelled-out command neither gets it nor names anything
+            // the credential table could cover (#703). The second condition
+            // keeps the classifier's own blind spots denied: it passes
+            // `cp -r .aws ~/.aws` spelled out, which the unresolved
+            // `"$D/$f"` reading denies today.
+            let credential_hit = classify_posix_segment(masked.as_ref()).filter(|_| {
+                !literal_bindings_clear_segment(
+                    dialect_source,
+                    segment_ranges,
+                    segment_start,
+                    masked.as_ref(),
+                    shell_dialect,
+                    |substituted| {
+                        crate::packs::core::credential_files::may_name_protected_path(substituted)
+                            || classify_posix_segment(substituted).is_some()
+                    },
+                )
+            });
             // Decode Git redirect targets with the declared dialect as well.
             // A Windows backslash is a path separator here, not an unknown
             // POSIX escape. Collect every redirect rule: granting truncation
