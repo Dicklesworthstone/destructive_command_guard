@@ -2798,6 +2798,31 @@ fn posix_shell_inline_source_start(
     launcher_start: usize,
     launcher_name: &str,
 ) -> Option<usize> {
+    match posix_shell_inline_source_ownership(command, launcher_start, launcher_name) {
+        ShellSourceOwnership::Source(start) => Some(start),
+        ShellSourceOwnership::NoInlineSource | ShellSourceOwnership::Unknown => None,
+    }
+}
+
+/// Who owns the words after a POSIX shell launcher match (#708).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellSourceOwnership {
+    /// The shell's own `-c` source starts at this offset.
+    Source(usize),
+    /// The shell provably runs no inline source here: its option parsing
+    /// reached a script operand before any `-c` (`bash query.sh -c "$Q"`,
+    /// where `-c` is the script's `$1`), or the matched name is only the tail
+    /// of another executable's word (`./query.sh -c "$Q"`).
+    NoInlineSource,
+    /// Option syntax this reader does not model: keep the existing extraction.
+    Unknown,
+}
+
+fn posix_shell_inline_source_ownership(
+    command: &str,
+    launcher_start: usize,
+    launcher_name: &str,
+) -> ShellSourceOwnership {
     let name = launcher_name.strip_suffix(".exe").unwrap_or(launcher_name);
     if !matches!(
         name,
@@ -2813,12 +2838,31 @@ fn posix_shell_inline_source_start(
             | "yash"
             | "posh"
     ) {
-        return None;
+        return ShellSourceOwnership::Unknown;
     }
-    let launcher = shell_word_around(command, launcher_start)?;
-    let executable = crate::normalize::decode_posix_literal_word(command.get(launcher.clone())?)?;
+    let Some(launcher) = shell_word_around(command, launcher_start) else {
+        return ShellSourceOwnership::Unknown;
+    };
+    let Some(executable) = command
+        .get(launcher.clone())
+        .and_then(crate::normalize::decode_posix_literal_word)
+    else {
+        return ShellSourceOwnership::Unknown;
+    };
     if executable.rsplit('/').next() != Some(launcher_name) {
-        return None;
+        // The match is the tail of another executable's word, such as the
+        // `sh` of `./query.sh`: that program runs, not a shell.
+        return if launcher.start < launcher_start
+            && !executable.contains(['$', '`'])
+            && executable
+                .rsplit('/')
+                .next()
+                .is_some_and(|base| base.ends_with(launcher_name))
+        {
+            ShellSourceOwnership::NoInlineSource
+        } else {
+            ShellSourceOwnership::Unknown
+        };
     }
 
     let bytes = command.as_bytes();
@@ -2834,14 +2878,18 @@ fn posix_shell_inline_source_start(
         let start = cursor;
         cursor = crate::normalize::consume_posix_word_token(bytes, start, bytes.len());
         if cursor <= start {
-            return None;
+            return ShellSourceOwnership::Unknown;
         }
         if options_ended {
-            return Some(start);
+            return ShellSourceOwnership::Source(start);
         }
         let Some(word) = crate::normalize::decode_posix_literal_word(&command[start..cursor])
         else {
-            return (has_code_flag && !option_value).then_some(start);
+            return if has_code_flag && !option_value {
+                ShellSourceOwnership::Source(start)
+            } else {
+                ShellSourceOwnership::Unknown
+            };
         };
         if option_value {
             option_value = false;
@@ -2849,7 +2897,7 @@ fn posix_shell_inline_source_start(
         }
         if matches!(word.as_ref(), "--" | "-") {
             if !has_code_flag {
-                return None;
+                return ShellSourceOwnership::Unknown;
             }
             options_ended = true;
             continue;
@@ -2859,7 +2907,7 @@ fn posix_shell_inline_source_start(
                 "--rcfile" | "--init-file" => option_value = true,
                 "--norc" | "--noprofile" | "--login" | "--posix" | "--restricted" | "--verbose" => {
                 }
-                _ => return None,
+                _ => return ShellSourceOwnership::Unknown,
             }
         } else if word.starts_with(['-', '+']) {
             let flags = &word[1..];
@@ -2874,20 +2922,26 @@ fn posix_shell_inline_source_start(
                 || (name == "zsh" && flags.contains('b'))
                 || (word.starts_with('+') && flags.contains('c'))
             {
-                return None;
+                return ShellSourceOwnership::Unknown;
             }
             // -o/-O take the next argv word, including a word spelled -c.
             // Do not infer semantics for an option name glued into a cluster.
             if flags[..flags.len() - 1].contains(['o', 'O']) {
-                return None;
+                return ShellSourceOwnership::Unknown;
             }
             has_code_flag |= word.starts_with('-') && flags.contains('c');
             option_value = flags.ends_with(['o', 'O']);
+        } else if has_code_flag {
+            return ShellSourceOwnership::Source(start);
+        } else if option_value {
+            return ShellSourceOwnership::Unknown;
         } else {
-            return has_code_flag.then_some(start);
+            // Option parsing ends at the script operand; a later `-c` is the
+            // script's own argument.
+            return ShellSourceOwnership::NoInlineSource;
         }
     }
-    None
+    ShellSourceOwnership::Unknown
 }
 
 /// Resolve the TypeScript CLI at the head of a simple command. With npx,
@@ -3156,17 +3210,26 @@ fn extract_inline_scripts(
                 continue;
             };
             let captured = content_match.start()..content_match.end();
-            let shell_source_start = (!is_powershell)
-                .then(|| {
-                    cap.get(1).and_then(|name| {
-                        posix_shell_inline_source_start(
-                            redirect_view.as_deref().unwrap_or(command),
-                            name.start(),
-                            cmd_name,
-                        )
-                    })
+            let ownership = if is_powershell {
+                ShellSourceOwnership::Unknown
+            } else {
+                cap.get(1).map_or(ShellSourceOwnership::Unknown, |name| {
+                    posix_shell_inline_source_ownership(
+                        redirect_view.as_deref().unwrap_or(command),
+                        name.start(),
+                        cmd_name,
+                    )
                 })
-                .flatten();
+            };
+            // A script operand before any `-c`, or a match inside another
+            // executable's name, is no inline shell source (#708).
+            if ownership == ShellSourceOwnership::NoInlineSource {
+                continue;
+            }
+            let shell_source_start = match ownership {
+                ShellSourceOwnership::Source(start) => Some(start),
+                _ => None,
+            };
             let program = if is_powershell {
                 InlineProgram {
                     content: Cow::Borrowed(content),
