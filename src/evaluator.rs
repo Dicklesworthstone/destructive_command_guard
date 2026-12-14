@@ -30528,6 +30528,258 @@ fn evaluate_indirect_inputs_for_pack(
     None
 }
 
+/// The rule `git show <ref>:<path> | tee <path>` denies under (#697).
+const SHOW_OVERWRITE_SOURCE_RULE: &str = "show-redirect-overwrite-source";
+
+/// The path a pipeline shows with `git show <ref>:<path>` and then writes
+/// back in a later stage (#697).
+///
+/// `show-redirect-overwrite-source` denies `git show <ref>:<path> > <path>`,
+/// which replaces the working-tree file, and every uncommitted change in it,
+/// with another commit's version (#373). Piping the same output into
+/// `tee <path>` writes the same bytes to the same file, but a core.git
+/// pattern is matched one pipeline segment at a time, so it never sees the
+/// `tee`. This pass follows each pipeline instead: a path shown in one stage
+/// and written by any later stage of the same pipeline is overwritten,
+/// whatever filters sit between them. A stage writes a path it names as a
+/// `tee` or `sponge` operand, as `dd of=`, or as the target of an output
+/// redirection (`> f`, `>> f`, `2> f`, `&> f`), the same operators the
+/// redirect rule counts. Paths compare as written, less a leading `./`, the
+/// same comparison the redirect rule makes.
+fn git_show_piped_into_tee_of_its_path(
+    command: &str,
+    segment_ranges: &[(usize, usize)],
+) -> Option<String> {
+    if !command.contains('|') || !command.contains("show") {
+        return None;
+    }
+    let mut shown: Vec<String> = Vec::new();
+    let mut previous_end: Option<usize> = None;
+    for &(start, end) in segment_ranges {
+        let piped = previous_end.is_some_and(|previous| {
+            previous <= start
+                && command
+                    .get(previous..start)
+                    .is_some_and(|gap| matches!(gap.trim(), "|" | "|&"))
+        });
+        if !piped {
+            shown.clear();
+        }
+        previous_end = Some(end);
+        let Some(segment) = command.get(start..end) else {
+            shown.clear();
+            continue;
+        };
+        let normalized = crate::normalize::strip_wrapper_prefixes(segment);
+        let words = literal_argv_words(normalized.normalized.as_ref());
+        let program = words
+            .argv
+            .first()
+            .and_then(Option::as_deref)
+            .map(|program| program.rsplit('/').next().unwrap_or(program));
+        let args = words.argv.get(1..).unwrap_or_default();
+        if !shown.is_empty() {
+            let written = match program {
+                Some("tee" | "sponge") => tee_operands(args).collect(),
+                Some("dd") => dd_output_files(args),
+                _ => Vec::new(),
+            };
+            if let Some(path) = written
+                .into_iter()
+                .chain(words.written)
+                .find(|written| shown.iter().any(|path| path == written))
+            {
+                return Some(path);
+            }
+        }
+        if program == Some("git") {
+            shown.extend(git_show_paths(args));
+        }
+    }
+    None
+}
+
+/// The words of a POSIX segment: its literal argv, and the files its output
+/// redirections write.
+struct SegmentWords {
+    /// The argv, redirections and their targets left out. A word that is
+    /// not a literal (an expansion, a substitution) is `None`, so it can
+    /// name neither a program nor a path.
+    argv: Vec<Option<String>>,
+    /// Literal targets of `>`, `>>`, `>|`, `N>`, `&>` and `&>>`, less a
+    /// leading `./`. A `>&N` duplication names no file.
+    written: Vec<String>,
+}
+
+/// The [`SegmentWords`] of a POSIX segment.
+fn literal_argv_words(segment: &str) -> SegmentWords {
+    let bytes = segment.as_bytes();
+    let mut words = SegmentWords {
+        argv: Vec::new(),
+        written: Vec::new(),
+    };
+    let mut index = 0;
+    // The operator whose target is the next word.
+    let mut pending_operator: Option<&str> = None;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_whitespace() {
+            index += 1;
+            continue;
+        }
+        let end = crate::normalize::consume_word_token(bytes, index, bytes.len()).max(index + 1);
+        let token = &segment[index..end.min(segment.len())];
+        index = end;
+        if let Some(operator) = pending_operator.take() {
+            push_written_target(&mut words.written, operator, token);
+            continue;
+        }
+        let operator = token.trim_start_matches(|c: char| c.is_ascii_digit());
+        if operator.starts_with(['<', '>']) || operator.starts_with("&>") {
+            // `> f` names its target in the next word, `>f` in this one.
+            let target = operator.trim_start_matches(['<', '>', '&', '|']);
+            let operator = &operator[..operator.len() - target.len()];
+            if target.is_empty() {
+                pending_operator = Some(operator);
+            } else {
+                push_written_target(&mut words.written, operator, target);
+            }
+            continue;
+        }
+        words
+            .argv
+            .push(crate::normalize::decode_posix_literal_word(token).map(|word| word.into_owned()));
+    }
+    words
+}
+
+/// Record `target` when `operator` is an output redirection to a file.
+fn push_written_target(written: &mut Vec<String>, operator: &str, target: &str) {
+    if !(operator.starts_with('>') || operator.starts_with("&>")) {
+        return;
+    }
+    let Some(target) = crate::normalize::decode_posix_literal_word(target) else {
+        return;
+    };
+    // `>&2` and `>&-` duplicate or close a descriptor.
+    if operator == ">&" && (target == "-" || target.bytes().all(|b| b.is_ascii_digit())) {
+        return;
+    }
+    written.push(without_dot_slash(&target).to_string());
+}
+
+/// The files a `dd` argv writes, given the words after `dd`.
+fn dd_output_files(args: &[Option<String>]) -> Vec<String> {
+    args.iter()
+        .filter_map(|word| word.as_deref()?.strip_prefix("of="))
+        .map(|path| without_dot_slash(path).to_string())
+        .collect()
+}
+
+/// `path` with every leading `./` removed.
+fn without_dot_slash(mut path: &str) -> &str {
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    path
+}
+
+/// The paths a `git … show <ref>:<path> …` argv prints, given the words
+/// after `git`.
+fn git_show_paths(args: &[Option<String>]) -> Vec<String> {
+    let mut words = args.iter();
+    // Global options, some with their value in the next word, then the
+    // subcommand.
+    loop {
+        match words.next() {
+            Some(Some(word))
+                if matches!(
+                    word.as_str(),
+                    "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+                ) =>
+            {
+                words.next();
+            }
+            Some(Some(word)) if word.starts_with('-') => {}
+            Some(Some(word)) if word == "show" => break,
+            _ => return Vec::new(),
+        }
+    }
+    words
+        .filter_map(|word| word.as_deref())
+        .filter(|word| !word.starts_with('-'))
+        .filter_map(|word| word.split_once(':'))
+        // An empty revision (`:path`) shows the staged version, which
+        // discards unstaged changes the same way.
+        .filter(|(_, path)| !path.is_empty())
+        .map(|(_, path)| without_dot_slash(path).to_string())
+        .collect()
+}
+
+/// The files a `tee` argv writes, given the words after `tee`.
+fn tee_operands(args: &[Option<String>]) -> impl Iterator<Item = String> + '_ {
+    let mut options_ended = false;
+    args.iter().filter_map(move |word| {
+        let word = word.as_deref()?;
+        if !options_ended && word == "--" {
+            options_ended = true;
+            return None;
+        }
+        if !options_ended && word.starts_with('-') && word != "-" {
+            return None;
+        }
+        Some(without_dot_slash(word).to_string())
+    })
+}
+
+/// Deny `git show <ref>:<path> | tee <path>` under the redirect rule it
+/// reaches the same end state as (#697), unless that rule is allowlisted.
+fn git_show_tee_overwrite_result(
+    pack_id: &str,
+    pack: &crate::packs::Pack,
+    path: &str,
+    allowlists: &LayeredAllowlist,
+    project_path: Option<&Path>,
+    first_allowlist_hit: &mut Option<(PatternMatch, AllowlistLayer, String)>,
+) -> Option<EvaluationResult> {
+    let pattern = pack
+        .destructive_patterns
+        .iter()
+        .find(|pattern| pattern.name == Some(SHOW_OVERWRITE_SOURCE_RULE))?;
+    let reason = format!(
+        "git show <ref>:{path} piped into a command that writes {path} overwrites the working tree file, exactly like the denied 'git show <ref>:{path} > {path}'."
+    );
+    if let Some(hit) =
+        allowlists.match_rule_at_path(pack_id, SHOW_OVERWRITE_SOURCE_RULE, project_path)
+    {
+        if first_allowlist_hit.is_none() {
+            *first_allowlist_hit = Some((
+                PatternMatch {
+                    pack_id: Some(pack_id.to_string()),
+                    pattern_name: Some(SHOW_OVERWRITE_SOURCE_RULE.to_string()),
+                    severity: Some(pattern.severity),
+                    reason,
+                    source: MatchSource::Pack,
+                    matched_span: None,
+                    matched_text_preview: None,
+                    explanation: pattern.explanation.map(str::to_string),
+                    suggestions: pattern.suggestions,
+                },
+                hit.layer,
+                hit.entry.reason.clone(),
+            ));
+        }
+        return None;
+    }
+    Some(EvaluationResult::denied_by_pack_pattern(
+        pack_id,
+        SHOW_OVERWRITE_SOURCE_RULE,
+        &reason,
+        pattern.explanation,
+        pattern.severity,
+        pattern.suggestions,
+    ))
+}
+
 fn unverified_indirect_input_result(
     pack_id: &str,
     detail: &str,
@@ -31881,6 +32133,23 @@ fn evaluate_packs_with_allowlists_at_depth(
                     }
                 }
             }
+            // `git show <ref>:<path> | tee <path>` spans two pipeline
+            // segments, which no per-segment pattern can see (#697).
+            if core_git_segment_ranges.len() > 1
+                && matches!(shell_dialect, ShellDialect::Posix | ShellDialect::Unknown)
+                && let Some(path) =
+                    git_show_piped_into_tee_of_its_path(core_git_command, &core_git_segment_ranges)
+                && let Some(result) = git_show_tee_overwrite_result(
+                    pack_id,
+                    pack,
+                    &path,
+                    allowlists,
+                    project_path,
+                    &mut first_allowlist_hit,
+                )
+            {
+                return result;
+            }
             if core_git_segment_ranges.len() > 1 {
                 // The whole-command pass carries visible alias state across
                 // prior `git config`, `export`/`set`, and PowerShell `$env:`
@@ -32514,10 +32783,10 @@ fn evaluate_packs_with_allowlists_at_depth(
             let pattern = if pack_id == "core.git"
                 && pattern.name == Some(crate::packs::core::git::BRANCH_FORCE_DELETE_RULE)
             {
-                let rule = crate::packs::core::git::branch_regex_fallback_rule(
-                    command_for_packs
-                        .get(span.start..)
-                        .unwrap_or(command_for_packs),
+                let rule = crate::packs::core::git::branch_fallback_rule_for_source_match(
+                    command_for_packs,
+                    span.start,
+                    original_command,
                 );
                 pack.destructive_patterns
                     .iter()
@@ -41502,11 +41771,63 @@ fn evaluate_pack_destructive_patterns(
             && !semantic_branch_match
             && pattern.name == Some(crate::packs::core::git::BRANCH_FORCE_DELETE_RULE)
         {
-            let text = matched_span
-                .as_ref()
-                .and_then(|span| pattern_command.get(span.start.saturating_sub(slice_offset)..))
-                .unwrap_or(pattern_command);
-            let rule = crate::packs::core::git::branch_regex_fallback_rule(text);
+            use crate::packs::core::git::{
+                BRANCH_DELETE_RULE, BRANCH_FORCE_DELETE_RULE,
+                branch_fallback_command_passes_argv_through, branch_fallback_match_command,
+                branch_fallback_rule_for_source_match, branch_regex_fallback_rule_for_decoded_view,
+            };
+            let regex = &pattern.regex;
+            let rule = if transformed_without_source_map {
+                // A view rebuilt from decoded words is not shell syntax, and
+                // it drops words it cannot decode, so the source slice must
+                // read as a merge-checked deletion too (#713). The view has
+                // also lost its word boundaries (`'C:\Program Files\…\git.exe'`
+                // decodes to two words), so what precedes Git is judged from
+                // the source's own words, not from the view's text.
+                let source_start = regex.find(command_slice).map(|(start, _)| start);
+                let source_command = source_start
+                    .and_then(|start| branch_fallback_match_command(command_slice, start))
+                    .unwrap_or(command_slice);
+                let view_rule = match regex.find(pattern_command) {
+                    Some((start, _))
+                        if branch_fallback_command_passes_argv_through(source_command) =>
+                    {
+                        pattern_command.get(start..).map_or(
+                            BRANCH_FORCE_DELETE_RULE,
+                            branch_regex_fallback_rule_for_decoded_view,
+                        )
+                    }
+                    _ => BRANCH_FORCE_DELETE_RULE,
+                };
+                let source_rule = match source_start {
+                    Some(start) => branch_fallback_rule_for_source_match(
+                        command_slice,
+                        start,
+                        original_command,
+                    ),
+                    // The view spells Git where the source does not (a
+                    // quoted or PowerShell executable path). Only an
+                    // expansion can drop a word from the view, so without one
+                    // the view's words are the whole argv.
+                    None if !command_slice.contains(['$', '`', '(', ')', '{', '}', '@']) => {
+                        BRANCH_DELETE_RULE
+                    }
+                    None => BRANCH_FORCE_DELETE_RULE,
+                };
+                if view_rule == BRANCH_DELETE_RULE && source_rule == BRANCH_DELETE_RULE {
+                    BRANCH_DELETE_RULE
+                } else {
+                    BRANCH_FORCE_DELETE_RULE
+                }
+            } else {
+                let start = matched_span
+                    .as_ref()
+                    .map(|span| span.start.saturating_sub(slice_offset))
+                    .or_else(|| regex.find(pattern_command).map(|(start, _)| start));
+                start.map_or(BRANCH_FORCE_DELETE_RULE, |start| {
+                    branch_fallback_rule_for_source_match(pattern_command, start, original_command)
+                })
+            };
             pack.destructive_patterns
                 .iter()
                 .find(|candidate| candidate.name == Some(rule))
@@ -56166,6 +56487,69 @@ mod tests {
                 !result.is_denied(),
                 "{command} must not deny: {:?}",
                 result.pattern_info
+            );
+        }
+    }
+
+    #[test]
+    fn ansi_c_quoted_word_before_a_force_flag_keeps_branch_force_delete_issue_713() {
+        // Bash reads `$'\''` as one word (`'`), so `-D` is a separate option
+        // and this is a forced deletion. The view the regex matched here is
+        // rebuilt from decoded words, so its quotes, `#` and newlines are
+        // data: none of them may hide the `-D` from the #509 attribution.
+        for (command, segment) in [
+            (
+                r"echo c | xargs git branch -d $'\'' -D b \'",
+                r"xargs git branch -d $'\'' -D b \'",
+            ),
+            (
+                r"echo c | xargs git branch -d $'\n' -D b",
+                r"xargs git branch -d $'\n' -D b",
+            ),
+            (
+                "echo c | xargs git branch -d '#x' -D b",
+                "xargs git branch -d '#x' -D b",
+            ),
+        ] {
+            assert_xargs_branch_rule(command, segment, "branch-force-delete");
+        }
+        // xargs appends its input to Git's argv (`printf -- -D | xargs git
+        // branch -d x` runs `git branch -d x -D`), so even a plain `-d` under
+        // it keeps the forced id.
+        assert_xargs_branch_rule(
+            "printf -- '-D\\n' | xargs git branch -d feature",
+            "xargs git branch -d feature",
+            "branch-force-delete",
+        );
+        // An earlier, harmless Git command must not vouch for the launcher
+        // in front of the one that matched.
+        assert_xargs_branch_rule(
+            "git status; echo c | xargs git branch -d feature",
+            "xargs git branch -d feature",
+            "branch-force-delete",
+        );
+    }
+
+    fn assert_xargs_branch_rule(command: &str, segment: &str, expected: &str) {
+        for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+            let result = evaluate_with_pack_ids_in_dialect(command, &["core.git"], dialect);
+            let rule = result
+                .pattern_info
+                .as_ref()
+                .and_then(|info| info.pattern_name.clone());
+            let sanitized = crate::context::sanitize_for_pattern_matching(segment);
+            let view = crate::packs::core::git::syntax_view_for_pattern_matching(
+                segment, &sanitized, dialect,
+            );
+            assert_eq!(
+                rule.as_deref(),
+                Some(expected),
+                "{command:?} {dialect:?}: decision {:?}, sanitized {sanitized:?}, view {view:?}, \
+                 fallback(view) {:?}, fallback(sanitized) {:?}",
+                crate::packs::core::git::branch_command_decision_in_dialect(segment, dialect),
+                view.as_deref()
+                    .map(crate::packs::core::git::branch_regex_fallback_rule),
+                crate::packs::core::git::branch_regex_fallback_rule(&sanitized),
             );
         }
     }

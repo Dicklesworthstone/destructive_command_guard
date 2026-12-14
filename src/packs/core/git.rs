@@ -370,80 +370,101 @@ impl BranchCommandDecision {
 /// cannot read keeps [`BRANCH_FORCE_DELETE_RULE`], the stricter id, so a
 /// policy that relaxes `branch-delete` can never relax a forced form here.
 pub(crate) fn branch_regex_fallback_rule(text: &str) -> &'static str {
-    const SEPARATORS: &[char] = &[';', '&', '|', '(', ')', '<', '>'];
-    let unquote = |token: &str| token.trim_matches(|c| c == '\'' || c == '"').to_string();
     // A newline ends the command unless it is escaped, and a continued line
     // is not read here.
     let line = text.split('\n').next().unwrap_or(text);
     if line.trim_end().ends_with('\\') {
         return BRANCH_FORCE_DELETE_RULE;
     }
-    let mut tokens = line.split_ascii_whitespace();
-    let found_branch = tokens.by_ref().any(|raw| {
-        let token = unquote(raw);
-        let base = token.rsplit(['/', '\\']).next().unwrap_or(&token);
+    // The match starts on the byte before `git` unless it is at the start of
+    // the command. A quote or backquote there means `git` sits inside a
+    // quoted string, which this reader cannot place; any other byte (`;`,
+    // `(`, a blank, `/`) is skipped.
+    let line = match line.chars().next() {
+        Some(first) if first.is_ascii_alphanumeric() || first == '_' || first == '-' => line,
+        Some('\'' | '"' | '`') | None => return BRANCH_FORCE_DELETE_RULE,
+        Some(first) => &line[first.len_utf8()..],
+    };
+    // The words of the whole command are read with its quoting, so a
+    // `branch` inside a quoted value is never taken for the subcommand.
+    let Some(words) = branch_fallback_argv(line) else {
+        return BRANCH_FORCE_DELETE_RULE;
+    };
+    branch_rule_for_words(words)
+}
+
+/// [`branch_regex_fallback_rule`] for a whole command rather than the text
+/// from a regex match: its first word may itself be quoted, as in
+/// `'C:\Program Files\Git\cmd\git.exe' branch -d feature` (#713).
+pub(crate) fn branch_fallback_rule_for_command(command: &str) -> &'static str {
+    let command = command.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '&' | ';' | '|' | '(' | '{')
+    });
+    let line = command.split('\n').next().unwrap_or(command);
+    if line.trim_end().ends_with('\\') {
+        return BRANCH_FORCE_DELETE_RULE;
+    }
+    let Some(words) = branch_fallback_argv(line) else {
+        return BRANCH_FORCE_DELETE_RULE;
+    };
+    branch_rule_for_words(words)
+}
+
+/// The rule for a branch command's words: [`BRANCH_DELETE_RULE`] only when
+/// every option after the `branch` word is understood and the result is a
+/// deletion without force.
+fn branch_rule_for_words(words: Vec<String>) -> &'static str {
+    let Some(branch_at) = words.iter().position(|token| {
+        let base = token.rsplit(['/', '\\']).next().unwrap_or(token);
         token.eq_ignore_ascii_case("branch")
             || base.eq_ignore_ascii_case("git-branch")
             || base.eq_ignore_ascii_case("git-branch.exe")
-    });
-    if !found_branch {
+    }) else {
         return BRANCH_FORCE_DELETE_RULE;
-    }
-    let argv: Vec<&str> = tokens.collect();
-    // With a quote among the arguments a separator may be quoted data, and
-    // the words after it may still be options of this command.
-    if argv.iter().any(|raw| raw.contains(SEPARATORS))
-        && argv.iter().any(|raw| raw.contains(['\'', '"']))
-    {
-        return BRANCH_FORCE_DELETE_RULE;
-    }
+    };
+    let argv = words.into_iter().skip(branch_at + 1);
     let mut mutation = BranchMutationState::default();
-    for raw in argv {
-        // The command ends at the first separator; whatever precedes it in
-        // this token still belongs to it.
-        let (raw, ends_command) = raw
-            .find(SEPARATORS)
-            .map_or((raw, false), |at| (&raw[..at], true));
-        let token = unquote(raw);
-        if let Some(flags) = token.strip_prefix('-') {
-            if token.contains(|c: char| {
-                matches!(c, '`' | '^' | '$' | '\\' | '{' | '}' | '*' | '?' | '[')
-            }) {
-                return BRANCH_FORCE_DELETE_RULE;
-            }
-            if matches!(token.as_str(), "--" | "--end-of-options") {
-                break;
-            }
-            if flags.starts_with('-') {
-                let Some(resolved) = resolve_branch_long_option(&token) else {
-                    return BRANCH_FORCE_DELETE_RULE;
-                };
-                match resolved.name {
-                    "delete" if resolved.negated => mutation.delete_bits &= !1,
-                    "delete" => mutation.delete_bits |= 1,
-                    "force" => mutation.force = !resolved.negated,
-                    // An option that may take the next word as its value
-                    // changes how the rest reads; do not guess.
-                    _ if !resolved.negated
-                        && !resolved.inline_value
-                        && !matches!(resolved.arity, BranchLongOptionArity::None) =>
-                    {
-                        return BRANCH_FORCE_DELETE_RULE;
-                    }
-                    _ => {}
-                }
-            } else {
-                for flag in flags.chars() {
-                    match flag {
-                        'd' => mutation.delete_bits |= 1,
-                        'v' | 'q' | 'r' | 'a' | 'l' | 'i' => {}
-                        _ => return BRANCH_FORCE_DELETE_RULE,
-                    }
-                }
-            }
+    for token in argv {
+        // A word that can expand may become an option (`"$X"`, `\-D`,
+        // `{-D,b}`, a glob matching a file named `-D`), whatever it starts
+        // with.
+        if token
+            .contains(|c: char| matches!(c, '`' | '^' | '$' | '\\' | '{' | '}' | '*' | '?' | '['))
+        {
+            return BRANCH_FORCE_DELETE_RULE;
         }
-        if ends_command {
+        let Some(flags) = token.strip_prefix('-') else {
+            continue;
+        };
+        if matches!(token.as_str(), "--" | "--end-of-options") {
             break;
+        }
+        if flags.starts_with('-') {
+            let Some(resolved) = resolve_branch_long_option(&token) else {
+                return BRANCH_FORCE_DELETE_RULE;
+            };
+            match resolved.name {
+                "delete" if resolved.negated => mutation.delete_bits &= !1,
+                "delete" => mutation.delete_bits |= 1,
+                "force" => mutation.force = !resolved.negated,
+                // An option that may take the next word as its value
+                // changes how the rest reads; do not guess.
+                _ if !resolved.negated
+                    && !resolved.inline_value
+                    && !matches!(resolved.arity, BranchLongOptionArity::None) =>
+                {
+                    return BRANCH_FORCE_DELETE_RULE;
+                }
+                _ => {}
+            }
+        } else {
+            for flag in flags.chars() {
+                match flag {
+                    'd' => mutation.delete_bits |= 1,
+                    'v' | 'q' | 'r' | 'a' | 'l' | 'i' => {}
+                    _ => return BRANCH_FORCE_DELETE_RULE,
+                }
+            }
         }
     }
     if mutation.decision() == BranchCommandDecision::MergeCheckedDelete {
@@ -451,6 +472,348 @@ pub(crate) fn branch_regex_fallback_rule(text: &str) -> &'static str {
     } else {
         BRANCH_FORCE_DELETE_RULE
     }
+}
+
+/// [`branch_regex_fallback_rule`] for a decoded view: the words a shell would
+/// pass, joined with spaces and not quoted again (see
+/// `syntax_view_in_dialect`). A quote, backslash, separator, `#` or newline
+/// in such a view is data from a decoded word, not shell syntax, and the
+/// boundaries of a word that held a space are lost: `$'\''` decodes to a bare
+/// `'` that would pair with a later one and hide a `-D` between them. The view
+/// is read only when every character is a plain word character or a space;
+/// anything else keeps [`BRANCH_FORCE_DELETE_RULE`] (#713).
+pub(crate) fn branch_regex_fallback_rule_for_decoded_view(text: &str) -> &'static str {
+    let plain = |c: char| {
+        c == ' '
+            || c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '-' | '_' | '.' | '/' | '=' | ',' | ':' | '@' | '+' | '%' | '~'
+            )
+    };
+    if text.chars().all(plain) {
+        branch_regex_fallback_rule(text)
+    } else {
+        BRANCH_FORCE_DELETE_RULE
+    }
+}
+
+/// Whether `prefix`, the text before a `git … branch` regex match, leaves the
+/// Git arguments as written (#713). `xargs`, `parallel`, `find -exec` and
+/// similar launchers append words of their own (`printf -- -D | xargs git
+/// branch -d x` runs `git branch -d x -D`), so only an empty command prefix,
+/// shell keywords, plain `NAME=value` assignments and option-less launchers
+/// that pass their argv through unchanged qualify. Everything else keeps
+/// [`BRANCH_FORCE_DELETE_RULE`] at the caller.
+pub(crate) fn branch_fallback_prefix_passes_argv_through(prefix: &str) -> bool {
+    let command = prefix
+        .rsplit(|c| matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '\n'))
+        .next()
+        .unwrap_or(prefix);
+    command
+        .split_whitespace()
+        .all(branch_fallback_word_passes_argv_through)
+}
+
+/// One word before Git that leaves its argv as written: a shell keyword, a
+/// plain `NAME=value` assignment, or an option-less launcher (#713).
+fn branch_fallback_word_passes_argv_through(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "elif"
+            | "then"
+            | "else"
+            | "do"
+            | "while"
+            | "until"
+            | "!"
+            | "time"
+            | "command"
+            | "exec"
+            | "sudo"
+            | "doas"
+            | "env"
+            | "nice"
+            | "nohup"
+    ) || word.split_once('=').is_some_and(|(name, value)| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && value.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '-' | '_' | '.' | '/' | ':' | ',' | '@' | '+' | '%' | '~')
+            })
+    })
+}
+
+/// [`branch_fallback_prefix_passes_argv_through`] for the words of a source
+/// command, read with its quoting: the words before the first one naming Git
+/// (by basename, so a quoted path such as `'C:\Program Files\Git\cmd\git.exe'`
+/// is one word) must pass Git's argv through unchanged. A command that cannot
+/// be read, or names no Git, does not qualify (#713).
+pub(crate) fn branch_fallback_command_passes_argv_through(command: &str) -> bool {
+    // A leading separator or opener starts a fresh command: PowerShell's
+    // `& 'C:\…\git.exe'` call operator, `;git`, `(git`, `{ git`.
+    let command = command.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '&' | ';' | '|' | '(' | '{')
+    });
+    let Some(words) = branch_fallback_argv(command) else {
+        return false;
+    };
+    let Some(git_at) = words.iter().position(|word| {
+        let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        ["git", "git.exe", "git-branch", "git-branch.exe"]
+            .iter()
+            .any(|name| base.eq_ignore_ascii_case(name))
+    }) else {
+        return false;
+    };
+    // Word by word: a quoted word holding only blanks is not an allowed word.
+    words[..git_at]
+        .iter()
+        .all(|word| branch_fallback_word_passes_argv_through(word))
+}
+
+/// The command a `branch-force-delete` regex match at `start` belongs to: the
+/// text after the last separator before the match. The match starts on the
+/// byte before `git` unless it is at the start; a separator there ends the
+/// preceding command (#713).
+pub(crate) fn branch_fallback_match_command(text: &str, start: usize) -> Option<&str> {
+    let (prefix, _) = branch_fallback_match_prefix(text, start)?;
+    let command_start = prefix
+        .rfind([';', '&', '|', '(', ')', '{', '}', '\n'])
+        .map_or(0, |at| at + 1);
+    text.get(command_start..)
+}
+
+fn branch_fallback_match_prefix(text: &str, start: usize) -> Option<(&str, &str)> {
+    let from_match = text.get(start..)?;
+    let boundary = from_match
+        .chars()
+        .next()
+        .filter(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .map_or(0, char::len_utf8);
+    Some((text.get(..start + boundary)?, from_match))
+}
+
+/// The rule for a `branch-force-delete` regex match at `start` in
+/// source-aligned text (#509, #713).
+///
+/// When the words of the match's own command, read with their quoting, pass
+/// Git's argv through unchanged, the whole command is read: a match can start
+/// inside a quoted executable path (`'C:\…\git.exe' branch`), where reading
+/// from the match would begin mid-quote. Otherwise the text before the match
+/// must vouch for it. A launcher that can append arguments (`xargs`,
+/// `parallel`, `find -exec`, any launcher with options) keeps
+/// [`BRANCH_FORCE_DELETE_RULE`].
+///
+/// `text` can be a normalization that removed the quotes, so a quoted path
+/// with a space (`'C:\Program Files\…\git.exe'`) reads as two words there.
+/// When `original` is a single command, its own words are read as a last
+/// resort: being the only command, it is the one that matched.
+pub(crate) fn branch_fallback_rule_for_source_match(
+    text: &str,
+    start: usize,
+    original: &str,
+) -> &'static str {
+    let Some((prefix, from_match)) = branch_fallback_match_prefix(text, start) else {
+        return BRANCH_FORCE_DELETE_RULE;
+    };
+    let Some(command) = branch_fallback_match_command(text, start) else {
+        return BRANCH_FORCE_DELETE_RULE;
+    };
+    if branch_fallback_command_passes_argv_through(command) {
+        branch_fallback_rule_for_command(command)
+    } else if branch_fallback_prefix_passes_argv_through(prefix) {
+        branch_regex_fallback_rule(from_match)
+    } else if branch_fallback_is_single_command(original)
+        && branch_fallback_command_passes_argv_through(original)
+    {
+        branch_fallback_rule_for_command(original)
+    } else {
+        BRANCH_FORCE_DELETE_RULE
+    }
+}
+
+/// Whether `command` holds one command: no separator, grouping or newline
+/// after an optional leading call operator (`& '…\git.exe' …`). A quoted
+/// separator also counts, which only makes the caller stricter.
+fn branch_fallback_is_single_command(command: &str) -> bool {
+    !command
+        .trim_start_matches(|c: char| c.is_whitespace() || c == '&')
+        .contains([';', '&', '|', '(', ')', '{', '}', '\n', '`'])
+        && !command.contains("$(")
+}
+
+/// The words of a command as the shell splits them, up to the end of that
+/// command (#713).
+///
+/// Quotes are removed, and a separator inside them is data. A redirection
+/// (`2>&1`, `>out`, `2>/dev/null`, `&>log`) and its target are neither
+/// arguments nor the end of the command: a word after one is still an
+/// argument (`git branch -d a 2>&1 -D` is a forced deletion). An escaped
+/// character keeps its backslash, so the caller can refuse any word written
+/// with one.
+///
+/// `None` when the words cannot be read: an unclosed quote, ANSI-C or
+/// locale quoting (`$'…'`, `$"…"`), a command or process substitution, a
+/// subshell, or a redirection without a target.
+fn branch_fallback_argv(rest: &str) -> Option<Vec<String>> {
+    #[derive(PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+    #[derive(Default)]
+    struct Words {
+        words: Vec<String>,
+        word: String,
+        in_word: bool,
+        quoted: bool,
+        target_pending: bool,
+    }
+    impl Words {
+        /// End the current word: the pending redirection's target, or an
+        /// argument.
+        fn finish(&mut self) {
+            if !self.in_word {
+                return;
+            }
+            let word = std::mem::take(&mut self.word);
+            if self.target_pending {
+                self.target_pending = false;
+            } else {
+                self.words.push(word);
+            }
+            self.in_word = false;
+            self.quoted = false;
+        }
+
+        /// Start a redirection: a word right before it is its target when
+        /// one is pending, its descriptor when it is unquoted digits, and
+        /// otherwise an argument. `false` for a second operator with no
+        /// target between them.
+        fn begin_redirection(&mut self) -> bool {
+            if self.target_pending {
+                if !self.in_word {
+                    return false;
+                }
+                self.finish();
+            } else if self.in_word
+                && !self.quoted
+                && !self.word.is_empty()
+                && self.word.bytes().all(|b| b.is_ascii_digit())
+            {
+                self.word.clear();
+                self.in_word = false;
+            } else {
+                self.finish();
+            }
+            self.target_pending = true;
+            true
+        }
+    }
+
+    let chars: Vec<char> = rest.chars().collect();
+    let mut w = Words::default();
+    let mut quote = Quote::None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        match quote {
+            Quote::Single => {
+                if c == '\'' {
+                    quote = Quote::None;
+                } else {
+                    w.word.push(c);
+                }
+                i += 1;
+                continue;
+            }
+            Quote::Double => {
+                match c {
+                    '"' => quote = Quote::None,
+                    '`' => return None,
+                    '$' if next == Some('(') => return None,
+                    '\\' => {
+                        w.word.push(c);
+                        if let Some(next) = next {
+                            w.word.push(next);
+                            i += 1;
+                        }
+                    }
+                    _ => w.word.push(c),
+                }
+                i += 1;
+                continue;
+            }
+            Quote::None => {}
+        }
+        match c {
+            _ if c.is_ascii_whitespace() => w.finish(),
+            '\'' => {
+                quote = Quote::Single;
+                w.in_word = true;
+                w.quoted = true;
+            }
+            '"' => {
+                quote = Quote::Double;
+                w.in_word = true;
+                w.quoted = true;
+            }
+            '\\' => {
+                w.in_word = true;
+                w.word.push(c);
+                if let Some(next) = next {
+                    w.word.push(next);
+                    i += 1;
+                }
+            }
+            '`' | '(' => return None,
+            '$' if matches!(next, Some('(' | '\'' | '"')) => return None,
+            ';' | '|' | ')' => break,
+            '&' if next == Some('>') => {
+                // `&>file` and `&>>file`.
+                if !w.begin_redirection() {
+                    return None;
+                }
+                i += 1;
+                if chars.get(i + 1) == Some(&'>') {
+                    i += 1;
+                }
+            }
+            '&' => break,
+            '<' | '>' => {
+                if next == Some('(') || !w.begin_redirection() {
+                    return None;
+                }
+                match (c, next) {
+                    ('>', Some('>' | '&' | '|')) | ('<', Some('&' | '>')) => i += 1,
+                    ('<', Some('<')) => {
+                        i += 1;
+                        if matches!(chars.get(i + 1), Some('<' | '-')) {
+                            i += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {
+                w.in_word = true;
+                w.word.push(c);
+            }
+        }
+        i += 1;
+    }
+    if quote != Quote::None {
+        return None;
+    }
+    w.finish();
+    if w.target_pending {
+        return None;
+    }
+    Some(w.words)
 }
 
 #[inline]
@@ -6388,7 +6751,7 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
         // it instead.
         destructive_pattern!(
             "show-redirect-overwrite-source",
-            r"(?:(?:^|[^[:alnum:]_-])git\s+(?:\S+\s+)*|(?:^|[;&|(\n]\s*)(?:[^\s;&|<>()]*/)?git-)show\s+[^\s:]+:(\S+)\s*(?:>>|>\|?)\s*(?:\./)?\1(?:[\s;&|)]|$)",
+            r"(?:(?:^|[^[:alnum:]_-])git\s+(?:\S+\s+)*|(?:^|[;&|(\n]\s*)(?:[^\s;&|<>()]*/)?git-)show\s+[^\s:]*:(\S+)\s*(?:>>|>\|?)\s*(?:\./)?\1(?:[\s;&|)]|$)",
             "git show <ref>:<path> redirected onto the same <path> overwrites the working tree file, exactly like the denied 'git checkout <ref> -- <path>'.",
             High,
             "Redirecting `git show <ref>:<path>` back onto `<path>` replaces the working-tree \
@@ -8901,7 +9264,9 @@ git x",
             "git branch --del feature",
             "git branch -vd a b c",
             "elif git branch --delete stale; then true; fi",
-            "git.exe' branch --delete feature",
+            "git.exe branch --delete feature",
+            ";git branch -d feature",
+            "(git branch -d feature)",
             "git branch -d x; git branch -D y",
             "git branch -d x && git push -f",
             "git branch --force --no-force -d feature",
@@ -8934,12 +9299,258 @@ git x",
             "git branch -u up -d feature",
             "git branch --unknown-option -d feature",
             "git status -d",
+            "git.exe' branch --delete feature",
+            "'git branch -d feature'",
             "",
         ] {
             assert_eq!(
                 branch_regex_fallback_rule(text),
                 BRANCH_FORCE_DELETE_RULE,
                 "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_regex_fallback_reads_quotes_and_redirections_issue_713() {
+        // A quoted name next to a redirection is readable: the separator
+        // characters of `2>&1` are a redirection, not quoted data.
+        for text in [
+            "git -C '/x/y' branch -d 'feature/a-1' 2>&1 | tail -1",
+            "git -C '/x/y' branch -d 'feature/a-1' 2>&1",
+            "git branch -d 'a' 2>&1",
+            "git branch -d \"a\" 2>/dev/null",
+            "git branch -d 'a' >/dev/null 2>&1; git branch -D b",
+            "git branch -d 'a;b' 2>&1",
+            "git branch -d 'a' &>/dev/null",
+            "git branch -d 'a' 2> -D",
+            "git branch -d 'a' 2>&1 && git branch -D b",
+        ] {
+            assert_eq!(
+                branch_regex_fallback_rule(text),
+                BRANCH_DELETE_RULE,
+                "{text:?}"
+            );
+        }
+        // A word after a redirection still belongs to the command, and
+        // anything the reader cannot follow keeps the stricter id.
+        for text in [
+            "git branch -d 'a' 2>&1 -D",
+            "git branch -d a 2>/dev/null -f",
+            "git branch -d a >out --force",
+            "git branch -d 'a' 2>&1 'unclosed",
+            "git branch -d \"$(echo -D)\"",
+            "git branch -d $(echo -D)",
+            "git branch -d `echo -D`",
+            "git branch -d a <(true)",
+            "git branch -d 'a' >",
+            "git branch -d 'a' > >x",
+            "git branch -d a\\;b -D",
+            "git branch -d 'a' -'D'",
+            // Found by review: ANSI-C quoting, a `branch` inside a quoted
+            // value, and words that expand to an option.
+            "git branch -d $'\\'' -D b \\'",
+            "git -c 'x.y= branch -d a' branch -D b \\'",
+            " git -c 'x.y= branch -d a' branch -D b \\'",
+            "git branch -d $\"a\" -D",
+            "git branch -d a \\-D",
+            "git branch -d a \"$X\"",
+            "git branch -d {-D,b}",
+            "git branch -d a ${X:--D}",
+            "git branch -d *",
+        ] {
+            assert_eq!(
+                branch_regex_fallback_rule(text),
+                BRANCH_FORCE_DELETE_RULE,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_regex_fallback_on_a_decoded_view_treats_syntax_as_data_issue_713() {
+        // A decoded view joins words without quoting them again: `$'\''`,
+        // `$'\n'` and `'#x'` reach it as a bare `'`, a newline and `#x`.
+        for text in [
+            "git branch -d feature",
+            "git branch --delete feature/a-1 other",
+            " git branch -vd a b",
+        ] {
+            assert_eq!(
+                branch_regex_fallback_rule_for_decoded_view(text),
+                BRANCH_DELETE_RULE,
+                "{text:?}"
+            );
+        }
+        for text in [
+            "git branch -d ' -D b '",
+            "git branch -d \n -D b",
+            "git branch -d #x -D b",
+            "git branch -d x;y -f",
+            "git branch -d \"a\" -D",
+            "git branch -d a\\ -D",
+            "git branch -D feature",
+            "git branch -d f\u{e9}ature",
+        ] {
+            assert_eq!(
+                branch_regex_fallback_rule_for_decoded_view(text),
+                BRANCH_FORCE_DELETE_RULE,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_fallback_rule_for_a_source_match_issue_713() {
+        // (text, where the regex match starts)
+        let quoted = r"& 'C:\Program Files\Git\cmd\git.exe' branch --delete feature";
+        let mid_quote = quoted.find(r"\git.exe").expect("path");
+        let quoted_force = quoted.replace("--delete", "-D");
+        for (text, start) in [
+            (quoted, mid_quote),
+            ("git branch -d feature", 0),
+            ("elif git branch --delete stale; then true; fi", 4),
+            ("git status; git branch -d feature", 11),
+        ] {
+            assert_eq!(
+                branch_fallback_rule_for_source_match(text, start, text),
+                BRANCH_DELETE_RULE,
+                "{text:?} @ {start}"
+            );
+        }
+        for (text, start) in [
+            ("xargs git branch -d feature", 5),
+            ("git status; xargs git branch -d feature", 17),
+            ("echo c | xargs -r git branch -d feature", 17),
+            ("git branch -D feature", 0),
+            (quoted_force.as_str(), mid_quote),
+        ] {
+            assert_eq!(
+                branch_fallback_rule_for_source_match(text, start, text),
+                BRANCH_FORCE_DELETE_RULE,
+                "{text:?} @ {start}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_fallback_reads_the_original_when_normalization_dropped_quotes_issue_713() {
+        // Normalization removed the quotes (and `.exe`), so the path's space
+        // splits it into two words in the matched text.
+        let normalized = r"& C:\Program Files\Git\cmd\git branch --delete feature";
+        let start = normalized.find(r"\git branch").expect("path");
+        let original = r"& 'C:\Program Files\Git\cmd\git.exe' branch --delete feature";
+        assert_eq!(
+            branch_fallback_rule_for_source_match(normalized, start, original),
+            BRANCH_DELETE_RULE
+        );
+        for original in [
+            r"& 'C:\Program Files\Git\cmd\git.exe' branch -D feature",
+            r"echo a; & 'C:\Program Files\Git\cmd\git.exe' branch --delete feature",
+            r"xargs 'C:\Program Files\Git\cmd\git.exe' branch --delete feature",
+        ] {
+            assert_eq!(
+                branch_fallback_rule_for_source_match(normalized, start, original),
+                BRANCH_FORCE_DELETE_RULE,
+                "{original:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_fallback_rule_reads_a_whole_command_with_a_quoted_executable_issue_713() {
+        for command in [
+            r"'C:\Program Files\Git\cmd\git.exe' branch --delete feature",
+            r" & 'C:\Program Files\Git\cmd\git.exe' branch -d feature",
+            "(git branch -d feature)",
+            "git branch -d 'a' 2>&1 | tail -1",
+        ] {
+            assert_eq!(
+                branch_fallback_rule_for_command(command),
+                BRANCH_DELETE_RULE,
+                "{command:?}"
+            );
+        }
+        for command in [
+            r"'C:\Program Files\Git\cmd\git.exe' branch -D feature",
+            "'git branch -d feature'",
+            "git branch -d feature \\\n -D",
+            "git branch -d 'a' 2>&1 -D",
+        ] {
+            assert_eq!(
+                branch_fallback_rule_for_command(command),
+                BRANCH_FORCE_DELETE_RULE,
+                "{command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_fallback_source_words_before_git_pass_argv_through_issue_713() {
+        for command in [
+            "git branch -d feature",
+            r"'C:\Program Files\Git\cmd\git.exe' branch --delete feature",
+            "/usr/bin/git branch -d feature",
+            "sudo git branch -d feature",
+            "GIT_DIR=.git git branch -d feature",
+            r"& 'C:\Program Files\Git\cmd\git.exe' branch --delete feature",
+            "(git branch -d feature)",
+        ] {
+            assert!(
+                branch_fallback_command_passes_argv_through(command),
+                "{command:?}"
+            );
+        }
+        for command in [
+            "xargs git branch -d feature",
+            "/usr/bin/xargs git branch -d feature",
+            r#""$G" branch -d feature"#,
+            "find . -exec git branch -d {} +",
+            "echo $'\\'' | git branch -d feature",
+            "nice -n 5 git branch -d feature",
+            // A quoted word of blanks (`xargs 'a;' '' git …` cut at the `;`)
+            // is not an allowed word.
+            "' '' git branch -d feature",
+        ] {
+            assert!(
+                !branch_fallback_command_passes_argv_through(command),
+                "{command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn branch_fallback_prefix_must_pass_git_argv_through_issue_713() {
+        for prefix in [
+            "",
+            " ",
+            "elif ",
+            "if true; then ",
+            "echo a | ",
+            "(",
+            "GIT_DIR=.git LC_ALL=C ",
+            "sudo ",
+            "env A=b ",
+            "! ",
+        ] {
+            assert!(
+                branch_fallback_prefix_passes_argv_through(prefix),
+                "{prefix:?}"
+            );
+        }
+        for prefix in [
+            "xargs ",
+            "echo c | xargs -r ",
+            "parallel ",
+            "find . -exec ",
+            "sudo -u other ",
+            "watch ",
+            "$X ",
+            "nice -n 5 ",
+        ] {
+            assert!(
+                !branch_fallback_prefix_passes_argv_through(prefix),
+                "{prefix:?}"
             );
         }
     }
