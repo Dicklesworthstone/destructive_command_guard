@@ -3592,7 +3592,14 @@ fn classify_copy(kind: WriterKind, args: &[&Word]) -> Option<CredentialFileWrite
     }
     let (dest, sources) = operands.split_last()?;
     if no_target_dir {
-        return judge_file_target(dest, writer);
+        // `-T` makes DEST the result rather than a directory to place SOURCE
+        // in, so a DEST directory receives SOURCE's contents: `cp -rT x ~` is
+        // `cp -r x/. ~`. Reading DEST only as a file let it through.
+        return judge_file_target(dest, writer).or_else(|| {
+            sources
+                .iter()
+                .find_map(|source| judge_contents_transfer(writer, dest, source))
+        });
     }
     judge_transfer_destination(writer, dest, sources)
 }
@@ -3631,6 +3638,51 @@ fn judge_transfer_destination(
                 .find_map(|source| judge_placement(destination, dest, source, writer)),
             Exact::Clear => None,
         }
+    })
+}
+
+/// A transfer that puts the CONTENTS of `source` directly into `dest`.
+///
+/// `rsync SRC/ DEST` (a trailing slash on the source means its contents) and
+/// `cp -rT`/`mv -T`/`ln -sT SRC DEST` (DEST is the result, not a directory to
+/// place SRC in) are `cp -r SRC/. DEST`, which [`judge_placement`] already
+/// denies for a directory that carries credential or login files: the names
+/// SRC holds are unknown, so any protected descendant is reachable. Both were
+/// allowed -- `rsync -a payload/ ~/` could install `~/.ssh/authorized_keys`
+/// while `cp -r payload/. ~` denied -- because rsync's trailing slash was
+/// stripped as if it named the directory, and `-T` read DEST only as a file.
+///
+/// Only a clean spelling is judged here; an escaped or partial destination is
+/// already judged by the caller's own file or transfer reading.
+fn judge_contents_transfer(
+    writer: Writer,
+    dest: &Word,
+    source: &Word,
+) -> Option<CredentialFileWrite> {
+    resolve_all(dest).iter().find_map(|destination| {
+        if destination.escaped || destination.partial.is_some() {
+            return None;
+        }
+        if !matches!(
+            exact(destination.root, &destination.comps),
+            Exact::Parent
+        ) {
+            return None;
+        }
+        descendants(destination.root, &destination.comps)
+            .next()
+            .map(|entry| CredentialFileWrite {
+                span: source.range.clone(),
+                reason: format!(
+                    "{} the contents of `{}` into {}, so whatever it carries can land on {}, which {}. Name the files explicitly. {REMEDY}",
+                    writer.verb(),
+                    source.as_string(),
+                    display_path(destination.root, &destination.comps),
+                    entry_display(entry, entry.comps.len()),
+                    entry.what
+                ),
+                rule: rule_for(&destination.comps),
+            })
     })
 }
 
@@ -3752,7 +3804,13 @@ fn classify_rsync(args: &[&Word]) -> Option<CredentialFileWrite> {
         kind: Some(WriterKind::Rsync),
         mode: WriteMode::Replace,
     };
-    judge_transfer_destination(writer, dest, sources)
+    judge_transfer_destination(writer, dest, sources).or_else(|| {
+        // A trailing slash copies the source's CONTENTS into DEST.
+        sources
+            .iter()
+            .filter(|source| source.as_string().ends_with('/'))
+            .find_map(|source| judge_contents_transfer(writer, dest, source))
+    })
 }
 
 /// Classify an archive extraction by its DESTINATION DIRECTORY.
@@ -5102,6 +5160,69 @@ mod tests {
             assert!(
                 hit(command).is_some(),
                 "rsync must guard its destination like every other writer: {command}"
+            );
+        }
+    }
+
+    /// A transfer of a source's CONTENTS into a directory that carries
+    /// credential or login files is `cp -r SRC/. DEST`, which already denied.
+    ///
+    /// rsync's trailing slash means "the contents", but it was stripped as if
+    /// it named the directory, so `rsync -a payload/ ~/` (which can install
+    /// `~/.ssh/authorized_keys`) was allowed. `cp -T` makes DEST the result
+    /// rather than a directory to place SRC in, but DEST was read only as a
+    /// file, so `cp -rT payload ~` (the same merge) was allowed too.
+    #[test]
+    fn contents_transfers_into_a_credential_directory_deny() {
+        for command in [
+            "cp -r payload/. /home/user",
+            "rsync -a payload/ /home/user/",
+            "rsync -a payload/ ~/",
+            "rsync -av payload/ /home/user/.aws/",
+            "rsync -a payload/ /home/user/.aws",
+            "rsync -a --exclude '*.log' payload/ /home/user/.kube/",
+            "rsync -a payload/ /home/user/.config/",
+            "rsync -a payload/ /etc/",
+            "rsync -a -- payload/ /root/",
+            "cp -rT payload /home/user",
+            "cp -aT payload ~",
+            "cp -rT payload /home/user/.aws",
+            "cp --no-target-directory -r payload /home/user/.docker",
+            "cp -r --no-target-directory payload /home/user/.config/gcloud",
+            "mv -T payload /home/user/.kube",
+            "ln -sT /tmp/payload /home/user/.aws",
+            "cp -rT payload /etc",
+        ] {
+            assert!(
+                hit(command).is_some(),
+                "a contents transfer into a credential directory must deny: {command}"
+            );
+        }
+    }
+
+    /// The same shapes into ordinary directories, and the forms whose source
+    /// lands INSIDE the destination under its own name, stay allowed.
+    #[test]
+    fn contents_transfers_elsewhere_stay_allowed() {
+        for command in [
+            "rsync -a payload/ /tmp/out/",
+            "rsync -a ./build/ /home/user/project/dist/",
+            "rsync -a payload/ /home/user/.config/nvim/",
+            "rsync -a payload/ /home/user/.aws/sso/",
+            "rsync -a /home/user/project/ /tmp/backup/",
+            // No trailing slash: the directory itself lands inside DEST.
+            "rsync -a payload /home/user/.aws",
+            "rsync -a payload /home/user/",
+            "cp -rT payload /tmp/out",
+            "cp -rT payload /home/user/.config/nvim",
+            "cp -r payload /home/user/project",
+            "ln -sT /tmp/payload /home/user/project/link",
+            // Remote destinations stay declined.
+            "rsync -a payload/ host:/home/user/",
+        ] {
+            assert!(
+                hit(command).is_none(),
+                "an ordinary transfer must stay allowed: {command}"
             );
         }
     }

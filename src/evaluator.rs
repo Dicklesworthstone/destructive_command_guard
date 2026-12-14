@@ -70977,7 +70977,10 @@ mod tests {
             ),
             (
                 r#"rsync -a --delete "a & b" /tmp/src/ /etc/"#,
-                &["rsync-delete-sensitive-dest"],
+                // `/tmp/src/` syncs that directory's contents into /etc, which
+                // `credential-file-write` reads like `cp -r /tmp/src/. /etc`
+                // and can report first; either rule read the later `/etc/`.
+                &["rsync-delete-sensitive-dest", "credential-file-write"],
             ),
             (
                 r#"dd "if=a&b" of=/etc/hosts"#,
