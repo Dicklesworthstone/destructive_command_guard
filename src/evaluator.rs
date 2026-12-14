@@ -17947,12 +17947,20 @@ fn model_literal_posix_executable_assignments(
     let all_sequential = separators
         .iter()
         .all(|sep| *sep == PosixListSeparator::Sequential);
-    // Any command containing non-sequential separators (`&&`, `||`, `|`, `&`),
-    // multiple assignments in one statement, declaration builtins, neutral
-    // commands, or use-site wrappers resolves deny-only: denials from resolved
-    // invocations stand, while original source is left unmasked so nothing can
-    // become allowed that was not already allowed.
-    let mut deny_only = !all_sequential;
+    // A use reached through `||`, `|` or `&`, or after multiple assignments in
+    // one statement, declaration builtins, neutral commands, or use-site
+    // wrappers, resolves deny-only: denials from resolved invocations stand,
+    // while original source is left unmasked so nothing can become allowed
+    // that was not already allowed. So does every use after a `;` closes an
+    // `&&` list, whose branches merge. A use reached only through `;` and an
+    // `&&` chain of literal assignments has a certain binding: an assignment
+    // always succeeds, and a later link runs only after the earlier ones.
+    // What follows the use cannot change its binding (#709).
+    let mut deny_only = false;
+    // Whether stepping past an unbound `$name` keeps going (see below). This
+    // keeps its whole-command reading, so a non-sequential list is still
+    // scanned to its end for later proven invocations.
+    let scan_past_unbound = !all_sequential;
 
     // `bindings` holds the active state for the current statement/chain.
     // `confirmed_before_branch` snapshots the state before a conditional
@@ -17974,10 +17982,10 @@ fn model_literal_posix_executable_assignments(
                     if let Some(mut confirmed) = confirmed_before_branch.take() {
                         confirmed.merge_from(&bindings);
                         bindings = confirmed;
+                        deny_only = true;
                     }
                 }
                 PosixListSeparator::And => {
-                    deny_only = true;
                     if confirmed_before_branch.is_none() {
                         confirmed_before_branch = Some(bindings.clone());
                     }
@@ -18109,7 +18117,7 @@ fn model_literal_posix_executable_assignments(
             // `$name` was never bound in this command (nor evicted by the
             // binding cap): keep stepping past neutral later segments or stop
             // without falsely denying unrelated `$ENV_VAR` invocations.
-            if deny_only {
+            if deny_only || scan_past_unbound {
                 continue;
             }
             break;
