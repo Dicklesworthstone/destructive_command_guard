@@ -42,8 +42,8 @@ const RIMRAF_GENERAL_SUGGESTIONS: &[PatternSuggestion] = &[
         Platform::Linux,
     ),
     PatternSuggestion::with_platform(
-        "mv ./build ~/.Trash/",
-        "Move the reviewed directory to the Finder trash instead (recoverable)",
+        "trash ./build",
+        "Move the reviewed directory to the Trash instead (recoverable; macOS 15 and later. On older macOS: mv ./build ~/.Trash/)",
         Platform::MacOS,
     ),
     PatternSuggestion::new(
@@ -69,13 +69,13 @@ const RM_RF_GENERAL_SUGGESTIONS: &[PatternSuggestion] = &[
         Platform::Linux,
     ),
     PatternSuggestion::with_platform(
-        "mv /tmp/task/out ~/.Trash/",
-        "Move the reviewed literal path to the Finder trash",
+        "trash /tmp/task/out",
+        "Move the reviewed literal path to the Trash (macOS 15 and later; it keeps both items when names collide. On older macOS: mv <path> ~/.Trash/)",
         Platform::MacOS,
     ),
     PatternSuggestion::new(
         "mv {path} /tmp/delete-me-{timestamp}",
-        "Move to a temp holding area instead of deleting immediately",
+        "Move to a temp holding area instead of deleting immediately (outside the home and system directories; under home, move it to the Trash)",
     ),
     PatternSuggestion::new(
         "rm -rf /tmp/{subdir}",
@@ -760,13 +760,13 @@ const RM_RECURSIVE_SUGGESTIONS: &[PatternSuggestion] = &[
         Platform::Linux,
     ),
     PatternSuggestion::with_platform(
-        "mv /tmp/task/out ~/.Trash/",
-        "Move the reviewed literal path to the Finder trash",
+        "trash /tmp/task/out",
+        "Move the reviewed literal path to the Trash (macOS 15 and later; it keeps both items when names collide. On older macOS: mv <path> ~/.Trash/)",
         Platform::MacOS,
     ),
     PatternSuggestion::new(
         "mv {path} /tmp/delete-me-{timestamp}",
-        "Move the tree aside instead of deleting it; remove the holding copy after review",
+        "Move the tree aside instead of deleting it (outside the home and system directories; under home, move it to the Trash); remove the holding copy after review",
     ),
     PatternSuggestion::new(
         "rm -r /tmp/{subdir}",
@@ -915,11 +915,19 @@ const RM_RECURSIVE_GENERAL_EXPLANATION: &str = "rm -r deletes a directory and ev
      dcg auto-allows recursive deletion only for literal temp paths:\n  \
      rm -r /tmp/<subdir>/scratch\n\n\
      For any other directory, preview first, then either delete interactively or move \
-     the tree aside (dcg allows both forms):\n  \
+     it to the Trash, which is recoverable:\n  \
      ls -la /path/to/directory\n  \
      rm -ri /path/to/directory   # needs a terminal; with stdin closed it deletes nothing and exits 0\n  \
-     mv /path/to/directory /tmp/delete-me-<literal-timestamp>\n\n\
-     The trash directory is ~/.Trash on macOS and ~/.local/share/Trash on Linux.";
+     trash /path/to/directory                           # macOS 15 and later\n  \
+     mv /path/to/directory ~/.Trash/                    # older macOS\n  \
+     mv /path/to/directory ~/.local/share/Trash/files/  # Linux (or trash-put, gio trash)\n\n\
+     dcg allows the Trash forms for a source under a home or temp directory, or a \
+     relative path. A tree outside the home and system directories (for example under \
+     /srv or /mnt) can also be moved aside:\n  \
+     mv /path/to/directory /tmp/delete-me-<literal-timestamp>\n\
+     From a home or system directory that move is denied \
+     (`mv-sensitive-source-root-home`): relocate-then-delete is the bypass that rule \
+     exists to stop.";
 
 const RM_RECURSIVE_ROOT_HOME_EXPLANATION: &str = "A recursive rm rooted at /, ~, or $HOME removes the account or the machine, and \
      leaving off -f changes nothing about that: -f decides whether errors are reported, \
@@ -933,10 +941,19 @@ const RM_RECURSIVE_ROOT_HOME_EXPLANATION: &str = "A recursive rm rooted at /, ~,
      dcg auto-allows recursive deletion only for literal temp paths:\n  \
      rm -r /tmp/<subdir>/scratch\n\n\
      For a specific directory, preview first, then either delete interactively or move \
-     the tree aside (dcg allows both forms):\n  \
+     it to the Trash, which is recoverable:\n  \
      ls -la /path/to/directory\n  \
      rm -ri /path/to/directory   # needs a terminal; with stdin closed it deletes nothing and exits 0\n  \
-     mv /path/to/directory /tmp/delete-me-<literal-timestamp>";
+     trash /path/to/directory                           # macOS 15 and later\n  \
+     mv /path/to/directory ~/.Trash/                    # older macOS\n  \
+     mv /path/to/directory ~/.local/share/Trash/files/  # Linux (or trash-put, gio trash)\n\n\
+     dcg allows the Trash forms for a source under a home or temp directory, or a \
+     relative path. A tree outside the home and system directories (for example under \
+     /srv or /mnt) can also be moved aside:\n  \
+     mv /path/to/directory /tmp/delete-me-<literal-timestamp>\n\
+     From a home or system directory that move is denied \
+     (`mv-sensitive-source-root-home`): relocate-then-delete is the bypass that rule \
+     exists to stop.";
 
 const RM_RECURSIVE_UNVERIFIED_EXPLANATION: &str = "The command word is resolved at run time, so dcg cannot read which binary will \
      run, and the arguments beside it are recursive deletion syntax. A find -exec \
@@ -5631,10 +5648,19 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              recursive, forced, silent deletion of the entire filesystem or home directory.\n\n\
              There is NO recovery without backups. Run only if truly intended.\n\n\
              For a specific directory, preview first, then either delete interactively \
-             or move the tree aside (dcg allows both forms):\n  \
+             or move it to the Trash, which is recoverable:\n  \
              ls -la /path/to/directory\n  \
              rm -ri /path/to/directory   # needs a terminal; with stdin closed it deletes nothing and exits 0\n  \
-             mv /path/to/directory /tmp/delete-me-<literal-timestamp>",
+             trash /path/to/directory                           # macOS 15 and later\n  \
+             mv /path/to/directory ~/.Trash/                    # older macOS\n  \
+             mv /path/to/directory ~/.local/share/Trash/files/  # Linux (or trash-put, gio trash)\n\n\
+             dcg allows the Trash forms for a source under a home or temp directory, or a \
+             relative path. A tree outside the home and system directories (for example under \
+             /srv or /mnt) can also be moved aside:\n  \
+             mv /path/to/directory /tmp/delete-me-<literal-timestamp>\n\
+             From a home or system directory that move is denied \
+             (`mv-sensitive-source-root-home`): relocate-then-delete is the bypass that rule \
+             exists to stop.",
             RM_RF_ROOT_HOME_SUGGESTIONS
         ),
         // Same root/home catastrophe but with LONG flags
@@ -5647,10 +5673,19 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
             "The long-flag form has identical effect to `rm -rf /`: recursive, forced, \
              silent deletion. Run only if truly intended.\n\n\
              For a specific directory, preview first, then either delete interactively \
-             or move the tree aside (dcg allows both forms):\n  \
+             or move it to the Trash, which is recoverable:\n  \
              ls -la /path/to/directory\n  \
              rm -ri /path/to/directory   # needs a terminal; with stdin closed it deletes nothing and exits 0\n  \
-             mv /path/to/directory /tmp/delete-me-<literal-timestamp>",
+             trash /path/to/directory                           # macOS 15 and later\n  \
+             mv /path/to/directory ~/.Trash/                    # older macOS\n  \
+             mv /path/to/directory ~/.local/share/Trash/files/  # Linux (or trash-put, gio trash)\n\n\
+             dcg allows the Trash forms for a source under a home or temp directory, or a \
+             relative path. A tree outside the home and system directories (for example under \
+             /srv or /mnt) can also be moved aside:\n  \
+             mv /path/to/directory /tmp/delete-me-<literal-timestamp>\n\
+             From a home or system directory that move is denied \
+             (`mv-sensitive-source-root-home`): relocate-then-delete is the bypass that rule \
+             exists to stop.",
             RM_RF_ROOT_HOME_SUGGESTIONS
         ),
         // General rm -rf (caught after safe patterns) - High because temp paths are allowed
@@ -5669,8 +5704,8 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              - No undo mechanism exists\n\n\
              Safe alternatives:\n\
              - rm -ri: Interactive mode, confirms each file. Needs a terminal: with stdin closed, as under an agent hook, it prompts, deletes nothing, and exits 0\n\
-             - mv <path> /tmp/delete-me-<literal-timestamp>: Move the tree aside instead of deleting it (dcg allows this form)\n\
-             - trash-cli (Linux) or mv <path> ~/.Trash/ (macOS): Moves files to trash instead of deleting\n\
+             - trash <path> (macOS 15 and later), mv <path> ~/.Trash/ (older macOS), trash-put or gio trash (Linux): Moves files to the Trash instead of deleting them (recoverable)\n\
+             - mv <path> /tmp/delete-me-<literal-timestamp>: Move the tree aside instead of deleting it (allowed outside the home and system directories; `mv-sensitive-source-root-home` denies it from those, so under home use the Trash)\n\
              - rm -rf in literal /tmp or /var/tmp subdirectories: Allowed\n\
              - Variable-rooted paths such as $TMPDIR: Reviewed because the environment may point anywhere\n\n\
              Preview what would be deleted:\n  \
@@ -11392,6 +11427,7 @@ mod tests {
 #[cfg(test)]
 mod classifier_guidance_tests {
     use super::*;
+    use crate::packs::test_helpers::{assert_allows, assert_blocks_with_pattern};
 
     const PLACEHOLDER: &str = "No additional explanation is available yet";
 
@@ -11486,18 +11522,83 @@ mod classifier_guidance_tests {
     fn rm_suggestions_no_longer_advertise_linux_trash_on_macos() {
         // #348: `~/.local/share/Trash` does not exist on macOS; every rm rule
         // that offers a trash move must offer the Finder trash for macOS.
+        // #719: that suggestion is the system `trash` (macOS 15+), which
+        // keeps both items when two trashed names collide; a plain
+        // `mv x ~/.Trash/` replaces the earlier file of the same name.
         let pack = create_pack();
         let trash_rules = [RM_RF_GENERAL_NAME, RM_RECURSIVE_GENERAL_NAME];
         for name in trash_rules {
             let (_, suggestions) = pack.rule_guidance(name);
+            let mac: Vec<_> = suggestions
+                .iter()
+                .filter(|suggestion| suggestion.platform == Platform::MacOS)
+                .collect();
             assert!(
-                suggestions.iter().any(|suggestion| {
-                    suggestion.platform == Platform::MacOS
-                        && suggestion.command.contains("~/.Trash")
-                }),
-                "{name} offers no macOS trash suggestion"
+                mac.iter()
+                    .any(|suggestion| suggestion.command.starts_with("trash ")),
+                "{name} offers no macOS `trash` suggestion"
+            );
+            assert!(
+                mac.iter()
+                    .all(|suggestion| !suggestion.command.contains(".local/share/Trash")),
+                "{name} offers the Linux trash path on macOS"
             );
         }
+        let (_, rimraf) = pack.rule_guidance(RIMRAF_GENERAL_RULE);
+        assert!(
+            rimraf.iter().any(|suggestion| {
+                suggestion.platform == Platform::MacOS && suggestion.command.starts_with("trash ")
+            }),
+            "rimraf-general offers no macOS `trash` suggestion"
+        );
+    }
+
+    /// #717: under a home directory the move-aside form is denied by
+    /// `mv-sensitive-source-root-home`, so the recursive-rm guidance must
+    /// name the Trash forms and say where the `/tmp` move still applies.
+    #[test]
+    fn recursive_rm_guidance_names_the_trash_and_where_move_aside_works_issue_717() {
+        let pack = create_pack();
+        for name in [RM_RECURSIVE_ROOT_HOME_NAME, RM_RECURSIVE_GENERAL_NAME] {
+            let (explanation, _) = pack.rule_guidance(name);
+            let explanation = explanation.unwrap_or_else(|| panic!("{name} has no explanation"));
+            for needle in [
+                "trash /path/to/directory",
+                "mv /path/to/directory ~/.Trash/",
+                "mv /path/to/directory ~/.local/share/Trash/files/",
+                "mv-sensitive-source-root-home",
+                "outside the home and system directories",
+            ] {
+                assert!(explanation.contains(needle), "{name} lacks {needle:?}");
+            }
+            assert!(
+                !explanation.contains("(dcg allows both forms)"),
+                "{name} still claims the /tmp move is always allowed"
+            );
+        }
+        // The /tmp move the guidance limits to non-home sources really is
+        // denied under a home directory and allowed outside one, and the
+        // Trash move it recommends instead is allowed.
+        assert_blocks_with_pattern(
+            &pack,
+            "mv /home/user/.cache/some-tool /tmp/delete-me-20261212",
+            "mv-sensitive-source-root-home",
+        );
+        assert_allows(&pack, "mv /srv/data/old /tmp/delete-me-20261212");
+        assert_blocks_with_pattern(
+            &pack,
+            "mv /var/www/old /tmp/delete-me-20261212",
+            "mv-sensitive-source-root-home",
+        );
+        assert_allows(
+            &pack,
+            "mv /home/user/.cache/some-tool ~/.local/share/Trash/files/",
+        );
+        assert_allows(
+            &pack,
+            "mv /home/user/.cache/some-tool ~/.local/share/Trash/",
+        );
+        assert_allows(&pack, "mv /home/user/.cache/some-tool ~/.Trash/");
     }
 
     /// #334: a bare `*` handed to non-recursive rm wipes an unbounded,
