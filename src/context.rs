@@ -203,6 +203,7 @@ impl CommandSpans {
 enum TokenizerState {
     Normal,
     SingleQuote,
+    AnsiCQuote,              // Inside $'...': backslash quotes the following byte
     DoubleQuote,
     CommandSubst,           // Inside $(...), scanning for matching )
     Backtick,               // Inside `...`, scanning for matching `
@@ -433,15 +434,24 @@ impl ContextClassifier {
             match current_state {
                 TokenizerState::Normal => {
                     match byte {
-                        b'\'' => {
+                        b'\'' | b'$'
+                            if byte == b'\'' || bytes.get(i + 1) == Some(&b'\'') =>
+                        {
+                            // A $'...' word is not an ordinary single-quoted
+                            // word: backslash escapes its next byte, including
+                            // an apostrophe. The opening $ is part of the same
+                            // quoted span so a '>' inside stays quoted data.
+                            let ansi_c = byte == b'$';
                             if i > span_start {
                                 spans.push(Span::new(current_kind, span_start, i));
-                                // If we pushed content before the quote, we're past command position
-                                // (e.g., VAR='...' - VAR= is not the command, the quote is not at cmd start)
                                 in_command_position = false;
                             }
                             span_start = i;
-                            stack.push(TokenizerState::SingleQuote);
+                            stack.push(if ansi_c {
+                                TokenizerState::AnsiCQuote
+                            } else {
+                                TokenizerState::SingleQuote
+                            });
                             let inline_here = if pending_inline_code {
                                 pending_inline_code = false;
                                 true
@@ -465,6 +475,10 @@ impl ContextClassifier {
                             } else {
                                 SpanKind::Data
                             };
+                            if ansi_c {
+                                i += 2; // Skip both $ and the opening apostrophe.
+                                continue;
+                            }
                         }
                         b'"' => {
                             if i > span_start {
@@ -657,7 +671,7 @@ impl ContextClassifier {
                         _ => {}
                     }
                 }
-                TokenizerState::SingleQuote => {
+                TokenizerState::SingleQuote | TokenizerState::AnsiCQuote => {
                     if byte == b'\'' {
                         stack.pop();
                         // Only emit span if we are not inside a command substitution
@@ -706,6 +720,11 @@ impl ContextClassifier {
                             stack.push(TokenizerState::CommandSubst);
                         }
                         b'"' => stack.push(TokenizerState::DoubleQuote),
+                        b'$' if bytes.get(i + 1) == Some(&b'\'') => {
+                            stack.push(TokenizerState::AnsiCQuote);
+                            i += 2; // Skip the $' opener inside $(...).
+                            continue;
+                        }
                         b'\'' => stack.push(TokenizerState::SingleQuote),
                         b'`' => stack.push(TokenizerState::Backtick),
                         b'$' if i + 1 < len && bytes[i + 1] == b'{' => {
@@ -3108,6 +3127,12 @@ fn consume_word_token(command: &str, bytes: &[u8], mut i: usize, len: usize) -> 
                     }
                 }
             }
+            b'$' if i + 1 < len && bytes[i + 1] == b'\'' => {
+                // Share the escape-aware $'...' reader with the shell syntax
+                // walker. Ending at \\' would swallow subsequent real shell
+                // commands into an inert argument (#696).
+                i = skip_ansi_c_quoted(bytes, i + 2);
+            }
             b'$' if i + 1 < len && bytes[i + 1] == b'(' => {
                 has_inline_code = true;
                 i = consume_dollar_paren(command, i);
@@ -4035,7 +4060,7 @@ fn bracket_arithmetic_end(bytes: &[u8], start: usize) -> usize {
 }
 
 /// Index past the `$'…'` string whose text starts at `start`.
-fn skip_ansi_c_quoted(bytes: &[u8], start: usize) -> usize {
+pub(crate) fn skip_ansi_c_quoted(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
     while i < bytes.len() && bytes[i] != b'\'' {
         i += if bytes[i] == b'\\' { 2 } else { 1 };
