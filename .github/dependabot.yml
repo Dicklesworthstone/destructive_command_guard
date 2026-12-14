@@ -25,6 +25,12 @@ updates:
       # incompatible core and main stops compiling (cdf17b49, and again with
       # the 0.51.0 bump).
       - dependency-name: "ast-grep-core"
+      # SDK 2.x implements only the stateless MCP 2026-07-28 protocol and drops
+      # the 2025-11-25 initialize handshake dcg mcp-server speaks (see
+      # Cargo.toml); moving to it is a protocol decision, not a version bump.
+      # The 2.1.0 bump stopped main compiling.
+      - dependency-name: "rust-mcp-sdk"
+        update-types: ["version-update:semver-major"]
     groups:
       # Group minor/patch updates together
       rust-minor-patch:
