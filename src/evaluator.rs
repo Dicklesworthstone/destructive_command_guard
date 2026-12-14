@@ -32639,8 +32639,8 @@ fn evaluate_packs_with_allowlists_at_depth(
             // redirect-view pass, which masks the payload and evaluates only
             // the segment's true redirect syntax.
             if is_core_filesystem_redirect_rule(pack_id, pattern.name)
-                && (crate::context::offset_is_quoted_data(command_for_packs, span.start)
-                    || first_unquoted_output_redirect(command_for_packs, shell_dialect).is_none()
+                && (crate::context::offset_is_reliably_quoted_data(command_for_packs, span.start)
+                    || first_possible_output_redirect(command_for_packs, shell_dialect).is_none()
                     || inline_payload_offset_is_quoted_redirect_data(
                         command_for_packs,
                         span.start,
@@ -37697,6 +37697,26 @@ fn shell_line_comment_starts_at(bytes: &[u8], index: usize) -> bool {
         })
 }
 
+/// [`first_unquoted_output_redirect`] for the gates that skip a redirect rule
+/// when no redirect is live. From the first `${…}` that holds a quote on, no
+/// quote reading can be trusted (see
+/// `crate::context::first_quote_bearing_parameter_expansion`), so any `>`
+/// there may be a live redirect: `echo "${x#"'"}" > ~/.bashrc`.
+fn first_possible_output_redirect(command: &str, dialect: ShellDialect) -> Option<usize> {
+    let read = first_unquoted_output_redirect(command, dialect);
+    let after_expansion = crate::context::first_quote_bearing_parameter_expansion(command)
+        .and_then(|at| {
+            command.as_bytes()[at..]
+                .iter()
+                .position(|&byte| byte == b'>')
+                .map(|index| at + index)
+        });
+    match (read, after_expansion) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 fn first_unquoted_output_redirect(command: &str, dialect: ShellDialect) -> Option<usize> {
     if dialect == ShellDialect::Unknown {
         return [
@@ -41672,12 +41692,12 @@ fn evaluate_pack_destructive_patterns(
                     continue;
                 }
             }
-            if first_unquoted_output_redirect(redirect_syntax_command, shell_dialect).is_none() {
+            if first_possible_output_redirect(redirect_syntax_command, shell_dialect).is_none() {
                 continue;
             }
             if let Some(span) = matched_span.as_ref() {
                 let raw_start = span.start.saturating_sub(slice_offset);
-                if crate::context::offset_is_quoted_data(pattern_command, raw_start) {
+                if crate::context::offset_is_reliably_quoted_data(pattern_command, raw_start) {
                     continue;
                 }
                 // A match inside an inline interpreter payload keeps the

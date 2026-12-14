@@ -203,7 +203,7 @@ impl CommandSpans {
 enum TokenizerState {
     Normal,
     SingleQuote,
-    AnsiCQuote,              // Inside $'...': backslash quotes the following byte
+    AnsiCQuote, // Inside $'...': backslash quotes the following byte
     DoubleQuote,
     CommandSubst,           // Inside $(...), scanning for matching )
     Backtick,               // Inside `...`, scanning for matching `
@@ -434,9 +434,7 @@ impl ContextClassifier {
             match current_state {
                 TokenizerState::Normal => {
                     match byte {
-                        b'\'' | b'$'
-                            if byte == b'\'' || bytes.get(i + 1) == Some(&b'\'') =>
-                        {
+                        b'\'' | b'$' if byte == b'\'' || bytes.get(i + 1) == Some(&b'\'') => {
                             // A $'...' word is not an ordinary single-quoted
                             // word: backslash escapes its next byte, including
                             // an apostrophe. The opening $ is part of the same
@@ -1619,7 +1617,69 @@ fn plain_sanitize_mask_ranges(command: &str) -> Option<SmallVec<[Range<usize>; 8
     if !SAFE_COMMANDS_MATCHER.is_match(command) && !has_comment_char && !may_have_flowctl_data {
         return Some(SmallVec::new());
     }
-    token_mask_ranges(command, &tokenize_command(command), may_have_flowctl_data)
+    let masked = token_mask_ranges(command, &tokenize_command(command), may_have_flowctl_data)?;
+    // From a `${…}` that holds a quote on, no quote reading can be trusted,
+    // so nothing there is masked (see `first_quote_bearing_parameter_expansion`).
+    Some(match first_quote_bearing_parameter_expansion(command) {
+        Some(at) => masked
+            .into_iter()
+            .filter(|range| range.start < at)
+            .map(|range| range.start..range.end.min(at))
+            .collect(),
+        None => masked,
+    })
+}
+
+/// The offset of the first `${…}` whose braces hold a quote.
+///
+/// Shells disagree about a quote inside a parameter expansion. Inside double
+/// quotes bash keeps the `'` of `"${x:-'}"` literal but reads the quotes of
+/// `"${x#'a'}"` as quoting the pattern, and an expansion may hold its own
+/// double-quoted string (`"${x#"'"}"`). The quote readings of the sanitizer
+/// and the redirect gates model none of this: `echo "${x#"'"}" > ~/.bashrc`
+/// read as a single-quoted string running to the end of the command, which
+/// hid the truncating redirect. From such an expansion on, nothing is
+/// treated as quoted data; text before it keeps its reading.
+///
+/// The scan is lexical on purpose, so no misread quote can hide the
+/// expansion from it: a `${` inside single quotes counts too.
+#[must_use]
+pub(crate) fn first_quote_bearing_parameter_expansion(command: &str) -> Option<usize> {
+    if !command.contains("${") {
+        return None;
+    }
+    let bytes = command.as_bytes();
+    let mut open = None;
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                if depth == 0 {
+                    open = Some(i);
+                }
+                depth += 1;
+                i += 2;
+                continue;
+            }
+            b'}' if depth > 0 => depth -= 1,
+            b'\'' | b'"' if depth > 0 => return open,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// [`offset_is_quoted_data`], withdrawn from the first `${…}` that holds a
+/// quote on, where no quote reading can be trusted (see
+/// [`first_quote_bearing_parameter_expansion`]). Used by the gates that skip
+/// a redirect rule because its match is quoted: it can only withdraw a
+/// "quoted" verdict, never add one.
+#[must_use]
+pub fn offset_is_reliably_quoted_data(command: &str, offset: usize) -> bool {
+    offset_is_quoted_data(command, offset)
+        && first_quote_bearing_parameter_expansion(command).is_none_or(|at| offset < at)
 }
 
 /// The masking pass of [`plain_sanitize_mask_ranges`] over `command`'s tokens.
