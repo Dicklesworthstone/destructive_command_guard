@@ -15167,10 +15167,50 @@ fn runs_its_input_as_code(program: &str) -> bool {
 fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
     use crate::normalize::NormalizeTokenKind;
     /// Programs whose mention of a file neither runs it nor hands it on.
+    /// Copiers (`cp`, `mv`, `install`, `adb push`) are deliberately absent:
+    /// the copy could run later under a name this check does not follow.
     const READERS: &[&str] = &[
-        "git", "cat", "head", "tail", "less", "more", "wc", "grep", "rg", "diff", "ls", "stat",
-        "file", "echo", "printf", "rm", "chmod", "touch", "open", "code", "vim", "vi", "nano",
-        "gh", "jq", "yq", "sort", "uniq", "cut", "test", "[", "mkdir", "tee",
+        "git",
+        "cat",
+        "head",
+        "tail",
+        "less",
+        "more",
+        "wc",
+        "grep",
+        "rg",
+        "diff",
+        "ls",
+        "stat",
+        "file",
+        "echo",
+        "printf",
+        "rm",
+        "chmod",
+        "touch",
+        "open",
+        "code",
+        "vim",
+        "vi",
+        "nano",
+        "gh",
+        "jq",
+        "yq",
+        "sort",
+        "uniq",
+        "cut",
+        "test",
+        "[",
+        "mkdir",
+        "tee",
+        // Checksums only read the bytes (#715).
+        "sha256sum",
+        "sha1sum",
+        "sha512sum",
+        "md5sum",
+        "b2sum",
+        "cksum",
+        "shasum",
     ];
     if !command.contains('>') && !command.contains("tee") && !command.contains("of=") {
         return false;
