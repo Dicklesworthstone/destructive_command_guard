@@ -1272,14 +1272,32 @@ mod tests {
             .with_writer(move || Writer(sink.clone()))
             .finish();
         let _tracing = tracing::subscriber::set_default(subscriber);
-        let invalid = LazyCompiledRegex::new("SECRET_PATTERN[")
-            .with_rule_identity("test.private", Some("broken-rule"));
-        let scope = RegexEvaluationScope::enter();
-        assert!(invalid.find("SECRET_SUBMITTED_COMMAND").is_none());
-        let failure = scope.failure().unwrap();
-        assert_eq!(failure.operation, RegexOperation::Compile);
-        assert_eq!(failure.cause, RegexFailureCause::CompileError);
-        let text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        // tracing caches each callsite's interest globally, and with this the
+        // only registered dispatcher it takes its "just one" path: a parallel
+        // test (such as `lazy_compile_errors_also_leave_evaluation_incomplete`)
+        // that registers the failure log's callsite on its own thread caches
+        // that thread's no-subscriber "never", even after `set_default`
+        // recomputed the callsites it knew about. The event then never reaches
+        // this capture although the failure was recorded. Recompute on this
+        // thread before each attempt, and retry only while nothing at all was
+        // captured: a missing identity or a leaked secret still fails on the
+        // first capture, and a log that is never emitted fails every attempt.
+        let mut text = String::new();
+        for _ in 0..50 {
+            tracing::callsite::rebuild_interest_cache();
+            let invalid = LazyCompiledRegex::new("SECRET_PATTERN[")
+                .with_rule_identity("test.private", Some("broken-rule"));
+            let scope = RegexEvaluationScope::enter();
+            assert!(invalid.find("SECRET_SUBMITTED_COMMAND").is_none());
+            let failure = scope.failure().unwrap();
+            assert_eq!(failure.operation, RegexOperation::Compile);
+            assert_eq!(failure.cause, RegexFailureCause::CompileError);
+            text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+            if !text.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         assert!(text.contains("test.private:broken-rule"), "{text}");
         assert!(text.contains("operation: compile"), "{text}");
         assert!(!text.contains("SECRET_PATTERN"), "{text}");
