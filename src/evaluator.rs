@@ -18027,11 +18027,15 @@ fn proven_posix_pipeline_executable_view(
         // arithmetic subscripts, loaded code, or history execution. Do not
         // borrow the deny-only model's broader stepping rules for an allow
         // proof. Sibling stages are excluded: they inherit this same prefix.
+        // The value is split below at the default IFS, so the prefix must
+        // not assign IFS.
         if ranges[..pipeline_start]
             .iter()
             .any(|&(prefix_start, prefix_end)| {
                 posix_executable_assignment_parts(&view.command[prefix_start..prefix_end])
-                    .is_none_or(|(_, raw)| literal_posix_executable_value(raw).is_none())
+                    .is_none_or(|(name, raw)| {
+                        name == "IFS" || literal_posix_executable_value(raw).is_none()
+                    })
             })
         {
             continue;
@@ -18061,11 +18065,28 @@ fn proven_posix_pipeline_executable_view(
         let [value] = values.as_slice() else {
             continue;
         };
-        if !literal_posix_argument_atom(value)
+        // An unquoted value splits into fields at the default IFS, so a
+        // client invocation kept in a variable (`P="docker exec -i pg psql";
+        // $P -c "…" | cat`) reads as its words (#709); a quoted one is one
+        // word. Every field is an atom, and the first names the program.
+        let fields: Vec<&str> = if quoted {
+            vec![value.as_str()]
+        } else {
+            value
+                .split([' ', '\t', '\n'])
+                .filter(|field| !field.is_empty())
+                .collect()
+        };
+        let Some(&program) = fields.first() else {
+            continue;
+        };
+        if !fields
+            .iter()
+            .all(|field| literal_posix_argument_atom(field))
             || value.len() > MAX_POSIX_EXECUTABLE_VALUE_BYTES
-            || (!value.contains('/')
-                && (std::env::var_os(format!("BASH_FUNC_{value}%%")).is_some()
-                    || crate::heredoc::shell_name_may_be_rebound(&view.command, value)))
+            || (!program.contains('/')
+                && (std::env::var_os(format!("BASH_FUNC_{program}%%")).is_some()
+                    || crate::heredoc::shell_name_may_be_rebound(&view.command, program)))
         {
             continue;
         }

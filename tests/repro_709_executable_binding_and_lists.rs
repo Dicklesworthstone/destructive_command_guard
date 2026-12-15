@@ -46,3 +46,34 @@ fn unproven_or_destructive_executables_stay_denied_issue_709() {
         assert!(denied(cmd), "must stay denied: {cmd:?}");
     }
 }
+
+#[test]
+fn a_multi_word_client_binding_still_resolves_in_a_pipeline_issue_709() {
+    for cmd in [
+        // An unquoted value splits into the words of the client invocation.
+        r#"P="docker exec -i pg psql"; $P -c "select 1" | cat"#,
+        r#"P="docker exec -i pg psql -U postgres"; $P -c "VACUUM ANALYZE t;" | tail -1"#,
+        r#"P="/opt/x/psql -X"; $P -c "select 1" | head -5"#,
+    ] {
+        assert!(!denied(cmd), "must be allowed: {cmd:?}");
+    }
+}
+
+#[test]
+fn multi_word_bindings_in_pipelines_keep_their_rules_issue_709() {
+    for cmd in [
+        // The resolved words are judged like the literal command.
+        r#"P="git reset"; $P --hard | cat"#,
+        r#"P="git branch"; $P -D topic | cat"#,
+        // A split value that adds an inline-code flag stays a launcher.
+        r#"P="bash -c"; $P "git reset --hard" | cat"#,
+        // A prefix that assigns IFS changes how the value splits.
+        r"IFS=x; P=gitxreset; $P --hard | cat",
+        // A sibling stage's assignment is no binding.
+        r#"P="docker exec -i pg psql" | $P -c "select 1" | cat"#,
+        // Glob characters in an unquoted value may expand.
+        r#"P="docker exec -i pg ps*"; $P -c "select 1" | cat"#,
+    ] {
+        assert!(denied(cmd), "must stay denied: {cmd:?}");
+    }
+}
