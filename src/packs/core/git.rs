@@ -428,9 +428,7 @@ fn branch_rule_for_words(words: Vec<String>) -> &'static str {
         // A word that can expand may become an option (`"$X"`, `\-D`,
         // `{-D,b}`, a glob matching a file named `-D`), whatever it starts
         // with.
-        if token
-            .contains(|c: char| matches!(c, '`' | '^' | '$' | '\\' | '{' | '}' | '*' | '?' | '['))
-        {
+        if token.contains(['`', '^', '$', '\\', '{', '}', '*', '?', '[']) {
             return BRANCH_FORCE_DELETE_RULE;
         }
         let Some(flags) = token.strip_prefix('-') else {
@@ -507,7 +505,7 @@ pub(crate) fn branch_regex_fallback_rule_for_decoded_view(text: &str) -> &'stati
 /// [`BRANCH_FORCE_DELETE_RULE`] at the caller.
 pub(crate) fn branch_fallback_prefix_passes_argv_through(prefix: &str) -> bool {
     let command = prefix
-        .rsplit(|c| matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}' | '\n'))
+        .rsplit([';', '&', '|', '(', ')', '{', '}', '\n'])
         .next()
         .unwrap_or(prefix);
     command

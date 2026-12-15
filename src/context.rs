@@ -1671,11 +1671,12 @@ pub(crate) fn first_quote_bearing_parameter_expansion(command: &str) -> Option<u
     None
 }
 
-/// [`offset_is_quoted_data`], withdrawn from the first `${…}` that holds a
-/// quote on, where no quote reading can be trusted (see
-/// [`first_quote_bearing_parameter_expansion`]). Used by the gates that skip
-/// a redirect rule because its match is quoted: it can only withdraw a
-/// "quoted" verdict, never add one.
+/// [`offset_is_quoted_data`], withdrawn after a quote-bearing `${…}`.
+///
+/// From the first `${…}` that holds a quote on, no quote reading can be
+/// trusted (see [`first_quote_bearing_parameter_expansion`]). Used by the
+/// gates that skip a redirect rule because its match is quoted: it can only
+/// withdraw a "quoted" verdict, never add one.
 #[must_use]
 pub fn offset_is_reliably_quoted_data(command: &str, offset: usize) -> bool {
     offset_is_quoted_data(command, offset)

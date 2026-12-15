@@ -2794,6 +2794,10 @@ static INLINE_SHELL_ARGUMENT_AFTER_C: LazyLock<Regex> = LazyLock::new(|| {
 /// options still own their next word, and options after `-c` remain options.
 /// Unknown option syntax and launchers inside enclosing words retain the
 /// existing extraction path; this only replaces a provably owned source.
+///
+/// Production code reads [`posix_shell_inline_source_ownership`] directly
+/// since #708; this projection remains for the #599 tests.
+#[cfg(test)]
 fn posix_shell_inline_source_start(
     command: &str,
     launcher_start: usize,

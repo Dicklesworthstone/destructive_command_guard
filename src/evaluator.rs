@@ -30880,9 +30880,9 @@ fn literal_argv_words(segment: &str) -> SegmentWords {
             }
             continue;
         }
-        words
-            .argv
-            .push(crate::normalize::decode_posix_literal_word(token).map(|word| word.into_owned()));
+        words.argv.push(
+            crate::normalize::decode_posix_literal_word(token).map(std::borrow::Cow::into_owned),
+        );
     }
     words
 }
@@ -57354,6 +57354,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::literal_string_with_formatting_args)] // shell `${…}`, not a format
     fn only_assigning_expansions_can_rebind_after_a_path_executable_issue_710() {
         for command in [
             r#"/opt/x/tool zoom "$B""#,
@@ -70514,7 +70515,7 @@ mod tests {
             // A sensitive literal is still judged by what it names.
             r#"cd sub && D=/etc && mv "$D/hosts" "$D/hosts.old""#,
             // An unquoted use keeps the old proof only (a value could split).
-            r#"cd sub && D=src/app && mv $D/A.ts $D/B.ts"#,
+            r"cd sub && D=src/app && mv $D/A.ts $D/B.ts",
         ] {
             let result = evaluate_with_pack_ids_in_dialect(
                 command,

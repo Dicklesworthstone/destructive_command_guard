@@ -41,7 +41,7 @@ fn unproven_or_destructive_executables_stay_denied_issue_709() {
         // After `||`, `P` may hold either value.
         r#"P=/opt/x/psql || P=bash; $P -c "rm -rf /""#,
         // An unbound `$X` must not stop the scan before a proven destructive use.
-        r#"P=git && $X foo && $P reset --hard"#,
+        r"P=git && $X foo && $P reset --hard",
     ] {
         assert!(denied(cmd), "must stay denied: {cmd:?}");
     }

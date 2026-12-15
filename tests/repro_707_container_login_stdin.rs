@@ -56,7 +56,7 @@ fn a_quoted_variable_container_with_a_non_shell_command_issue_707() {
     }
     for cmd in [
         // Unquoted, the expansion can split into `c sh -s`.
-        r#"echo 'git reset --hard' | docker exec -i $C cat"#,
+        r"echo 'git reset --hard' | docker exec -i $C cat",
         // The slot word may be a flag, making `app` the container and `sh`
         // the command, or an option taking `app` as its value.
         r#"echo 'git reset --hard' | docker exec -i "$C" app sh"#,
