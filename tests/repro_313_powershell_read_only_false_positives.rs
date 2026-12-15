@@ -972,7 +972,9 @@ fn tri_state_guardrails_allows_escaped_quote_argument_data_and_preserves_securit
         }
     }
 
-    // Default enabled-pack policy (without guardrails opt-in) remains unchanged.
+    // Without the guardrails opt-in, its rule never fires. Since 91eeaa91 the
+    // default core.dcg pack itself denies an agent-issued approval grant, so
+    // the default verdict comes from core.dcg:human-approval instead.
     let default_out = Command::new(dcg_binary())
         .args([
             "test",
@@ -997,8 +999,9 @@ fn tri_state_guardrails_allows_escaped_quote_argument_data_and_preserves_securit
         String::from_utf8_lossy(&default_out.stderr)
     );
     assert!(
-        default_text.contains("Result: ALLOWED"),
-        "default pack policy should remain unchanged: {default_text}"
+        default_text.contains("core.dcg:human-approval")
+            && !default_text.contains("careful_company_running_windows"),
+        "default pack policy should deny the grant through core.dcg only: {default_text}"
     );
 }
 

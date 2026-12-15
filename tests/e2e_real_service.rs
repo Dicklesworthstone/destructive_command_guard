@@ -703,11 +703,21 @@ fn destructive_bash_blocks_with_protocol_specific_output() {
                 expected_deny_shape(),
             );
             assert_contains(log, "Claude deny stderr marker", &claude.stderr, "BLOCKED");
+            // The banner names the rule by pack and pattern. Since 91eeaa91 it
+            // no longer offers the agent `dcg allowlist add <rule> --user`,
+            // which was the only place the joined id appeared on stderr; the
+            // id itself stays in the JSON (`ruleId`, checked by the shape).
+            assert_contains(
+                log,
+                "Claude deny stderr pack",
+                &claude.stderr,
+                "Pack: core.git",
+            );
             assert_contains(
                 log,
                 "Claude deny stderr rule",
                 &claude.stderr,
-                "core.git:reset-hard",
+                "Pattern: reset-hard",
             );
 
             let codex_env = RealServiceEnv::new("deny-codex");

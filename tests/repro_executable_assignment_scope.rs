@@ -734,10 +734,28 @@ fn literal_subcommands_respect_the_opt_in_guardrails_pack() {
     ] {
         for dialect in DIALECTS {
             let default_result = evaluate(source, dialect);
-            assert!(
-                default_result.is_allowed(),
-                "the optional pack must stay optional: {source:?}: {default_result:?}"
-            );
+            let default_rule = default_result.pattern_info.as_ref().map(|info| {
+                (
+                    info.pack_id.as_deref().unwrap_or_default(),
+                    info.pattern_name.as_deref().unwrap_or_default(),
+                )
+            });
+            if plain.contains("allow-once") {
+                // 91eeaa91: the default core.dcg pack itself refuses an
+                // agent-issued approval grant. The optional pack's own rule
+                // must still never be the one that fires by default.
+                assert_eq!(
+                    default_rule,
+                    Some(("core.dcg", "human-approval")),
+                    "an agent grant is denied by core.dcg, not the optional pack: \
+                     {source:?}: {default_result:?}"
+                );
+            } else {
+                assert!(
+                    default_result.is_allowed(),
+                    "the optional pack must stay optional: {source:?}: {default_result:?}"
+                );
+            }
         }
         assert_plain_rule_parity(source, plain, &config);
     }
