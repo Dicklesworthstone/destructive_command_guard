@@ -368,7 +368,9 @@ Some patterns refine their rule IDs based on detected arguments:
   (example: `heredoc.javascript.fs_rmsync.catastrophic`). The receiver is a
   metavariable, so one rule covers every spelling — `fs.rm`, `fs.promises.rm`,
   `fsPromises.rm` and `require('fs').promises.rm` all report `fs_rm`.
-- For TypeScript `deno_remove`, a catastrophic path appends `.catastrophic`.
+- For TypeScript `deno_remove`, a catastrophic path appends `.catastrophic`,
+  and a `recursive: true` delete of another literal path outside a temp
+  directory appends `.non_temp`, as `fs.rmSync` does.
 - For Ruby `FileUtils`/`File`/`Dir` patterns, catastrophic paths append
   `.catastrophic`. Every operand counts, including list and `%w[...]` elements
   and parenless calls (`FileUtils.rm_rf ["/tmp/x", "/"]` is catastrophic).

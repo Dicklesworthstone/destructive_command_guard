@@ -6551,6 +6551,10 @@ fn is_recursive_delete_rule(rule_id: &str) -> bool {
             | "heredoc.typescript.fs_rmdirsync"
             | "heredoc.typescript.fs_rm"
             | "heredoc.typescript.fs_rmdir"
+            // `Deno.remove`/`removeSync` with `recursive: true` deletes a tree
+            // like `fs.rmSync`; the TypeScript arm already requires that
+            // option, so only the literal non-temp target was missing.
+            | "heredoc.typescript.deno_remove"
     )
 }
 

@@ -57424,6 +57424,10 @@ mod tests {
             "ts-node -e 'const n: number = 1; console.log(n)'",
             r#"env printf '%s' tsx -e 'require("fs").rmSync("/project", {recursive: true})'"#,
             r#"env npx other-tool tsx -e 'require("fs").rmSync("/project", {recursive: true})'"#,
+            // A recursive Deno delete under a temp directory, and a
+            // non-recursive one, keep the ordinary policy.
+            "deno run - <<'TS'\nawait Deno.remove('/tmp/scratch/x', {recursive: true});\nTS",
+            "deno run - <<'TS'\nawait Deno.remove('./notes.txt');\nTS",
         ] {
             let result = evaluate_with_pack_ids_in_dialect(
                 command,
