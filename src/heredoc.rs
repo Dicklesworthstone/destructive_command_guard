@@ -16879,10 +16879,126 @@ fn names_stdin(word: &str) -> bool {
     )
 }
 
+/// The comparison operators of `test`, `[` and `[[`, which compare integers.
+const TEST_ARITHMETIC_COMPARISONS: [&str; 6] = ["-eq", "-ne", "-lt", "-le", "-gt", "-ge"];
+
+/// Whether a `test`, `[` or `[[` stage may run what it receives; `None` when
+/// `program` is none of them.
+///
+/// A test runs nothing it is given, except through bash's arithmetic, which
+/// can run code an evaluated operand carries. A string or file test evaluates
+/// no operand that way, so
+/// `[ "$(echo a)" = x ] && gh … --body "$(cat <<'EOF' … EOF)"` gives its
+/// body to nothing that runs it (#698), where every `[` and `[[` used to count
+/// as a computed program name. These operands are evaluated:
+///
+/// - `test` and `[`: an operand of `-eq`, `-ne`, `-lt`, `-le`, `-gt`, `-ge`,
+///   `-v` or `-t`, for the subscript written in it (`-v 'a[i]'` also expands
+///   `i`). Only a computed operand can carry a heredoc's output there, or a
+///   literal subscript naming a variable that holds it.
+/// - `[[`: both sides of a comparison, as full arithmetic that also expands a
+///   variable named there (`[[ v -eq 1 ]]`), and a `-v` or `-t` operand.
+///
+/// The words come from a coarse tokenizer, so anything unclear may run: a
+/// computed word may be the operator itself (`[ "$op" "$x" ]`), an unquoted
+/// command substitution may split into an operator and its operand, and a
+/// bracket that is not closed by the stage's last word may have been split at
+/// an `&&` or `(` inside `[[ … ]]`. An unquoted parameter expansion is not
+/// counted as splitting: `test ! -e $S/m.txt && cat >> $S/m.txt <<'EOF'`
+/// guards a message file, and the body reaches the test only if `S` was
+/// assigned from it.
+fn test_command_may_run_received_text(program: &str, operands: &[String]) -> Option<bool> {
+    let (keyword, closer) = match program.rsplit('/').next().unwrap_or(program) {
+        "[[" if program == "[[" => (true, Some("]]")),
+        "[" => (false, Some("]")),
+        "test" => (false, None),
+        _ => return None,
+    };
+    let args: &[String] = match closer {
+        Some(closer) => match operands.split_last() {
+            Some((last, args)) if last == closer => args,
+            _ => return Some(true),
+        },
+        None => operands,
+    };
+    let has_operator = |operators: &[&str]| {
+        args.iter()
+            .any(|arg| operators.contains(&unquoted_word(arg)))
+    };
+    let may_carry = |arg: &String| is_computed_word(arg) || arg.contains('[');
+    if keyword {
+        let comparison_reads_a_name = has_operator(&TEST_ARITHMETIC_COMPARISONS)
+            && args.iter().any(|arg| {
+                let word = unquoted_word(arg);
+                !is_test_operator_word(word) && !is_decimal_integer(word)
+            });
+        return Some(
+            comparison_reads_a_name || (has_operator(&["-v", "-t"]) && args.iter().any(may_carry)),
+        );
+    }
+    if !args.iter().any(may_carry) {
+        return Some(false);
+    }
+    if has_operator(&TEST_ARITHMETIC_COMPARISONS)
+        || has_operator(&["-v", "-t"])
+        || args.iter().any(|arg| has_unquoted_substitution(arg))
+    {
+        return Some(true);
+    }
+    // POSIX picks the operator by argument count: `[ OP X ]`, `[ X OP Y ]`.
+    Some(match args {
+        [] | [_] => false,
+        [operator, _] | [_, operator, _] => is_computed_word(operator),
+        _ => args.iter().any(|arg| is_computed_word(arg)),
+    })
+}
+
+/// An operator or grouping word of a `test`, `[` or `[[` expression.
+fn is_test_operator_word(word: &str) -> bool {
+    matches!(
+        word,
+        "!" | "(" | ")" | "&&" | "||" | "=" | "==" | "!=" | "=~" | "<" | ">"
+    ) || word.strip_prefix('-').is_some_and(|name| {
+        (1..=2).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphabetic())
+    })
+}
+
+/// A decimal integer with an optional sign, which arithmetic reads as a
+/// number and nothing else.
+fn is_decimal_integer(word: &str) -> bool {
+    let digits = word.strip_prefix(['-', '+']).unwrap_or(word);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Whether `word` holds a command substitution (`$(…)`, `` `…` ``) outside
+/// quotes, whose output the shell splits into several fields. Coarse in the
+/// strict direction: a quote it misreads can only leave more text outside
+/// quotes, and `$((…))` counts too.
+fn has_unquoted_substitution(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let (mut single, mut double) = (false, false);
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' if !single => index += 1,
+            b'\'' if !double => single = !single,
+            b'"' if !single => double = !double,
+            b'`' if !single && !double => return true,
+            b'$' if !single && !double && bytes.get(index + 1) == Some(&b'(') => return true,
+            _ => {}
+        }
+        index += 1;
+    }
+    false
+}
+
 /// Whether a stage named `program` with operands `operands` runs the text it
 /// receives on standard input (or a substitution that reads it). A computed
 /// name (`$SHELL`, `$(…)`) may be anything, so it does.
 fn stage_runs_received_text(program: &str, operands: &[String]) -> bool {
+    if let Some(runs) = test_command_may_run_received_text(program, operands) {
+        return runs;
+    }
     let Some(name) = literal_program_name(program) else {
         return true;
     };
