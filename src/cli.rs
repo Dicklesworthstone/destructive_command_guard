@@ -3598,7 +3598,16 @@ fn evaluate_batch_line(
     // warn > log > allow. Stopping at the first evaluator-level non-allow was
     // a fail-open once `[policy]` could turn that entry into a warn/log
     // `allow` (#330): the entries after it were never evaluated.
-    let project_path = std::env::current_dir().ok();
+    // Directory-scoped grants are judged where the payload says the command
+    // runs, exactly as in single-request hook mode (#387): a reported `cwd`
+    // dcg cannot use fails closed, and the process cwd stands in only when the
+    // payload reports none. Allow-once grants use that starting directory.
+    let process_cwd = std::env::current_dir().ok();
+    let scope_base = match hook_input.cwd.as_deref().map(std::path::Path::new) {
+        Some(path) => Some(path).filter(|path| path.is_absolute() && path.is_dir()),
+        None => process_cwd.as_deref(),
+    };
+    let _allow_once_cwd = crate::evaluator::AllowOnceCwdScope::install(scope_base);
     let entries: Vec<(String, crate::normalize::ShellDialect)> =
         std::iter::once((extracted_command.command, extracted_command.dialect))
             .chain(extracted_command.additional_commands)
@@ -3625,6 +3634,8 @@ fn evaluate_batch_line(
 
     let mut decisive: Option<BatchEntryOutcome> = None;
     for (command, dialect) in entries {
+        // Each entry runs where its own `cd`s take it, as in hook mode (#387, #725).
+        let scope_dir = hook_scope_dir(scope_base, &command, dialect);
         let evaluate = |command: &str, allowlists: &crate::allowlist::LayeredAllowlist| {
             evaluate_command_with_pack_order_deadline_at_path_in_dialect(
                 command,
@@ -3635,8 +3646,8 @@ fn evaluate_batch_line(
                 allowlists,
                 heredoc_settings,
                 None,
-                project_path.as_deref(), // scope path-aware allowlist entries (#186)
-                None,                    // No deadline for batch mode
+                scope_dir.as_deref(), // scope path-aware allowlist entries (#186)
+                None,                 // No deadline for batch mode
                 dialect,
             )
         };
@@ -5232,7 +5243,7 @@ fn cli_dialect_divergence(
     compiled_overrides: &crate::config::CompiledOverrides,
     allowlists: &crate::allowlist::LayeredAllowlist,
     heredoc_settings: &crate::config::HeredocSettings,
-    project_path: Option<&std::path::Path>,
+    scope_base: Option<&std::path::Path>,
 ) -> Option<DialectDivergence> {
     // `--dialect unknown` is the same analysis as the default, so the note is
     // equally true there; any other explicit dialect is the user's own choice
@@ -5256,7 +5267,8 @@ fn cli_dialect_divergence(
         allowlists,
         heredoc_settings,
         None, // allow_once_audit
-        project_path,
+        // The Bash hook resolves the scope directory in its own dialect.
+        hook_scope_dir(scope_base, command, crate::normalize::ShellDialect::Posix).as_deref(),
         None, // deadline
         crate::normalize::ShellDialect::Posix,
     );
@@ -5264,6 +5276,50 @@ fn cli_dialect_divergence(
     (posix.decision == EvaluationDecision::Allow).then_some(DialectDivergence {
         posix_would_allow: true,
     })
+}
+
+/// The directory `paths = [...]` allowlist entries are judged against for
+/// `command`, computed as hook mode computes it (#387): the starting directory
+/// moved by any static `cd` on the line, or `None` (every scoped entry
+/// inapplicable) when the line changes directory in a way dcg cannot follow,
+/// such as a `cd` inside a nested shell or ssh payload.
+///
+/// Every CLI path that reports the decision a hook would make scopes through
+/// this, so it never shows a scoped grant applying that the hook drops (#725).
+fn hook_scope_dir(
+    base: Option<&std::path::Path>,
+    command: &str,
+    dialect: crate::normalize::ShellDialect,
+) -> Option<std::path::PathBuf> {
+    base.and_then(|base| crate::rebase_recovery::resolve_effective_cwd(base, command, dialect))
+}
+
+/// Say why path-scoped allowlist entries did not apply, when the reason is that
+/// the command's working directory is unknowable (#725). Without this, a scoped
+/// grant that silently stopped matching looks like a pattern mismatch.
+fn unknown_scope_note(
+    decision: EvaluationDecision,
+    scope_base: Option<&std::path::Path>,
+    scope_dir: Option<&std::path::Path>,
+    allowlists: &crate::allowlist::LayeredAllowlist,
+) -> Option<&'static str> {
+    let scoped_entries = allowlists.layers.iter().any(|layer| {
+        layer
+            .file
+            .entries
+            .iter()
+            .any(crate::allowlist::entry_is_path_scoped)
+    });
+    (decision != EvaluationDecision::Allow
+        && scope_base.is_some()
+        && scope_dir.is_none()
+        && scoped_entries)
+        .then_some(
+            "Note: path-scoped allowlist entries (`paths = [...]`) were not applied: dcg cannot\n\
+             \x20     tell which directory this command runs in (for example after a `cd` inside a\n\
+             \x20     nested shell or ssh payload, or a `cd` to a directory that does not exist).\n\
+             \x20     The hook does the same.",
+        )
 }
 
 /// Build the human-readable dialect-divergence note (#289 C1).
@@ -5449,6 +5505,11 @@ fn test_command(
             .map(std::path::Path::to_path_buf),
         None => std::env::current_dir().ok(),
     };
+    // That is where the command starts. Path-scoped entries are judged where
+    // it runs, moved by any static `cd`, and allow-once grants where it
+    // starts, exactly as the hook does (#387, #725).
+    let scope_dir = hook_scope_dir(project_path.as_deref(), command, dialect.into());
+    let _allow_once_cwd = crate::evaluator::AllowOnceCwdScope::install(project_path.as_deref());
     let start = Instant::now();
     let evaluate = |command: &str, allowlists: &crate::allowlist::LayeredAllowlist| {
         evaluate_command_with_pack_order_deadline_at_path_in_dialect(
@@ -5459,8 +5520,8 @@ fn test_command(
             &compiled_overrides,
             allowlists,
             &heredoc_settings,
-            None,                    // allow_once_audit
-            project_path.as_deref(), // project_path scopes path-aware allowlist entries (#186)
+            None,                 // allow_once_audit
+            scope_dir.as_deref(), // scopes path-aware allowlist entries (#186, #387)
             evaluation_deadline.as_ref(),
             dialect.into(),
         )
@@ -6025,6 +6086,15 @@ fn test_command(
     // when the all-dialect union is the only thing producing this denial.
     if !interactive_allowed {
         print_dialect_divergence_note(dialect_divergence, command);
+        if let Some(note) = unknown_scope_note(
+            result.decision,
+            project_path.as_deref(),
+            scope_dir.as_deref(),
+            &allowlists,
+        ) {
+            println!();
+            println!("{note}");
+        }
     }
 
     if verbosity.is_verbose() {
@@ -6115,8 +6185,15 @@ fn classify_command(config: &Config, command: &str, format: ClassifyFormat, no_c
         REGISTRY.build_enabled_keyword_index(&ordered_packs)
     };
 
-    // Evaluate the command
+    // Evaluate the command where it runs, and allow-once grants where it
+    // starts, as the hook does (#387, #725).
     let project_path = std::env::current_dir().ok();
+    let scope_dir = hook_scope_dir(
+        project_path.as_deref(),
+        command,
+        crate::normalize::ShellDialect::Unknown,
+    );
+    let _allow_once_cwd = crate::evaluator::AllowOnceCwdScope::install(project_path.as_deref());
     let evaluate = |command: &str, allowlists: &crate::allowlist::LayeredAllowlist| {
         evaluate_command_with_pack_order_deadline_at_path(
             command,
@@ -6126,9 +6203,9 @@ fn classify_command(config: &Config, command: &str, format: ClassifyFormat, no_c
             &compiled_overrides,
             allowlists,
             &heredoc_settings,
-            None,                    // allow_once_audit
-            project_path.as_deref(), // project_path scopes path-aware allowlist entries (#186)
-            None,                    // deadline
+            None,                 // allow_once_audit
+            scope_dir.as_deref(), // scopes path-aware allowlist entries (#186)
+            None,                 // deadline
         )
     };
     // A warn/log/ask first match must not hide a later deny (#498).
@@ -8579,6 +8656,10 @@ fn handle_explain(
     // inapplicable here, so explain reported DENY for a command the hook and
     // `dcg test` both allow.
     let project_path = std::env::current_dir().ok();
+    // Judged where the command runs, and allow-once grants where it starts,
+    // as the hook judges them (#387, #725).
+    let scope_dir = hook_scope_dir(project_path.as_deref(), command, dialect.into());
+    let _allow_once_cwd = crate::evaluator::AllowOnceCwdScope::install(project_path.as_deref());
 
     // Evaluate with timing
     collector.begin_step();
@@ -8592,7 +8673,7 @@ fn handle_explain(
             allowlists,
             &heredoc_settings,
             None, // allow_once_audit
-            project_path.as_deref(),
+            scope_dir.as_deref(),
             None, // deadline
             dialect.into(),
         )
@@ -8629,7 +8710,7 @@ fn handle_explain(
         &compiled_overrides,
         &allowlists,
         &heredoc_settings,
-        project_path.as_deref(), // matches the evaluation above
+        project_path.as_deref(), // the starting directory; resolved per dialect
     );
 
     let match_info = |pattern: &crate::evaluator::PatternMatch| MatchInfo {
@@ -9117,6 +9198,16 @@ fn run_single_corpus_test(
         }
     }
 
+    // Judged where the case's command runs, as the hook would (#387, #725).
+    // Allow-once grants stay at the starting directory; with no path (the
+    // allowlist not requested) their lookup is left as it was.
+    let scope_dir = hook_scope_dir(
+        project_path,
+        &case.command,
+        crate::normalize::ShellDialect::Unknown,
+    );
+    let _allow_once_cwd =
+        project_path.map(|path| crate::evaluator::AllowOnceCwdScope::install(Some(path)));
     // Time the evaluation
     let start = Instant::now();
     let result = evaluate_command_with_pack_order_at_path(
@@ -9127,7 +9218,7 @@ fn run_single_corpus_test(
         &compiled_overrides,
         allowlists,
         &heredoc_settings,
-        project_path,
+        scope_dir.as_deref(),
     );
     let duration_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
 

@@ -132,6 +132,81 @@ impl TestEnv {
         }
         child.wait_with_output().expect("wait for dcg")
     }
+
+    /// Run each `(command, payload cwd)` through `dcg hook --batch` from
+    /// `process_cwd` and return the decision of each line, in order.
+    fn run_batch(&self, cases: &[(String, Option<&Path>)], process_cwd: &Path) -> Vec<String> {
+        let mut payload = String::new();
+        for (command, payload_cwd) in cases {
+            let mut input = serde_json::json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": command },
+            });
+            if let Some(cwd) = payload_cwd {
+                input["cwd"] = serde_json::Value::String(cwd.to_string_lossy().to_string());
+            }
+            payload.push_str(&input.to_string());
+            payload.push('\n');
+        }
+
+        let mut child = Command::new(dcg_binary())
+            .args(["hook", "--batch"])
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", &self.xdg_config)
+            .env("DCG_SELF_HEAL_HOOK", "0")
+            .current_dir(process_cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn dcg hook --batch");
+        {
+            use std::io::Write as _;
+            let stdin = child.stdin.as_mut().expect("stdin");
+            stdin.write_all(payload.as_bytes()).expect("write batch");
+        }
+        let out = child.wait_with_output().expect("wait for dcg");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let mut lines: Vec<(u64, String)> = stdout
+            .lines()
+            .map(|line| {
+                let parsed: serde_json::Value = serde_json::from_str(line)
+                    .unwrap_or_else(|e| panic!("bad batch output ({e}): {stdout}"));
+                (
+                    parsed["index"].as_u64().unwrap_or(u64::MAX),
+                    parsed["decision"]
+                        .as_str()
+                        .unwrap_or("<missing>")
+                        .to_string(),
+                )
+            })
+            .collect();
+        lines.sort_by_key(|(index, _)| *index);
+        assert_eq!(lines.len(), cases.len(), "one result per line: {stdout}");
+        lines.into_iter().map(|(_, decision)| decision).collect()
+    }
+
+    /// Run `dcg test --dialect posix <command>` (plus `extra` arguments) from
+    /// `process_cwd`, which the CLI takes as the directory the command starts in.
+    fn run_cli_test(
+        &self,
+        command: &str,
+        process_cwd: &Path,
+        extra: &[&str],
+    ) -> std::process::Output {
+        Command::new(dcg_binary())
+            .args(["test", "--dialect", "posix"])
+            .args(extra)
+            .arg(command)
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("XDG_CONFIG_HOME", &self.xdg_config)
+            .env("DCG_SELF_HEAL_HOOK", "0")
+            .current_dir(process_cwd)
+            .output()
+            .expect("run dcg test")
+    }
 }
 
 /// Allowed ⇒ the hook publishes no decision document.
@@ -297,6 +372,108 @@ fn unresolvable_cwd_fails_closed() {
             "an undeterminable working directory must fail closed: {command}"
         );
     }
+}
+
+/// `dcg test --dialect posix` reproduces the Bash hook (#451), so it must judge a
+/// scoped grant where the hook does (#725). From the same starting directory
+/// the two agree on every scope outcome, including a `cd` the segment walk
+/// cannot follow because it sits inside an ssh payload: the hook then drops
+/// every scoped entry, and `dcg test` used to apply them at its own cwd.
+#[test]
+fn cli_test_scopes_like_the_hook() {
+    let env = TestEnv::new();
+    env.write_allowlist(Some(&env.scope_in_patterns()));
+    for (command, expected) in [
+        (PROBE.to_string(), true),
+        (format!("cd {} && {PROBE}", sh(&env.scope_in)), true),
+        (format!("cd {} && {PROBE}", sh(&env.scope_out)), false),
+        (format!("cd \"$DEST\" && {PROBE}"), false),
+        (format!("ssh example.host 'cd /srv/site' && {PROBE}"), false),
+    ] {
+        let hook = allowed(&env.run_hook(&command, Some(&env.scope_in), &env.elsewhere));
+        assert_eq!(hook, expected, "hook: {command}");
+        let cli = env.run_cli_test(&command, &env.scope_in, &["--format", "json"]);
+        assert_eq!(
+            cli.status.success(),
+            hook,
+            "dcg test --dialect posix must match the hook: {command}\n{}",
+            String::from_utf8_lossy(&cli.stdout)
+        );
+    }
+}
+
+/// `dcg hook --batch` lines are hook payloads too, and judge a scoped grant
+/// exactly as the single-request hook does: by the payload `cwd` and any static
+/// `cd`, never by the batch process's own directory, and failing closed when
+/// the reported `cwd` is unusable (#725).
+#[test]
+fn batch_hook_scopes_by_the_payload_like_the_hook() {
+    let env = TestEnv::new();
+    env.write_allowlist(Some(&env.scope_in_patterns()));
+    let missing = env.scope_in.join("missing");
+    let cases: Vec<(String, Option<&Path>)> = vec![
+        (PROBE.to_string(), Some(&env.scope_in)),
+        (PROBE.to_string(), Some(&env.scope_out)),
+        (
+            format!("cd {} && {PROBE}", sh(&env.scope_in)),
+            Some(&env.scope_out),
+        ),
+        (
+            format!("cd {} && {PROBE}", sh(&env.scope_out)),
+            Some(&env.scope_in),
+        ),
+        (
+            format!("ssh example.host 'cd /srv/site' && {PROBE}"),
+            Some(&env.scope_in),
+        ),
+        (PROBE.to_string(), Some(&missing)),
+    ];
+    for process_cwd in [&env.scope_in, &env.elsewhere] {
+        let decisions = env.run_batch(&cases, process_cwd);
+        for ((command, payload_cwd), decision) in cases.iter().zip(&decisions) {
+            let payload_cwd = payload_cwd.expect("every case reports a cwd");
+            let hook = allowed(&env.run_hook(command, Some(payload_cwd), process_cwd));
+            assert_eq!(
+                decision == "allow",
+                hook,
+                "batch must match the hook for {command} at {} (process in {}): {decision}",
+                payload_cwd.display(),
+                process_cwd.display()
+            );
+        }
+        assert_eq!(
+            decisions,
+            ["allow", "deny", "allow", "deny", "deny", "deny"],
+            "process in {}",
+            process_cwd.display()
+        );
+    }
+}
+
+/// When a scoped grant is skipped only because the directory is unknowable,
+/// `dcg test` says so instead of leaving it to look like a pattern mismatch
+/// (#725); a plain denial with no scoped entry in play gets no such note.
+#[test]
+fn cli_test_explains_a_skipped_scope() {
+    let env = TestEnv::new();
+    env.write_allowlist(Some(&env.scope_in_patterns()));
+    let unknowable = format!("ssh example.host 'cd /srv/site' && {PROBE}");
+    let out = env.run_cli_test(&unknowable, &env.scope_in, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("path-scoped allowlist entries (`paths = [...]`) were not applied"),
+        "{stdout}"
+    );
+
+    let outside = format!("cd {} && {PROBE}", sh(&env.scope_out));
+    let out = env.run_cli_test(&outside, &env.scope_in, &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{stdout}");
+    assert!(
+        !stdout.contains("were not applied"),
+        "a known directory outside the scope is an ordinary mismatch: {stdout}"
+    );
 }
 
 /// A relative glob cannot be anchored to an absolute working directory, so it
