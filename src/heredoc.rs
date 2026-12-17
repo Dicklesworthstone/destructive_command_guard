@@ -14195,15 +14195,302 @@ fn is_dcg_diagnostic_stdin_data_sink(command: &str, heredoc_start: usize) -> boo
     tokens[idx + 1..].iter().any(|arg| arg == "--stdin")
 }
 
+/// A quoted heredoc that `ssh` hands to a remote program which only stores it
+/// (#663). `ssh host 'cat > /tmp/x.sh' <<'SCRIPT'` writes the body on the
+/// remote host the way `cat > /tmp/x.sh <<'SCRIPT'` does here (#604), and the
+/// piped spelling `… | ssh host 'cat > /tmp/x.sh'` is already read as data
+/// (#534). The proof is deliberately narrow; anything it cannot show keeps the
+/// body judged as input to the remote shell:
+/// - the whole command is this one `ssh` and its heredoc: nothing before it,
+///   nothing after the terminator, and nothing else on the operator's line,
+///   so no other step can run the stored file or capture what ssh prints;
+/// - a quoted delimiter, and `ssh`, `/bin/ssh` or `/usr/bin/ssh` as the
+///   program (no wrapper, assignment, descriptor number, separator, escape or
+///   continuation), with every word separated by whitespace so each token is
+///   exactly one shell word;
+/// - only modeled ssh options, none that changes what receives standard input,
+///   runs a local command or reads other configuration (`-s`, `-n`, `-f`,
+///   `-N`, `-G`, `-V`, `-O`, `-Q`, `-W`, `-F`, `-P`, `-t`, and `-o` with
+///   `LocalCommand`, `PermitLocalCommand`, `RemoteCommand`, `SessionType`,
+///   `StdinNull`, `ForkAfterAuthentication`, `Include`, `Match` or a key that
+///   is not plain letters);
+/// - a remote command of plain literal words that is one `cat` or `tee`
+///   (bare, or under `/bin` or `/usr/bin`), with no operator except an output
+///   redirect;
+/// - written files only where nothing runs them on its own: `/dev/null`,
+///   under `/tmp` or `/var/tmp`, or one plain name in the remote working
+///   directory, never a dot-file, a `.`/`..`/empty path component, or a
+///   character a remote shell could expand (zsh's `=cmd`, for one);
+/// - ssh's own output provably contained, since a remote `tee`, or a `cat`
+///   without a redirect, sends the body back.
+///
+/// What dcg cannot see stays out of scope, as for the piped spelling: a
+/// `LocalCommand` in the user's ssh configuration, a server `ForceCommand`,
+/// or a remote `PATH` that resolves `cat` elsewhere.
+fn is_ssh_remote_stdin_data_sink(command: &str, heredoc_start: usize) -> bool {
+    /// `-o` keys that change what receives standard input, run a local
+    /// command that inherits it, or pull in other configuration.
+    const UNSAFE_OPTION_KEYS: &[&str] = &[
+        "localcommand",
+        "permitlocalcommand",
+        "remotecommand",
+        "sessiontype",
+        "stdinnull",
+        "forkafterauthentication",
+        "include",
+        "match",
+    ];
+    if heredoc_start == 0 || command.len() > MAX_SUBSTITUTION_SOURCE_BYTES {
+        return false;
+    }
+    let (Some(prefix), Some(operator)) =
+        (command.get(..heredoc_start), command.get(heredoc_start..))
+    else {
+        return false;
+    };
+    if !operator.starts_with("<<") || operator.starts_with("<<<") {
+        return false;
+    }
+    // One statement, on one line, with no separator, substitution, escape or
+    // continuation that could make another word the program.
+    let header = prefix.trim();
+    if header.is_empty()
+        || header.ends_with(|c: char| c.is_ascii_digit())
+        || header.bytes().any(|byte| {
+            matches!(
+                byte,
+                b'\n' | b'\r' | b'|' | b';' | b'&' | b'(' | b')' | b'`' | b'\\' | b'$' | b'#'
+            )
+        })
+    {
+        return false;
+    }
+    if !header.contains("ssh") {
+        return false;
+    }
+    let mut tokens = tokenize_backwards(header);
+    tokens.reverse();
+    // The tokenizer splits `-T'F'` into `-T` and `'F'`, one word to the
+    // shell. Require whitespace between tokens and nothing left over.
+    let mut rest = header;
+    for token in &tokens {
+        let Some(after) = rest.trim_start().strip_prefix(token.as_str()) else {
+            return false;
+        };
+        if !(after.is_empty() || after.starts_with(|c: char| c.is_ascii_whitespace())) {
+            return false;
+        }
+        rest = after;
+    }
+    if !rest.trim().is_empty() {
+        return false;
+    }
+    let Some((program, args)) = tokens.split_first() else {
+        return false;
+    };
+    if program != "ssh" && !is_trusted_os_data_sink_path(program, "ssh") {
+        return false;
+    }
+    let literal = crate::normalize::decode_posix_literal_word;
+
+    // Options, then the destination.
+    let mut index = 0usize;
+    let mut options_ended = false;
+    loop {
+        let Some(word) = args.get(index).map(String::as_str).and_then(literal) else {
+            return false;
+        };
+        if !options_ended && word == "--" {
+            options_ended = true;
+            index += 1;
+            continue;
+        }
+        if options_ended || word.len() < 2 || !word.starts_with('-') {
+            break;
+        }
+        let separate = match classify_ssh_option(&word) {
+            SshOptionShape::FlagsOnly | SshOptionShape::ValueAttached => false,
+            SshOptionShape::TakesSeparateValue => true,
+            SshOptionShape::Unknown => return false,
+        };
+        for (offset, letter) in word.bytes().enumerate().skip(1) {
+            if matches!(
+                letter,
+                b's' | b'n' | b'f' | b'N' | b'G' | b'V' | b'O' | b'Q' | b'W' | b'F' | b'P' | b't'
+            ) {
+                return false;
+            }
+            if SSH_VALUE_OPTIONS.contains(&letter) {
+                if letter == b'o' {
+                    let value = if separate {
+                        args.get(index + 1).map(String::as_str).and_then(literal)
+                    } else {
+                        word.get(offset + 1..).map(Cow::Borrowed)
+                    };
+                    let Some(value) = value else {
+                        return false;
+                    };
+                    // OpenSSH skips leading separators and strips quotes
+                    // around the key; accept only a key of plain letters.
+                    let key = value.split(['=', ' ', '\t']).next().unwrap_or_default();
+                    if key.is_empty()
+                        || !key.bytes().all(|byte| byte.is_ascii_alphabetic())
+                        || UNSAFE_OPTION_KEYS.contains(&key.to_ascii_lowercase().as_str())
+                    {
+                        return false;
+                    }
+                }
+                break;
+            }
+        }
+        index += if separate { 2 } else { 1 };
+    }
+
+    // ssh joins the words after the destination with spaces, and the remote
+    // shell reads the result. Accept plain words only: no quoting, expansion,
+    // globbing or operator except an output redirect.
+    let mut remote_words = Vec::new();
+    for word in args.get(index + 1..).unwrap_or_default() {
+        let Some(word) = literal(word.as_str()) else {
+            return false;
+        };
+        remote_words.push(word);
+    }
+    if remote_words.first().is_some_and(|word| &**word == "--") {
+        remote_words.remove(0);
+    }
+    let remote = remote_words.join(" ");
+    if !remote.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b' ' | b'/' | b'.' | b'_' | b'-' | b'+' | b'=' | b':' | b',' | b'@' | b'%' | b'>'
+            )
+    }) {
+        return false;
+    }
+    let mut words = remote.split_ascii_whitespace();
+    // A path elsewhere may hold any program under that name.
+    let sink = match words.next() {
+        Some("cat" | "/bin/cat" | "/usr/bin/cat") => "cat",
+        Some("tee" | "/bin/tee" | "/usr/bin/tee") => "tee",
+        _ => return false,
+    };
+    let mut written: Vec<&str> = Vec::new();
+    let mut redirect_pending = false;
+    for word in words {
+        if redirect_pending {
+            if word.contains('>') {
+                return false;
+            }
+            written.push(word);
+            redirect_pending = false;
+            continue;
+        }
+        if let Some(rest) = word.strip_prefix(">>").or_else(|| word.strip_prefix('>')) {
+            if rest.contains('>') {
+                return false;
+            }
+            if rest.is_empty() {
+                redirect_pending = true;
+            } else {
+                written.push(rest);
+            }
+            continue;
+        }
+        if word.contains('>') {
+            return false;
+        }
+        match sink {
+            "cat" if word == "-" => {}
+            "tee"
+                if matches!(
+                    word,
+                    "-a" | "--append" | "-i" | "--ignore-interrupts" | "-p"
+                ) => {}
+            "tee" if !word.starts_with('-') => written.push(word),
+            _ => return false,
+        }
+    }
+    let inert_target = |target: &str| {
+        if target == "/dev/null" {
+            return true;
+        }
+        let plain = |component: &str| {
+            !component.is_empty()
+                && !component.starts_with('.')
+                && component.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'.' | b'_' | b'-' | b'+' | b',' | b'@' | b'%' | b':')
+                })
+        };
+        if let Some(rest) = target
+            .strip_prefix("/tmp/")
+            .or_else(|| target.strip_prefix("/var/tmp/"))
+        {
+            return rest.split('/').all(plain);
+        }
+        let name = target.strip_prefix("./").unwrap_or(target);
+        !target.starts_with('/') && !name.contains('/') && plain(name)
+    };
+    if redirect_pending || !written.iter().all(|target| inert_target(target)) {
+        return false;
+    }
+
+    // The operator's line holds only the delimiter, and only the terminator
+    // follows the body.
+    let Some(heredocs) = active_heredocs(command) else {
+        return false;
+    };
+    let Some(heredoc) = heredocs
+        .iter()
+        .find(|heredoc| heredoc.operator_start == heredoc_start)
+    else {
+        return false;
+    };
+    let ActiveHeredocBody::Heredoc {
+        body_start,
+        body_end,
+        delimiter_quoted: true,
+    } = heredoc.body
+    else {
+        return false;
+    };
+    if heredocs.len() != 1 || heredoc.receiver_output != Some(HeredocOutput::Contained) {
+        return false;
+    }
+    let (Some(operator_line), Some(after_body)) = (
+        command
+            .get(heredoc_start..body_start)
+            .and_then(|text| text.lines().next()),
+        command.get(body_end..),
+    ) else {
+        return false;
+    };
+    let delimiter = operator_line
+        .trim_start_matches('<')
+        .trim_start_matches('-')
+        .trim();
+    let bare = delimiter.trim_matches(['\'', '"']);
+    !bare.is_empty()
+        && delimiter.len() == bare.len() + 2
+        && bare
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        && after_body.trim() == bare
+}
+
 /// Check whether the heredoc/here-string at `heredoc_start` feeds a command
 /// with a documented structured-stdin DATA contract (`git commit -F -` and
-/// friends, `gh … --body-file -`, `spx session handoff`, `dcg test|explain|classify --stdin`).
+/// friends, `gh … --body-file -`, `spx session handoff`, `dcg test|explain|classify --stdin`),
+/// or a remote `cat`/`tee` that only stores it (`ssh host 'cat > f'`, #663).
 /// Such bodies are consumed as data, never executed as shell (#277, #393, #665).
 pub(crate) fn is_structured_stdin_data_sink(command: &str, heredoc_start: usize) -> bool {
     is_git_stdin_data_sink(command, heredoc_start)
         || is_gh_stdin_data_sink(command, heredoc_start)
         || is_spx_session_handoff_stdin_data_sink(command, heredoc_start)
         || is_dcg_diagnostic_stdin_data_sink(command, heredoc_start)
+        || is_ssh_remote_stdin_data_sink(command, heredoc_start)
 }
 
 /// Mask heredoc content when the target command doesn't execute it.
@@ -27647,6 +27934,113 @@ EOF";
             assert!(
                 !is_gh_stdin_data_sink(&command, heredoc_start),
                 "must NOT be treated as a gh stdin data sink: {command:?}"
+            );
+        }
+    }
+
+    /// #663: what `is_ssh_remote_stdin_data_sink` accepts, and the edges it
+    /// refuses. A refusal keeps the body judged as remote shell input.
+    #[test]
+    fn ssh_remote_cat_and_tee_are_stdin_data_sinks_663() {
+        let body = "trap 'rm -rf \"$S\"' EXIT";
+        let sink = |command: &str| {
+            let heredoc_start = command.find("<<").expect("operator");
+            is_ssh_remote_stdin_data_sink(command, heredoc_start)
+        };
+        for command in [
+            format!("ssh host 'cat > /tmp/x.sh' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat >/tmp/x.sh' <<'EOF'\n{body}\nEOF"),
+            format!("/usr/bin/ssh -T host -- cat - '>>' notes.md <<'EOF'\n{body}\nEOF"),
+            format!(
+                "ssh -p 22 -oBatchMode=yes host 'tee -a /tmp/x >/dev/null' <<'EOF'\n{body}\nEOF"
+            ),
+            format!("ssh host \"tee /tmp/x\" <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat > ./x.sh' <<-'EOF'\n\t{body}\n\tEOF"),
+            format!("/bin/ssh host '/usr/bin/cat > /var/tmp/x/y.sh' << 'EOF'\n{body}\nEOF\n"),
+        ] {
+            assert!(sink(&command), "must be a remote data sink: {command:?}");
+            let masked = mask_non_executing_heredocs(&command);
+            assert!(
+                !masked.contains("trap"),
+                "the stored body must be masked: {command:?} -> {masked:?}"
+            );
+        }
+        for command in [
+            // Unquoted delimiter, here-string, a numbered descriptor.
+            format!("ssh host 'cat > /tmp/x.sh' <<EOF\n{body}\nEOF"),
+            "ssh host 'cat > /tmp/x.sh' <<< 'trap x EXIT'".to_string(),
+            format!("ssh host 'cat > /tmp/x.sh' 3<<'EOF'\n{body}\nEOF"),
+            // Options that move stdin or run a local command.
+            format!("ssh -n host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh -tts host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh -W h:22 host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh -oRemoteCommand=sh host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh -o 'LocalCommand sh' host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!(
+                "ssh -o =PermitLocalCommand=yes -o =LocalCommand=sh host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"
+            ),
+            format!("ssh -o '\"LocalCommand\" sh' host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh -o 'Include cfg' host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh -F cfg host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh -t host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh --unknown host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            // One shell word the tokenizer splits: ssh reads `-TF tee`, a
+            // config file and then `/tmp/x` as the host, with no command.
+            format!("ssh -T'F' tee /tmp/x <<'EOF'\n{body}\nEOF"),
+            // A wrapper, an assignment, a computed word, a program elsewhere.
+            format!("sudo ssh host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("X=1 ssh host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("./ssh host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host '/tmp/cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host './tee /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh \"$H\" 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host \"cat > $F\" <<'EOF'\n{body}\nEOF"),
+            // No remote command, a shell, an interpreter, a compound command.
+            format!("ssh host <<'EOF'\n{body}\nEOF"),
+            format!("ssh host bash <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'python3 - > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat > /tmp/x; sh /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat /tmp/y > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'tee -' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat 2>/tmp/e' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat >' <<'EOF'\n{body}\nEOF"),
+            // Startup and scheduler files.
+            format!("ssh host 'cat >> ~/.bashrc' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'tee .config/autostart/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat > /etc/profile.d/x.sh' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat > ../x.sh' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat >> //etc/profile' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat > /./etc/cron.d/x' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat > /private/etc/zshrc' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'cat > /var/spool/cron/crontabs/root' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'tee bin/ls' <<'EOF'\n{body}\nEOF"),
+            format!("ssh host 'tee /tmp//x' <<'EOF'\n{body}\nEOF"),
+            // zsh expands `=sh` to the path of `sh`.
+            format!("ssh host 'tee =sh' <<'EOF'\n{body}\nEOF"),
+            // Another word may be the program: a separator, a substitution,
+            // an escaped newline or a carriage return before `ssh`.
+            format!("bash -s \\; ssh host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("sh -s $(true) ssh host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("bash -s \\\nssh host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            format!("bash -s \rssh host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF"),
+            // Words after the operator, or anything after the terminator.
+            format!("ssh host 'cat > /tmp/x' <<'EOF' extra\n{body}\nEOF"),
+            format!("ssh host 'cat > /tmp/x' <<'EOF'\n{body}\nEOF\necho done"),
+            // ssh's output leaves the terminal.
+            format!("ssh host 'tee /tmp/x' <<'EOF' | sh\n{body}\nEOF"),
+            format!("out=$(ssh host 'tee /tmp/notes.md' <<'EOF'\n{body}\nEOF\n)"),
+            // A local redirect on the ssh line files the returned body here.
+            format!("ssh host 'tee /tmp/x' > out.sh <<'EOF'\n{body}\nEOF\nbash out.sh"),
+            format!("ssh host 'tee /tmp/x' > /dev/null <<'EOF'\n{body}\nEOF"),
+            // A later or earlier step, however it spells the file.
+            format!("ssh host 'cat > /tmp/x.sh' <<'EOF'\n{body}\nEOF\nssh host sh /tmp/x.sh"),
+            format!("ssh host 'cat > /tmp/x.md' <<'EOF'\n{body}\nEOF\nssh host 'sh /tmp/x.m\"\"d'"),
+            format!("sh x.sh; ssh host 'cat > x.sh' <<'EOF'\n{body}\nEOF"),
+            format!("cd /w && ssh host 'cat > ./x.sh' <<'EOF'\n{body}\nEOF"),
+        ] {
+            assert!(
+                !sink(&command),
+                "must NOT be a remote data sink: {command:?}"
             );
         }
     }

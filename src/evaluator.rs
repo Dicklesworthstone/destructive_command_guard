@@ -54115,6 +54115,88 @@ mod tests {
         }
     }
 
+    /// #663: a quoted body that `ssh` hands to a remote `cat`/`tee` writing a
+    /// file is data, as the same body written locally is (#604). A body the
+    /// remote side runs, or may run later, is still judged as shell.
+    #[test]
+    fn ssh_remote_cat_heredoc_bodies_are_data_663() {
+        let body = "#!/usr/bin/env bash\nS=$(mktemp -d)\ntrap 'rm -rf \"$S\"' EXIT\necho ok";
+        let rm = "rm -rf /home/example/project";
+        for command in [
+            format!("ssh host 'cat > /tmp/x.sh' <<'SCRIPT'\n{body}\nSCRIPT"),
+            "ssh host 'cat > /tmp/x.sh' <<'SCRIPT'\ntrap 'rm -rf \"$S\"' EXIT\nSCRIPT".to_string(),
+            format!("ssh host 'cat >> /tmp/x.sh' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!(
+                "ssh -p 2222 -i key host 'tee /tmp/x.sh >/dev/null' <<\"SCRIPT\"\n{rm}\nSCRIPT"
+            ),
+            format!("ssh -o BatchMode=yes host cat '>' /tmp/x.sh <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!("ssh host 'cat > notes.md' <<'SCRIPT'\n{rm}\nSCRIPT\n"),
+        ] {
+            let result = evaluate_with_pack_ids_in_dialect(
+                &command,
+                &["core.git", "core.filesystem"],
+                ShellDialect::Posix,
+            );
+            assert!(
+                result.is_allowed(),
+                "{command:?} must be allowed: {:?}",
+                result.pattern_info
+            );
+        }
+        for command in [
+            // The remote side runs the body now.
+            format!("ssh host 'bash -s' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!("ssh host <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!("ssh host sh <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!("ssh host 'cat > /tmp/x.sh && bash /tmp/x.sh' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!("ssh host 'cat | sh' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!("ssh -s host 'cat > /tmp/x' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!("ssh -o RemoteCommand=sh host 'cat > /tmp/x' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            // A later step runs, or may run, the written file.
+            format!(
+                "ssh host 'cat > /tmp/x.sh' <<'SCRIPT'\n{rm}\nSCRIPT\nssh host 'bash /tmp/x.sh'"
+            ),
+            format!(
+                "ssh host 'cat > /tmp/x.sh' <<'SCRIPT' && ssh host bash /tmp/x.sh\n{rm}\nSCRIPT"
+            ),
+            format!(
+                "ssh host 'cat > /tmp/x.md' <<'SCRIPT'\n{rm}\nSCRIPT\nssh host sh /tmp/x.m\"\"d"
+            ),
+            format!("ssh host 'cat > /tmp/x.sh' <<'SCRIPT'\n{rm}\nSCRIPT\necho done"),
+            // ssh runs a local command, reads another configuration, or is
+            // not the program.
+            format!(
+                "ssh -o =PermitLocalCommand=yes -o =LocalCommand=sh host 'cat > /tmp/x' <<'SCRIPT'\n{rm}\nSCRIPT"
+            ),
+            format!("ssh -T'F' tee /tmp/x <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!("bash -s \\; ssh host 'cat > /tmp/x' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            // A remote program that may not be cat.
+            format!("ssh host '/tmp/cat > /tmp/x' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            // The body comes back to this shell.
+            format!("ssh host 'tee /tmp/x.sh' <<'SCRIPT' | bash\n{rm}\nSCRIPT"),
+            format!("ssh host cat <<'SCRIPT' | sh\n{rm}\nSCRIPT"),
+            // Files a login or a scheduler runs.
+            format!("ssh host 'cat >> ~/.bashrc' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!("ssh host 'cat > .profile' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!("ssh host 'cat > /etc/cron.d/x' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            format!("ssh host 'cat >> //etc/profile' <<'SCRIPT'\n{rm}\nSCRIPT"),
+            // The local shell expands an unquoted body before ssh reads it.
+            "ssh host 'cat > /tmp/x.sh' <<SCRIPT\n$(rm -rf /home/example/project)\nSCRIPT"
+                .to_string(),
+        ] {
+            let result = evaluate_with_pack_ids_in_dialect(
+                &command,
+                &["core.git", "core.filesystem"],
+                ShellDialect::Posix,
+            );
+            assert!(
+                result.is_denied(),
+                "{command:?} must stay denied: {:?}",
+                result.pattern_info
+            );
+        }
+    }
+
     /// #601 end to end: Python call text in a comment, or in a string the body
     /// cannot run, is not a call. Strings handed to dynamic execution, real
     /// calls, and destructive literals are judged as before.
