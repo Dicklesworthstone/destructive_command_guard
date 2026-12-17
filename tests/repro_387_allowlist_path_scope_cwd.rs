@@ -377,8 +377,10 @@ fn unresolvable_cwd_fails_closed() {
 /// `dcg test --dialect posix` reproduces the Bash hook (#451), so it must judge a
 /// scoped grant where the hook does (#725). From the same starting directory
 /// the two agree on every scope outcome, including a `cd` the segment walk
-/// cannot follow because it sits inside an ssh payload: the hook then drops
-/// every scoped entry, and `dcg test` used to apply them at its own cwd.
+/// cannot follow because it sits inside a nested shell payload: the hook then
+/// drops every scoped entry, and `dcg test` used to apply them at its own cwd.
+/// A `cd` in an ssh remote command runs on the remote host and leaves the
+/// local start alone (#726).
 #[test]
 fn cli_test_scopes_like_the_hook() {
     let env = TestEnv::new();
@@ -388,7 +390,8 @@ fn cli_test_scopes_like_the_hook() {
         (format!("cd {} && {PROBE}", sh(&env.scope_in)), true),
         (format!("cd {} && {PROBE}", sh(&env.scope_out)), false),
         (format!("cd \"$DEST\" && {PROBE}"), false),
-        (format!("ssh example.host 'cd /srv/site' && {PROBE}"), false),
+        (format!("bash -c 'cd /srv/site' && {PROBE}"), false),
+        (format!("ssh example.host 'cd /srv/site' && {PROBE}"), true),
     ] {
         let hook = allowed(&env.run_hook(&command, Some(&env.scope_in), &env.elsewhere));
         assert_eq!(hook, expected, "hook: {command}");
@@ -423,7 +426,7 @@ fn batch_hook_scopes_by_the_payload_like_the_hook() {
             Some(&env.scope_in),
         ),
         (
-            format!("ssh example.host 'cd /srv/site' && {PROBE}"),
+            format!("bash -c 'cd /srv/site' && {PROBE}"),
             Some(&env.scope_in),
         ),
         (PROBE.to_string(), Some(&missing)),
@@ -457,7 +460,7 @@ fn batch_hook_scopes_by_the_payload_like_the_hook() {
 fn cli_test_explains_a_skipped_scope() {
     let env = TestEnv::new();
     env.write_allowlist(Some(&env.scope_in_patterns()));
-    let unknowable = format!("ssh example.host 'cd /srv/site' && {PROBE}");
+    let unknowable = format!("bash -c 'cd /srv/site' && {PROBE}");
     let out = env.run_cli_test(&unknowable, &env.scope_in, &[]);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(!out.status.success(), "{stdout}");
@@ -540,4 +543,63 @@ fn scope_pattern_with_symlinked_prefix_still_matches() {
         allowed(&out),
         "a pattern whose literal prefix is a symlink must still name its target"
     );
+}
+
+/// #726: a `cd` in an ssh remote command runs on the remote host, so a grant
+/// for that whole command, scoped to the checkout it is run from, applies
+/// there and nowhere else. A local `cd` before it still moves the start, and
+/// a `cd` the local side can run (an ssh option value, a command
+/// substitution) still drops the grant.
+#[test]
+fn ssh_remote_cd_keeps_the_local_scope_726() {
+    let env = TestEnv::new();
+    let scope = env.scope_in.to_string_lossy().to_string();
+    fs::write(
+        env.xdg_config.join("dcg").join("allowlist.toml"),
+        format!(
+            "[[allow]]\npattern = \"example\\\\.host 'cd /srv/site && git reset --hard'\"\n\
+             risk_acknowledged = true\nreason = \"repro 726\"\nadded_by = \"test\"\n\
+             added_at = \"2026-01-01T00:00:00Z\"\npaths = ['{scope}', '{scope}/**']\n"
+        ),
+    )
+    .expect("write allowlist");
+    let remote = "ssh example.host 'cd /srv/site && git reset --hard'";
+    for (command, payload_cwd, expected) in [
+        (remote.to_string(), &env.scope_in, true),
+        (remote.to_string(), &env.scope_out, false),
+        (
+            format!("ssh -p 2222 -o BatchMode=yes {}", &remote[4..]),
+            &env.scope_in,
+            true,
+        ),
+        (
+            format!("cd {} && {remote}", sh(&env.scope_in)),
+            &env.scope_out,
+            true,
+        ),
+        (
+            format!("cd {} && {remote}", sh(&env.scope_out)),
+            &env.scope_in,
+            false,
+        ),
+        (
+            format!("ssh -o ProxyCommand='cd / && nc %h %p' {}", &remote[4..]),
+            &env.scope_in,
+            false,
+        ),
+        (
+            format!("echo \"$(cd /)\" && {remote}"),
+            &env.scope_in,
+            false,
+        ),
+    ] {
+        let out = env.run_hook(&command, Some(payload_cwd), &env.elsewhere);
+        assert_eq!(
+            allowed(&out),
+            expected,
+            "{command} from {}: {}",
+            payload_cwd.display(),
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }

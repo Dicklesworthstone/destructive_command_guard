@@ -469,6 +469,8 @@ fn resolve_effective_cwd_with_home(
 
     let mut cwd = base.to_path_buf();
     let mut consumed = 0usize;
+    // Mentions inside an ssh remote command, which runs on another host.
+    let mut remote = 0usize;
     let mut saw_command = false;
 
     for &(start, end) in &segments {
@@ -494,14 +496,18 @@ fn resolve_effective_cwd_with_home(
             }
             // `popd` depends on a directory stack dcg does not track.
             "popd" => return None,
-            _ => saw_command = true,
+            _ => {
+                saw_command = true;
+                remote += ssh_remote_directory_changes(&command[start..end], &words, index);
+            }
         }
     }
 
-    // Every mention has to be one of the changes just applied. A leftover is a
-    // `cd` the walk could not see — inside `bash -c '…'`, an `eval`, an
-    // argument — and the directory it reaches is unknowable.
-    if consumed != mentions {
+    // Every mention has to be one of the changes just applied, or sit in an
+    // ssh remote command. A leftover is a `cd` the walk could not see — inside
+    // `bash -c '…'`, an `eval`, an argument — and the directory it reaches is
+    // unknowable.
+    if consumed + remote != mentions {
         return None;
     }
 
@@ -739,6 +745,68 @@ fn leading_word(words: &[ShellWord]) -> Leading {
         return Leading::Executable(index);
     }
     Leading::Empty
+}
+
+/// How many directory-change words of one segment belong to the remote
+/// command of a plain `ssh` call (#726): that command runs on another host
+/// and cannot move the local working directory.
+///
+/// Zero unless the segment's executable is `ssh`, every word of the segment
+/// is literal, and no word before the remote command names a directory
+/// change. A literal segment is one in which the local shell expands nothing,
+/// so no command substitution in the payload runs here first; and an option
+/// value can run locally (`-o ProxyCommand=…`, `-o LocalCommand=…`). The
+/// segment's own raw tally is returned, so it matches what
+/// [`count_directory_change_words`] counted for the line.
+fn ssh_remote_directory_changes(segment: &str, words: &[ShellWord], index: usize) -> usize {
+    let is_ssh = words[index].text.rsplit('/').next() == Some("ssh");
+    if !is_ssh || words.iter().any(|word| word.dynamic) {
+        return 0;
+    }
+    let Some(remote) = ssh_remote_command_start(&words[index + 1..]) else {
+        return 0;
+    };
+    let local = &words[..=index + remote];
+    if local
+        .iter()
+        .any(|word| count_directory_change_words(&word.text, POSIX_DIRECTORY_CHANGE_WORDS) > 0)
+    {
+        return 0;
+    }
+    count_directory_change_words(segment, POSIX_DIRECTORY_CHANGE_WORDS)
+}
+
+/// The index in `args` (the words after `ssh`) where the remote command
+/// starts: past OpenSSH's options and the destination. `None` when there is
+/// no remote command or an option is not one OpenSSH documents.
+fn ssh_remote_command_start(args: &[ShellWord]) -> Option<usize> {
+    // Options that take a value, attached or as the next word.
+    const VALUE: &[u8] = b"BbcDEeFIiJLlmOoPpQRSWw";
+    const FLAG: &[u8] = b"46AaCfGgKkMNnqsTtVvXxYy";
+    let mut at = 0usize;
+    while let Some(word) = args.get(at) {
+        if word.text == "--" {
+            at += 1;
+            break;
+        }
+        let Some(letters) = word.text.strip_prefix('-').filter(|rest| !rest.is_empty()) else {
+            break;
+        };
+        let mut takes_next = false;
+        for (offset, letter) in letters.bytes().enumerate() {
+            if VALUE.contains(&letter) {
+                takes_next = offset + 1 == letters.len();
+                break;
+            }
+            if !FLAG.contains(&letter) {
+                return None;
+            }
+        }
+        at += 1 + usize::from(takes_next);
+    }
+    args.get(at)?;
+    let remote = at + 1;
+    (remote < args.len()).then_some(remote)
 }
 
 fn is_assignment_word(word: &str) -> bool {
@@ -1285,6 +1353,68 @@ mod tests {
             effective(&tree, &base, "(rm -rf build)"),
             Some(base.clone())
         );
+    }
+
+    /// #726: a `cd` in an ssh remote command runs on the remote host, so the
+    /// command still starts where the walk says. A `cd` the local shell or
+    /// ssh itself can run (`$(…)`, `-o ProxyCommand=…`) still fails closed.
+    #[test]
+    fn effective_cwd_ignores_a_cd_in_an_ssh_remote_command_726() {
+        let tree = Tree::new("eff-ssh");
+        let base = tree.path("other");
+        let repo = tree.path("repo");
+        for command in [
+            "ssh example.host 'cd /srv/site/html && rm -r -- assets index.html && ls -la'",
+            "ssh -p 2222 -o BatchMode=yes -i key example.host 'cd /srv && rm -rf build'",
+            "ssh -tt example.host -- 'cd /srv && make'",
+            "ssh -- example.host 'cd /srv && make'",
+            "ssh -oBatchMode=yes example.host cd /srv '&&' make",
+            "/usr/bin/ssh example.host 'cd /srv; popd; pushd /x'",
+            "ssh example.host 'cd /srv && rm -rf build' && rm -rf build",
+            "sudo ssh example.host 'cd /srv && rm -rf build'",
+        ] {
+            assert_eq!(
+                effective(&tree, &base, command),
+                Some(base.clone()),
+                "{command}"
+            );
+        }
+        // A local `cd` before the ssh call still moves the start, and only
+        // the remote one is set aside.
+        assert_eq!(
+            effective(
+                &tree,
+                &base,
+                &format!(
+                    "cd {} && ssh example.host 'cd /srv && rm -rf build'",
+                    sh(&repo)
+                )
+            ),
+            Some(repo.clone())
+        );
+        for command in [
+            // An option value that runs locally.
+            "ssh -o ProxyCommand='cd / && nc %h %p' example.host 'rm -rf build'",
+            "ssh -o 'LocalCommand=cd /tmp' example.host 'cd /srv'",
+            // The local shell expands the payload first.
+            "ssh example.host \"cd $DIR && rm -rf build\"",
+            "ssh example.host \"$(cd / && rm -rf build)\"",
+            "ssh example.host `cd / && rm -rf build`",
+            // A local `cd` the walk cannot see, beside an ssh call.
+            "bash -c 'cd /tmp && rm -rf .' && ssh example.host 'ls'",
+            "ssh example.host 'ls' && cd /tmp && rm -rf .",
+            // An option OpenSSH does not document, no remote command, or
+            // not ssh at all.
+            "ssh -Z example.host 'cd /srv'",
+            "ssh cd",
+            "sshpass -p x ssh example.host 'cd /srv'",
+            "xssh example.host 'cd /srv'",
+            // A pipe or a group still fails closed, as for any `cd`.
+            "ssh example.host 'cd /srv' | sh",
+            "(ssh example.host 'cd /srv')",
+        ] {
+            assert_eq!(effective(&tree, &base, command), None, "{command}");
+        }
     }
 
     #[test]
