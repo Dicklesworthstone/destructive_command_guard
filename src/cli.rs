@@ -23212,8 +23212,8 @@ fn handle_allow_once_command(
     }
 
     confirm_grant(&mut review, entry.force_allow_config)?;
-    let allow_once_path = AllowOnceStore::default_path(Some(selected_cwd));
-    let allow_once_store = AllowOnceStore::new(allow_once_path.clone());
+    let allow_once_store = AllowOnceStore::with_default_paths(Some(selected_cwd));
+    let allow_once_path = allow_once_store.path().to_path_buf();
     // Spend the reviewed request before publishing. If publication fails,
     // the operator can review a fresh code without risking a second grant.
     pending_store.claim_reviewed(selected)?;
@@ -23248,7 +23248,7 @@ fn handle_allow_once_list(
     let cwd = std::env::current_dir().unwrap_or_default();
 
     let pending_store = PendingExceptionStore::new(PendingExceptionStore::default_path(Some(&cwd)));
-    let allow_once_store = AllowOnceStore::new(AllowOnceStore::default_path(Some(&cwd)));
+    let allow_once_store = AllowOnceStore::with_default_paths(Some(&cwd));
 
     let (pending, pending_maintenance) = pending_store.load_active(now)?;
     let (allow_once, allow_once_maintenance) = allow_once_store.load_active(now)?;
@@ -23394,7 +23394,7 @@ fn handle_allow_once_clear(
     let cwd = std::env::current_dir().unwrap_or_default();
 
     let pending_store = PendingExceptionStore::new(PendingExceptionStore::default_path(Some(&cwd)));
-    let allow_once_store = AllowOnceStore::new(AllowOnceStore::default_path(Some(&cwd)));
+    let allow_once_store = AllowOnceStore::with_default_paths(Some(&cwd));
 
     let wipe_pending = args.all || args.pending;
     let wipe_allow_once = args.all || args.allow_once;
@@ -23492,7 +23492,7 @@ fn handle_allow_once_revoke(
     let cwd = std::env::current_dir().unwrap_or_default();
 
     let pending_store = PendingExceptionStore::new(PendingExceptionStore::default_path(Some(&cwd)));
-    let allow_once_store = AllowOnceStore::new(AllowOnceStore::default_path(Some(&cwd)));
+    let allow_once_store = AllowOnceStore::with_default_paths(Some(&cwd));
 
     let (pending_preview, _) = pending_store.preview_active(now)?;
     let (allow_once_preview, _) = allow_once_store.preview_active(now)?;

@@ -127,19 +127,8 @@ fn prune_cutoff(days: u64) -> Option<SqliteValue> {
 }
 
 /// Create `dir` and any missing ancestors, owner-only (`0700`) on Unix.
-///
-/// Existing directories are left untouched (their mode is not tightened) so a
-/// user who deliberately shares `~/.local/state` keeps their layout; only what
-/// dcg itself creates is private.
 fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(dir)
+    crate::config::create_private_dir_all(dir)
 }
 
 /// History-specific error type.

@@ -334,21 +334,12 @@ fn state_db_path_from(
     home: Option<&Path>,
     windows_local_data: Option<&Path>,
 ) -> PathBuf {
-    let home_state = || home.map(|h| h.join(".local").join("state"));
-    let base = if cfg!(windows) {
-        windows_local_data
-            .map(Path::to_path_buf)
-            .or_else(home_state)
-    } else {
-        xdg_state_home
-            .map(Path::new)
-            .filter(|p| p.is_absolute())
-            .map(Path::to_path_buf)
-            .or_else(home_state)
-    };
-    base.unwrap_or_else(|| PathBuf::from(".local").join("state"))
-        .join("dcg")
-        .join(DEFAULT_DB_FILENAME)
+    crate::config::state_file_path_from(
+        xdg_state_home,
+        home,
+        windows_local_data,
+        DEFAULT_DB_FILENAME,
+    )
 }
 
 struct QueuedHistoryEntry {

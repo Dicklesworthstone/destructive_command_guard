@@ -299,14 +299,36 @@ Log files are stored in `~/.config/dcg/dcg.log` by default (configurable).
 
 ## Storage Locations
 
-| File | Purpose |
-|------|---------|
-| `~/.config/dcg/pending_exceptions.jsonl` | Pending codes from blocked commands |
-| `~/.config/dcg/allow_once.jsonl` | Active allow-once entries |
+| File | Purpose | Written by |
+|------|---------|------------|
+| `~/.local/state/dcg/pending_exceptions.jsonl` | Pending codes from blocked commands | the hook |
+| `~/.config/dcg/allow_once.jsonl` | Active allow-once entries | `dcg allow-once` (and the hook, when it may) |
+| `~/.local/state/dcg/allow_once_consumed.jsonl` | Single-use grants redeemed by a hook that could not write `allow_once.jsonl` | the hook |
+
+`~/.local/state/dcg/` is `$XDG_STATE_HOME/dcg/` when that is set, and
+`%LOCALAPPDATA%\dcg\` on Windows: the directory that holds `history.db`.
+Earlier releases kept pending codes in `~/.config/dcg/`; a code issued before
+upgrading is not found afterwards, so re-run the blocked command for a fresh
+one.
 
 These can be overridden with environment variables:
 - `DCG_PENDING_EXCEPTIONS_PATH`
 - `DCG_ALLOW_ONCE_PATH`
+- `DCG_ALLOW_ONCE_CONSUMED_PATH` (defaults beside `DCG_ALLOW_ONCE_PATH` when
+  that is set, else to the state directory)
+
+### Sandboxes that bind the config directory read-only
+
+The hook writes only to the state directory. A sandbox can bind
+`~/.config/dcg` read-only and the state directory writable: the hook still
+records codes when it blocks a command, and still honors grants. It reads
+`allow_once.jsonl` without writing it, and records each single-use grant it
+redeems in `allow_once_consumed.jsonl`; every reader skips a grant recorded
+there, and the next `dcg allow-once` run outside the sandbox drops it from
+`allow_once.jsonl`. If the hook cannot write that record, it does not honor the
+single-use grant. Inside such a sandbox the agent can neither create a grant nor
+edit one. It can edit the consumption record, so within a single-use grant's
+lifetime (at most 24 hours) it could make a redeemed grant usable again.
 
 With `careful_company_running_windows.guardrails` enabled, the
 `dcg-policy-self-weakening` rule also checks shell writes to the authorization

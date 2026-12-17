@@ -18567,7 +18567,7 @@ fn allow_once_match(
     // text would both authorize another command and consume its one-use grant.
     original_command_grant(command, |original| {
         let cwd = allow_once_request_cwd(project_path)?;
-        let store = AllowOnceStore::new(AllowOnceStore::default_path(Some(&cwd)));
+        let store = AllowOnceStore::with_default_paths(Some(&cwd));
         store
             .match_command(original, &cwd, Utc::now(), allow_once_audit)
             .ok()
@@ -18586,7 +18586,7 @@ fn allow_once_match_force_config(
     }
     original_command_grant(command, |original| {
         let cwd = allow_once_request_cwd(project_path)?;
-        let store = AllowOnceStore::new(AllowOnceStore::default_path(Some(&cwd)));
+        let store = AllowOnceStore::with_default_paths(Some(&cwd));
         store
             .match_command_force_config(original, &cwd, Utc::now(), allow_once_audit)
             .ok()
@@ -18711,7 +18711,7 @@ fn allow_once_result(
     }
     original_command_grant(command, |original| {
         let cwd = allow_once_request_cwd(context.project_path)?;
-        let store = AllowOnceStore::new(AllowOnceStore::default_path(Some(&cwd)));
+        let store = AllowOnceStore::with_default_paths(Some(&cwd));
         let (active, _) = store.preview_active(Utc::now()).ok()?;
         let mut matching = active
             .iter()

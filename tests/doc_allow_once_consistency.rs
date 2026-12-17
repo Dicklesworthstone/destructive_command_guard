@@ -96,6 +96,8 @@ fn allow_once_doc_contains_storage_paths() -> std::io::Result<()> {
         "allow_once.jsonl",
         "DCG_PENDING_EXCEPTIONS_PATH",
         "DCG_ALLOW_ONCE_PATH",
+        "allow_once_consumed.jsonl",
+        "DCG_ALLOW_ONCE_CONSUMED_PATH",
     ];
 
     let mut missing = Vec::new();

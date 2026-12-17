@@ -830,6 +830,7 @@ impl AuthorizationStorePaths {
         let cwd = crate::evaluator::allow_once_request_cwd(None);
         let mut paths = vec![
             crate::pending_exceptions::AllowOnceStore::default_path(cwd.as_deref()),
+            crate::pending_exceptions::AllowOnceStore::default_consumed_path(cwd.as_deref()),
             crate::pending_exceptions::PendingExceptionStore::default_path(cwd.as_deref()),
         ];
         // Protect both supported default locations even before a file exists:
@@ -864,6 +865,8 @@ impl AuthorizationStorePaths {
             raw.trim_matches('"'),
             "$DCG_ALLOW_ONCE_PATH"
                 | "${DCG_ALLOW_ONCE_PATH}"
+                | "$DCG_ALLOW_ONCE_CONSUMED_PATH"
+                | "${DCG_ALLOW_ONCE_CONSUMED_PATH}"
                 | "$DCG_PENDING_EXCEPTIONS_PATH"
                 | "${DCG_PENDING_EXCEPTIONS_PATH}"
         ) {
@@ -1254,6 +1257,7 @@ pub const KEYWORDS: &[&str] = &[
     "rm",
     "touch",
     "allow_once.jsonl",
+    "allow_once_consumed.jsonl",
     "pending_exceptions.jsonl",
     "uninstall.ps1",
     // The hook-tamper rule matches ANY `.json` under an agent config directory

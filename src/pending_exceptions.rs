@@ -47,12 +47,15 @@ impl FileExt for File {
 pub const ENV_PENDING_EXCEPTIONS_PATH: &str = "DCG_PENDING_EXCEPTIONS_PATH";
 /// Environment override for allow-once entries file path.
 pub const ENV_ALLOW_ONCE_PATH: &str = "DCG_ALLOW_ONCE_PATH";
+/// Environment override for the allow-once consumption ledger (#700).
+pub const ENV_ALLOW_ONCE_CONSUMED_PATH: &str = "DCG_ALLOW_ONCE_CONSUMED_PATH";
 /// Optional HMAC secret for short-code hardening.
 /// When set, codes cannot be forged without knowing the secret.
 pub const ENV_ALLOW_ONCE_SECRET: &str = "DCG_ALLOW_ONCE_SECRET";
 
 const PENDING_EXCEPTIONS_FILE: &str = "pending_exceptions.jsonl";
 const ALLOW_ONCE_FILE: &str = "allow_once.jsonl";
+const ALLOW_ONCE_CONSUMED_FILE: &str = "allow_once_consumed.jsonl";
 const SCHEMA_VERSION: u32 = 1;
 const EXPIRY_HOURS: i64 = 24;
 
@@ -338,7 +341,11 @@ impl PendingExceptionStore {
         &self.path
     }
 
-    /// Resolve the default path (env override or ~/.config/dcg/..).
+    /// Resolve the default path: `DCG_PENDING_EXCEPTIONS_PATH`, else dcg's
+    /// state directory (`$XDG_STATE_HOME/dcg/`, `~/.local/state/dcg/`,
+    /// `%LOCALAPPDATA%\dcg\`). The hook writes this file whenever it blocks a
+    /// command, so it lives with `history.db` rather than in `~/.config/dcg`,
+    /// which a sandbox may bind read-only (#700).
     #[must_use]
     pub fn default_path(cwd: Option<&Path>) -> PathBuf {
         if let Ok(value) = env::var(ENV_PENDING_EXCEPTIONS_PATH) {
@@ -346,30 +353,7 @@ impl PendingExceptionStore {
                 return path;
             }
         }
-
-        // Check XDG-style path first (~/.config/dcg/), then platform-native
-        let xdg_base = crate::config::home_dir().map(|h| h.join(".config"));
-        let xdg_path = xdg_base
-            .as_ref()
-            .map(|b| b.join("dcg").join(PENDING_EXCEPTIONS_FILE));
-        if let Some(ref path) = xdg_path {
-            if path.exists()
-                || xdg_base
-                    .as_ref()
-                    .map(|b| b.join("dcg").exists())
-                    .unwrap_or(false)
-            {
-                return path.clone();
-            }
-        }
-
-        // Fall back to platform-native
-        let base = crate::config::user_config_dir().unwrap_or_else(|| {
-            crate::config::home_dir()
-                .unwrap_or_default()
-                .join(".config")
-        });
-        base.join("dcg").join(PENDING_EXCEPTIONS_FILE)
+        crate::config::state_file_path(PENDING_EXCEPTIONS_FILE)
     }
 
     /// Record a blocked command in the pending exceptions store.
@@ -648,21 +632,60 @@ impl PendingExceptionStore {
 }
 
 /// Allow-once entry store wrapper.
+///
+/// Only the `dcg allow-once` CLI writes grants. A hook that cannot write the
+/// grants file (a sandbox that binds `~/.config/dcg` read-only, #700) still
+/// redeems them: it reads the file under a shared lock and records each
+/// single-use grant it redeems in a separate consumption ledger, kept in the
+/// writable state directory. Every reader skips grants named in the ledger, so
+/// such a process can neither create nor edit a grant.
 #[derive(Debug, Clone)]
 pub struct AllowOnceStore {
     path: PathBuf,
+    consumed_path: PathBuf,
 }
 
 impl AllowOnceStore {
+    /// A store whose consumption ledger sits next to `path`.
+    #[must_use]
+    pub fn new(path: PathBuf) -> Self {
+        let consumed_path = sibling_consumed_ledger(&path);
+        Self {
+            path,
+            consumed_path,
+        }
+    }
+
+    /// A store with an explicit consumption ledger.
     #[must_use]
     #[allow(clippy::missing_const_for_fn)]
-    pub fn new(path: PathBuf) -> Self {
-        Self { path }
+    pub fn with_paths(path: PathBuf, consumed_path: PathBuf) -> Self {
+        Self {
+            path,
+            consumed_path,
+        }
+    }
+
+    /// The configured grants file ([`Self::default_path`]) and consumption
+    /// ledger ([`Self::default_consumed_path`]).
+    #[must_use]
+    pub fn with_default_paths(cwd: Option<&Path>) -> Self {
+        Self {
+            path: Self::default_path(cwd),
+            consumed_path: Self::default_consumed_path(cwd),
+        }
     }
 
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Where a hook that cannot write the grants file records the single-use
+    /// grants it redeemed.
+    #[must_use]
+    pub fn consumed_path(&self) -> &Path {
+        &self.consumed_path
     }
 
     /// Resolve the default path (env override or ~/.config/dcg/..).
@@ -699,6 +722,25 @@ impl AllowOnceStore {
         base.join("dcg").join(ALLOW_ONCE_FILE)
     }
 
+    /// Resolve the consumption ledger: `DCG_ALLOW_ONCE_CONSUMED_PATH`, else
+    /// next to an overridden `DCG_ALLOW_ONCE_PATH`, else the state directory
+    /// that also holds `history.db` (`$XDG_STATE_HOME/dcg/`,
+    /// `~/.local/state/dcg/`, `%LOCALAPPDATA%\dcg\`).
+    #[must_use]
+    pub fn default_consumed_path(cwd: Option<&Path>) -> PathBuf {
+        if let Ok(value) = env::var(ENV_ALLOW_ONCE_CONSUMED_PATH)
+            && let Some(path) = resolve_config_path_value(&value, cwd)
+        {
+            return path;
+        }
+        if let Ok(value) = env::var(ENV_ALLOW_ONCE_PATH)
+            && let Some(path) = resolve_config_path_value(&value, cwd)
+        {
+            return sibling_consumed_ledger(&path);
+        }
+        crate::config::state_file_path(ALLOW_ONCE_CONSUMED_FILE)
+    }
+
     /// Append a new allow-once entry and prune expired/consumed entries.
     ///
     /// # Errors
@@ -720,7 +762,8 @@ impl AllowOnceStore {
             ));
         }
         let mut file = open_locked(&self.path)?;
-        let (active, maintenance) = load_allow_once_from_file(&mut file, now, None);
+        let (active, mut maintenance) = load_allow_once_from_file(&mut file, now, None);
+        let active = self.drop_consumed(active, &mut maintenance)?;
 
         if maintenance.should_rewrite() {
             rewrite_allow_once_records(&mut file, &active)?;
@@ -731,6 +774,9 @@ impl AllowOnceStore {
     }
 
     /// Load active allow-once entries and prune expired/consumed entries from disk.
+    ///
+    /// A grants file this process may not write is read without pruning, as
+    /// [`Self::preview_active`] does (#700).
     ///
     /// # Errors
     ///
@@ -743,8 +789,13 @@ impl AllowOnceStore {
             return Ok((Vec::new(), PendingMaintenance::default()));
         }
 
-        let mut file = open_locked(&self.path)?;
-        let (active, maintenance) = load_allow_once_from_file(&mut file, now, None);
+        let mut file = match open_locked(&self.path) {
+            Ok(file) => file,
+            Err(error) if is_read_only_error(&error) => return self.preview_active(now),
+            Err(error) => return Err(error),
+        };
+        let (active, mut maintenance) = load_allow_once_from_file(&mut file, now, None);
+        let active = self.drop_consumed(active, &mut maintenance)?;
 
         if maintenance.should_rewrite() {
             rewrite_allow_once_records(&mut file, &active)?;
@@ -753,21 +804,21 @@ impl AllowOnceStore {
         Ok((active, maintenance))
     }
 
-    /// Load active allow-once entries without rewriting the store file.
+    /// Load active allow-once entries without writing anything.
     ///
     /// # Errors
     ///
-    /// Returns any I/O errors encountered while opening or locking the store file.
+    /// Returns any I/O errors encountered while opening or locking the store
+    /// file or its consumption ledger.
     pub fn preview_active(
         &self,
         now: DateTime<Utc>,
     ) -> io::Result<(Vec<AllowOnceEntry>, PendingMaintenance)> {
-        if !self.path.exists() {
+        let Some(mut file) = open_shared(&self.path)? else {
             return Ok((Vec::new(), PendingMaintenance::default()));
-        }
-
-        let mut file = open_locked(&self.path)?;
-        let (active, maintenance) = load_allow_once_from_file(&mut file, now, None);
+        };
+        let (active, mut maintenance) = load_allow_once_from_file(&mut file, now, None);
+        let active = self.drop_consumed(active, &mut maintenance)?;
         Ok((active, maintenance))
     }
 
@@ -782,7 +833,8 @@ impl AllowOnceStore {
         }
 
         let mut file = open_locked(&self.path)?;
-        let (active, maintenance) = load_allow_once_from_file(&mut file, now, None);
+        let (active, mut maintenance) = load_allow_once_from_file(&mut file, now, None);
+        let active = self.drop_consumed(active, &mut maintenance)?;
         let removed = active.len();
         rewrite_allow_once_records(&mut file, &[])?;
         Ok((removed, maintenance))
@@ -803,7 +855,8 @@ impl AllowOnceStore {
         }
 
         let mut file = open_locked(&self.path)?;
-        let (mut active, maintenance) = load_allow_once_from_file(&mut file, now, None);
+        let (active, mut maintenance) = load_allow_once_from_file(&mut file, now, None);
+        let mut active = self.drop_consumed(active, &mut maintenance)?;
         let before = active.len();
         active.retain(|entry| entry.source_full_hash != full_hash);
         let removed = before - active.len();
@@ -829,31 +882,81 @@ impl AllowOnceStore {
         now: DateTime<Utc>,
         allow_once_audit: Option<&AllowOnceAuditConfig<'_>>,
     ) -> io::Result<Option<AllowOnceEntry>> {
+        self.redeem(command, cwd, now, allow_once_audit, false)
+    }
+
+    /// Match a command against the first scoped allow-once entry with `force_allow_config` set.
+    ///
+    /// This prevents single-use entries from being consumed when a config blocklist would still
+    /// deny the command (unless explicitly forced).
+    ///
+    /// If a single-use entry matches and is granted, it is consumed immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns any I/O errors encountered while opening, locking, or writing the store file.
+    pub fn match_command_force_config(
+        &self,
+        command: &str,
+        cwd: &Path,
+        now: DateTime<Utc>,
+        allow_once_audit: Option<&AllowOnceAuditConfig<'_>>,
+    ) -> io::Result<Option<AllowOnceEntry>> {
+        self.redeem(command, cwd, now, allow_once_audit, true)
+    }
+
+    /// Find and redeem the first grant for `command` in `cwd`.
+    ///
+    /// A writable grants file is pruned and a redeemed single-use grant is
+    /// removed from it, as before. A grants file this process may not write is
+    /// only read (#700): see [`Self::redeem_read_only`].
+    fn redeem(
+        &self,
+        command: &str,
+        cwd: &Path,
+        now: DateTime<Utc>,
+        allow_once_audit: Option<&AllowOnceAuditConfig<'_>>,
+        force_only: bool,
+    ) -> io::Result<Option<AllowOnceEntry>> {
         if !self.path.exists() {
             return Ok(None);
         }
-
-        let mut file = open_locked(&self.path)?;
-        let (mut active, maintenance) = load_allow_once_from_file(&mut file, now, allow_once_audit);
-
-        if maintenance.should_rewrite() {
-            rewrite_allow_once_records(&mut file, &active)?;
-        }
-
-        let idx = active
-            .iter()
-            .position(|entry| entry.command_raw == command && entry.matches_scope(cwd));
-
-        let Some(idx) = idx else {
-            return Ok(None);
+        let grants = |entry: &AllowOnceEntry| {
+            entry.command_raw == command
+                && entry.matches_scope(cwd)
+                && (!force_only || entry.force_allow_config)
         };
 
-        let mut selected = active[idx].clone();
-        if active[idx].single_use {
-            selected.consumed_at = Some(format_timestamp(now));
-            active.remove(idx);
-            rewrite_allow_once_records(&mut file, &active)?;
-        }
+        let selected = match open_locked(&self.path) {
+            Ok(mut file) => {
+                let (active, mut maintenance) =
+                    load_allow_once_from_file(&mut file, now, allow_once_audit);
+                let mut active = self.drop_consumed(active, &mut maintenance)?;
+
+                if maintenance.should_rewrite() {
+                    rewrite_allow_once_records(&mut file, &active)?;
+                }
+
+                let Some(idx) = active.iter().position(grants) else {
+                    return Ok(None);
+                };
+
+                let mut selected = active[idx].clone();
+                if active[idx].single_use {
+                    selected.consumed_at = Some(format_timestamp(now));
+                    active.remove(idx);
+                    rewrite_allow_once_records(&mut file, &active)?;
+                }
+                selected
+            }
+            Err(error) if is_read_only_error(&error) => {
+                let Some(selected) = self.redeem_read_only(&grants, now)? else {
+                    return Ok(None);
+                };
+                selected
+            }
+            Err(error) => return Err(error),
+        };
 
         if let Some(audit) = allow_once_audit {
             let cwd_str = cwd.to_string_lossy();
@@ -879,71 +982,143 @@ impl AllowOnceStore {
         Ok(Some(selected))
     }
 
-    /// Match a command against the first scoped allow-once entry with `force_allow_config` set.
+    /// Redeem without writing the grants file. A single-use grant is honored
+    /// once its redemption is recorded in the consumption ledger, and refused
+    /// when another redemption already recorded it; an error writing the
+    /// ledger is returned, so the caller does not honor the grant.
     ///
-    /// This prevents single-use entries from being consumed when a config blocklist would still
-    /// deny the command (unless explicitly forced).
-    ///
-    /// If a single-use entry matches and is granted, it is consumed immediately.
-    ///
-    /// # Errors
-    ///
-    /// Returns any I/O errors encountered while opening, locking, or writing the store file.
-    pub fn match_command_force_config(
+    /// Expiry is not logged here: whoever prunes the grants file logs it, and
+    /// a read-only reader would log the same expired grant on every request.
+    fn redeem_read_only(
         &self,
-        command: &str,
-        cwd: &Path,
+        grants: &dyn Fn(&AllowOnceEntry) -> bool,
         now: DateTime<Utc>,
-        allow_once_audit: Option<&AllowOnceAuditConfig<'_>>,
     ) -> io::Result<Option<AllowOnceEntry>> {
-        if !self.path.exists() {
-            return Ok(None);
-        }
-
-        let mut file = open_locked(&self.path)?;
-        let (mut active, maintenance) = load_allow_once_from_file(&mut file, now, allow_once_audit);
-
-        if maintenance.should_rewrite() {
-            rewrite_allow_once_records(&mut file, &active)?;
-        }
-
-        let idx = active.iter().position(|entry| {
-            entry.command_raw == command && entry.matches_scope(cwd) && entry.force_allow_config
-        });
-
-        let Some(idx) = idx else {
+        let Some(mut file) = open_shared(&self.path)? else {
             return Ok(None);
         };
-
-        let mut selected = active[idx].clone();
-        if active[idx].single_use {
+        let (active, mut maintenance) = load_allow_once_from_file(&mut file, now, None);
+        let active = self.drop_consumed(active, &mut maintenance)?;
+        let Some(mut selected) = active.into_iter().find(grants) else {
+            return Ok(None);
+        };
+        if selected.single_use {
+            if !self.record_consumption(&selected, now)? {
+                return Ok(None);
+            }
             selected.consumed_at = Some(format_timestamp(now));
-            active.remove(idx);
-            rewrite_allow_once_records(&mut file, &active)?;
         }
+        Ok(Some(selected))
+    }
 
-        if let Some(audit) = allow_once_audit {
-            let cwd_str = cwd.to_string_lossy();
-            let _ = log_allow_granted(
-                audit.log_file,
-                &selected,
-                audit.redaction,
-                "allow_once",
-                audit.format,
-                cwd_str.as_ref(),
-            );
-            if selected.consumed_at.is_some() {
-                let _ = log_entry_consumed(
-                    audit.log_file,
-                    &selected,
-                    audit.redaction,
-                    audit.format,
-                    cwd_str.as_ref(),
-                );
+    /// Drop grants the consumption ledger names, counting them as consumed so
+    /// that a writer prunes them from the grants file.
+    fn drop_consumed(
+        &self,
+        active: Vec<AllowOnceEntry>,
+        maintenance: &mut PendingMaintenance,
+    ) -> io::Result<Vec<AllowOnceEntry>> {
+        let Some(mut ledger) = open_shared(&self.consumed_path)? else {
+            return Ok(active);
+        };
+        let consumed: std::collections::HashSet<String> = read_consumption_ledger(&mut ledger)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        if consumed.is_empty() {
+            return Ok(active);
+        }
+        let before = active.len();
+        let kept: Vec<AllowOnceEntry> = active
+            .into_iter()
+            .filter(|entry| !consumed.contains(&grant_id(entry)))
+            .collect();
+        maintenance.pruned_consumed += before - kept.len();
+        Ok(kept)
+    }
+
+    /// Record a redeemed single-use grant in the consumption ledger. Returns
+    /// `false` when another redemption already recorded it. Lines for grants
+    /// that have expired are dropped while the ledger is locked.
+    fn record_consumption(&self, entry: &AllowOnceEntry, now: DateTime<Utc>) -> io::Result<bool> {
+        let mut file = open_locked(&self.consumed_path)?;
+        let lines = read_consumption_ledger(&mut file)?;
+        let id = grant_id(entry);
+        if lines.iter().any(|(seen, _)| *seen == id) {
+            return Ok(false);
+        }
+        let mut text = String::new();
+        for (seen, expires_at) in &lines {
+            if !is_expired(expires_at, now) {
+                let _ = writeln!(text, "{seen}\t{expires_at}");
             }
         }
+        let _ = writeln!(text, "{id}\t{}", entry.expires_at);
+        file.set_len(0)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_data()?;
+        Ok(true)
+    }
+}
 
-        Ok(Some(selected))
+/// The identity of a grant in the consumption ledger: the SHA-256 of its
+/// canonical record, so a rewrite of the grants file keeps the same identity.
+fn grant_id(entry: &AllowOnceEntry) -> String {
+    let canonical = serde_json::to_string(entry).unwrap_or_default();
+    let mut hex = String::with_capacity(64);
+    for byte in sha256_digest(&canonical) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// `(grant id, expiry)` per line. A read failure is an error, so a caller never
+/// redeems against a partial ledger.
+fn read_consumption_ledger(file: &mut File) -> io::Result<Vec<(String, String)>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut lines = Vec::new();
+    for line in BufReader::new(file).lines() {
+        let line = line?;
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (id, expires_at) = line.split_once('\t').unwrap_or((line, ""));
+        lines.push((id.to_string(), expires_at.to_string()));
+    }
+    Ok(lines)
+}
+
+/// The consumption ledger kept next to a grants file at `path`.
+fn sibling_consumed_ledger(path: &Path) -> PathBuf {
+    let ledger = path.with_file_name(ALLOW_ONCE_CONSUMED_FILE);
+    if ledger == path {
+        path.with_extension("consumed")
+    } else {
+        ledger
+    }
+}
+
+/// Whether opening a store for writing failed because this process may not
+/// write it, as in a sandbox that binds `~/.config/dcg` read-only (#700).
+fn is_read_only_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Open an existing file for reading under a shared lock. `None` when it does
+/// not exist.
+fn open_shared(path: &Path) -> io::Result<Option<File>> {
+    match File::open(path) {
+        Ok(file) => {
+            file.lock_shared()?;
+            Ok(Some(file))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -1402,7 +1577,7 @@ fn redact_for_log(command: &str, redaction: &RedactionConfig) -> String {
 
 fn open_locked(path: &Path) -> io::Result<File> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::config::create_private_dir_all(parent)?;
     }
     let file = OpenOptions::new()
         .create(true)
@@ -1422,7 +1597,7 @@ fn open_locked_bounded(path: &Path, max_wait: std::time::Duration) -> io::Result
     const RETRY_SLEEP: std::time::Duration = std::time::Duration::from_millis(5);
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::config::create_private_dir_all(parent)?;
     }
     let file = OpenOptions::new()
         .create(true)
@@ -2150,6 +2325,215 @@ mod tests {
         let cwd = subdir.as_path();
         let matched = store.match_command("git status", cwd, now, None).unwrap();
         assert!(matched.is_some());
+    }
+
+    /// Make `path` unwritable to this process. `false` when the process may
+    /// write it anyway, as root may whatever its mode.
+    fn make_read_only(path: &Path) -> bool {
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions).unwrap();
+        OpenOptions::new().write(true).open(path).is_err()
+    }
+
+    fn make_writable(path: &Path) {
+        #[cfg(unix)]
+        let permissions = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::Permissions::from_mode(0o600)
+        };
+        #[cfg(not(unix))]
+        let permissions = {
+            let mut permissions = std::fs::metadata(path).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            permissions
+        };
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    const GRANTED_COMMAND: &str = "git reset --hard";
+
+    /// Redeem as a hook that cannot write the grants file does: through the
+    /// public entry point when the file is read-only to this process, else
+    /// (as root) through the read-only branch that entry point takes.
+    fn redeem_unwritable(
+        store: &AllowOnceStore,
+        read_only: bool,
+        command: &str,
+        cwd: &Path,
+        now: DateTime<Utc>,
+    ) -> io::Result<Option<AllowOnceEntry>> {
+        if read_only {
+            store.match_command(command, cwd, now, None)
+        } else {
+            store.redeem_read_only(
+                &|entry: &AllowOnceEntry| entry.command_raw == command && entry.matches_scope(cwd),
+                now,
+            )
+        }
+    }
+
+    /// A grants file in a config directory and a ledger in a state directory,
+    /// with one grant for [`GRANTED_COMMAND`] in `work/`.
+    fn store_with_grant(
+        dir: &TempDir,
+        single_use: bool,
+        now: DateTime<Utc>,
+    ) -> (AllowOnceStore, PathBuf) {
+        let scope = dir.path().join("work");
+        std::fs::create_dir(&scope).unwrap();
+        let store = AllowOnceStore::with_paths(
+            dir.path().join("config").join(ALLOW_ONCE_FILE),
+            dir.path().join("state").join(ALLOW_ONCE_CONSUMED_FILE),
+        );
+        let redaction = redaction_config();
+        let scope_str = scope.to_str().unwrap();
+        let pending = PendingExceptionRecord::new(
+            now,
+            scope_str,
+            GRANTED_COMMAND,
+            "ok",
+            &redaction,
+            false,
+            None,
+        );
+        let entry = AllowOnceEntry::from_pending(
+            &pending,
+            now,
+            AllowOnceScopeKind::Cwd,
+            scope_str,
+            single_use,
+            false,
+            &redaction,
+        );
+        store.add_entry(&entry, now).unwrap();
+        (store, scope)
+    }
+
+    fn fixed_now() -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339("2026-01-10T06:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn a_read_only_grants_file_honors_a_single_use_grant_once_issue_700() {
+        let dir = TempDir::new().expect("tempdir");
+        let now = fixed_now();
+        let (store, cwd) = store_with_grant(&dir, true, now);
+        let granted = std::fs::read(store.path()).unwrap();
+        let read_only = make_read_only(store.path());
+
+        let first = redeem_unwritable(&store, read_only, GRANTED_COMMAND, &cwd, now)
+            .unwrap()
+            .expect("the first run is allowed");
+        assert!(first.consumed_at.is_some());
+        assert_eq!(
+            std::fs::read(store.path()).unwrap(),
+            granted,
+            "the hook never writes the grants file"
+        );
+        assert!(store.consumed_path().is_file());
+        assert!(
+            redeem_unwritable(&store, read_only, GRANTED_COMMAND, &cwd, now)
+                .unwrap()
+                .is_none(),
+            "a single-use grant is honored once"
+        );
+        assert!(store.preview_active(now).unwrap().0.is_empty());
+        if read_only {
+            // `dcg allow-once list` loads the store; it must not fail on a
+            // grants file it may not write (the issue's EROFS).
+            assert!(store.load_active(now).unwrap().0.is_empty());
+        }
+
+        // The next write by the CLI prunes the consumed grant.
+        make_writable(store.path());
+        let (active, maintenance) = store.load_active(now).unwrap();
+        assert!(active.is_empty());
+        assert_eq!(maintenance.pruned_consumed, 1);
+        assert!(std::fs::read(store.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_read_only_grants_file_keeps_a_reusable_grant_without_a_ledger_issue_700() {
+        let dir = TempDir::new().expect("tempdir");
+        let now = fixed_now();
+        let (store, cwd) = store_with_grant(&dir, false, now);
+        let granted = std::fs::read(store.path()).unwrap();
+        let read_only = make_read_only(store.path());
+
+        for _ in 0..2 {
+            let entry = redeem_unwritable(&store, read_only, GRANTED_COMMAND, &cwd, now)
+                .unwrap()
+                .expect("a reusable grant keeps allowing");
+            assert!(entry.consumed_at.is_none());
+        }
+        let other = format!("{GRANTED_COMMAND} --quiet");
+        assert!(
+            redeem_unwritable(&store, read_only, &other, &cwd, now)
+                .unwrap()
+                .is_none(),
+            "a grant covers only its own command"
+        );
+        assert!(!store.consumed_path().exists());
+        assert_eq!(std::fs::read(store.path()).unwrap(), granted);
+        make_writable(store.path());
+    }
+
+    #[test]
+    fn an_unusable_ledger_refuses_a_single_use_grant_issue_700() {
+        let dir = TempDir::new().expect("tempdir");
+        let now = fixed_now();
+        let (store, cwd) = store_with_grant(&dir, true, now);
+        // A directory where the ledger should be: it can be neither read as a
+        // ledger nor written, by root either.
+        std::fs::create_dir_all(store.consumed_path()).unwrap();
+        let read_only = make_read_only(store.path());
+
+        assert!(
+            redeem_unwritable(&store, read_only, GRANTED_COMMAND, &cwd, now).is_err(),
+            "without a ledger a single-use grant could be redeemed again, so it is not honored"
+        );
+        make_writable(store.path());
+    }
+
+    #[test]
+    fn other_grants_ledger_lines_neither_consume_this_grant_nor_outlive_their_own_issue_700() {
+        let dir = TempDir::new().expect("tempdir");
+        let now = fixed_now();
+        let (store, cwd) = store_with_grant(&dir, true, now);
+        std::fs::create_dir_all(store.consumed_path().parent().unwrap()).unwrap();
+        let live = format!("{}\t2026-01-10T07:00:00Z", "a".repeat(64));
+        let expired = format!("{}\t2026-01-10T06:00:00Z", "b".repeat(64));
+        std::fs::write(store.consumed_path(), format!("{live}\n{expired}\n")).unwrap();
+        let read_only = make_read_only(store.path());
+
+        assert!(
+            redeem_unwritable(&store, read_only, GRANTED_COMMAND, &cwd, now)
+                .unwrap()
+                .is_some()
+        );
+        let ledger = std::fs::read_to_string(store.consumed_path()).unwrap();
+        let lines: Vec<&str> = ledger.lines().collect();
+        assert_eq!(lines.len(), 2, "{ledger}");
+        assert_eq!(lines[0], live, "{ledger}");
+        assert!(!ledger.contains(&expired), "{ledger}");
+        make_writable(store.path());
+    }
+
+    #[test]
+    fn the_consumption_ledger_defaults_beside_an_overridden_grants_file_issue_700() {
+        assert_eq!(
+            sibling_consumed_ledger(Path::new("/x/grants.jsonl")),
+            Path::new("/x").join(ALLOW_ONCE_CONSUMED_FILE)
+        );
+        let named_like_the_ledger = Path::new("/x").join(ALLOW_ONCE_CONSUMED_FILE);
+        assert_ne!(
+            sibling_consumed_ledger(&named_like_the_ledger),
+            named_like_the_ledger
+        );
     }
 
     #[test]

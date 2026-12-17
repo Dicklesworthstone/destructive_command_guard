@@ -1132,6 +1132,68 @@ pub fn user_cache_dir() -> Option<PathBuf> {
     dirs::cache_dir()
 }
 
+/// `file` in dcg's state directory, where the hook keeps what it writes
+/// (`history.db`, pending allow-once codes). State stays out of
+/// `~/.config/dcg`, which a sandbox may bind read-only (#381, #700).
+#[must_use]
+pub fn state_file_path(file: &str) -> PathBuf {
+    state_file_path_from(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        home_dir().as_deref(),
+        user_data_local_dir().as_deref(),
+        file,
+    )
+}
+
+/// Pure form of [`state_file_path`].
+///
+/// Unix: `$XDG_STATE_HOME/dcg/FILE` when set to an absolute path, else
+/// `~/.local/state/dcg/FILE` (the XDG Base Directory default for state such as
+/// logs and history). Windows: `%LOCALAPPDATA%\dcg\FILE`.
+#[must_use]
+pub fn state_file_path_from(
+    xdg_state_home: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    windows_local_data: Option<&Path>,
+    file: &str,
+) -> PathBuf {
+    let home_state = || home.map(|h| h.join(".local").join("state"));
+    let base = if cfg!(windows) {
+        windows_local_data
+            .map(Path::to_path_buf)
+            .or_else(home_state)
+    } else {
+        xdg_state_home
+            .map(Path::new)
+            .filter(|p| p.is_absolute())
+            .map(Path::to_path_buf)
+            .or_else(home_state)
+    };
+    base.unwrap_or_else(|| PathBuf::from(".local").join("state"))
+        .join("dcg")
+        .join(file)
+}
+
+/// Create `dir` and any missing ancestors, owner-only (`0700`) on Unix.
+///
+/// Existing directories are left untouched (their mode is not tightened) so a
+/// user who deliberately shares `~/.local/state` keeps their layout; only what
+/// dcg itself creates is private.
+///
+/// # Errors
+///
+/// Returns the error from creating a missing directory.
+pub fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
 fn expand_tilde_path(value: &str) -> (PathBuf, bool) {
     if value == "~" {
         if let Some(home) = home_dir() {

@@ -1927,7 +1927,7 @@ dcg allow-once 123456 --reusable
 1. When dcg blocks a command, it generates a short code (currently 6 numeric digits; collisions are handled via `--pick` / `--hash`)
 2. The code is tied to the exact command that was blocked
 3. The user reviews the pending request and confirms `dcg allow-once <code>` in their terminal. Supplying `--yes` cannot authorize a grant.
-4. DCG writes the approved exception to `~/.config/dcg/allow_once.jsonl` by default
+4. DCG writes the approved exception to `~/.config/dcg/allow_once.jsonl` by default. The hook only reads that file when it may not write it (a sandbox can bind `~/.config/dcg` read-only); pending codes and redeemed single-use grants are kept in the state directory beside `history.db` (see [docs/allow-once-usage.md](docs/allow-once-usage.md#storage-locations))
 5. Exceptions are consumed by their first use, or expire after 24 hours (with `--reusable`, they last until expiry)
 6. While active, the exception allows the same command in the same directory scope
 

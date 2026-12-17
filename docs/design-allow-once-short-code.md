@@ -91,11 +91,13 @@ Collision policy:
 
 Default path (user scope):
 ```
-~/.config/dcg/pending_exceptions.jsonl
+~/.local/state/dcg/pending_exceptions.jsonl
 ```
 
 Notes:
-- Use `dirs::config_dir()` and `dcg` subdir, consistent with allowlist.
+- The hook writes this file, so it lives in the state directory with
+  `history.db` (`$XDG_STATE_HOME/dcg/`, `%LOCALAPPDATA%\dcg\` on Windows),
+  not in the config directory a sandbox may bind read-only (#700).
 - Add optional env override for tests:
   - `DCG_PENDING_EXCEPTIONS_PATH`
 

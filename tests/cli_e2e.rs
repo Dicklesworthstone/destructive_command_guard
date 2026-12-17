@@ -3174,6 +3174,62 @@ mod allow_once_flow_tests {
         assert_is_allowed(&env.run_hook(command));
     }
 
+    /// #700: a sandbox can bind the grants file read-only. The hook then
+    /// honors a single-use grant once, recording its redemption in the
+    /// consumption ledger instead of rewriting the grants file, and
+    /// `dcg allow-once list` still works (it used to fail on the open for
+    /// writing).
+    #[test]
+    fn a_read_only_grants_file_honors_a_single_use_grant_once_issue_700() {
+        let env = FlowTestEnv::new();
+        let command = "git reset --hard";
+
+        let code = extract_code_from_denial(&assert_is_denial(&env.run_hook(command)))
+            .expect("denial carries a code");
+        assert!(
+            env.review_grant(&["allow-once", &code, "--yes"])
+                .status
+                .success()
+        );
+        let granted = std::fs::read(&env.allow_once_path).expect("grant written");
+        let mut permissions = std::fs::metadata(&env.allow_once_path)
+            .expect("grant metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&env.allow_once_path, permissions).expect("make read-only");
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(&env.allow_once_path)
+            .is_ok()
+        {
+            // Root writes a read-only file regardless; the unit tests cover
+            // the read-only branch there.
+            eprintln!("ISSUE_700_E2E_SKIPPED: this user can write a read-only file");
+            return;
+        }
+
+        assert_is_allowed(&env.run_hook(command));
+        assert_eq!(
+            std::fs::read(&env.allow_once_path).expect("grant readable"),
+            granted,
+            "the hook never writes the grants file"
+        );
+        assert!(
+            env.temp.path().join("allow_once_consumed.jsonl").is_file(),
+            "the redemption is recorded beside the overridden grants file"
+        );
+        assert_is_denial(&env.run_hook(command));
+
+        let list = env.run_cli(&["allow-once", "list"]);
+        assert!(
+            list.status.success(),
+            "list failed\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&list.stdout),
+            String::from_utf8_lossy(&list.stderr)
+        );
+        eprintln!("ISSUE_700_E2E_RAN_READ_ONLY");
+    }
+
     /// `dcg explain` must agree with `dcg test` on a path-scoped grant and say
     /// which grant allowed the command. It used to evaluate with no project
     /// path, so a `paths = [...]` entry never applied and explain reported
