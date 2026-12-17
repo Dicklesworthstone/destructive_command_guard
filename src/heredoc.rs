@@ -12936,6 +12936,16 @@ fn written_heredoc_interpreter_with_argv(
                     return None;
                 }
             }
+            // A pipeline can be the consumer only for the additive proof: a
+            // stage that runs the file is evidence the body executes, but the
+            // other stages can also read or rewrite it, so no literal-data
+            // exemption may rest on it (#706).
+            "pipeline" if allow_script_arguments => {
+                statements.push(node);
+                if statements.len() > 5 {
+                    return None;
+                }
+            }
             _ => return None,
         }
     }
@@ -12980,12 +12990,62 @@ fn written_heredoc_interpreter_with_argv(
     if !chained && chained_consumer.is_some() {
         return None;
     }
-    if consumer.kind().as_ref() != "command" {
-        return None;
+    let written = |consumer: &ast_grep_core::Node<'_, _>, in_pipeline: bool| {
+        written_script_consumer(
+            consumer,
+            WrittenScriptConsumerProof {
+                operator_start,
+                body: body.clone(),
+                destinations: &destinations,
+                chained,
+                allow_script_arguments,
+                in_pipeline,
+            },
+        )
+    };
+    match consumer.kind().as_ref() {
+        "command" => written(&consumer, false),
+        // `cat data.json | node f` runs the written file as `node f` does: a
+        // piped stage's stdin is the script's data, not its program (#706),
+        // so the body is the program either way. Any stage that runs the file
+        // proves it; the other stages stay under the outer shell checks.
+        "pipeline" if allow_script_arguments => consumer
+            .children()
+            .filter(ast_grep_core::Node::is_named)
+            .filter(|stage| stage.kind().as_ref() == "command")
+            .find_map(|stage| written(&stage, true)),
+        _ => None,
     }
-    let words = if allow_script_arguments {
-        literal_script_consumer_prefix(&consumer)?
-    } else {
+}
+
+/// What [`written_script_consumer`] compares a consumer with: the writer's
+/// heredoc, its destinations and how the consumer was reached.
+struct WrittenScriptConsumerProof<'a> {
+    operator_start: usize,
+    body: Range<usize>,
+    destinations: &'a [String],
+    chained: bool,
+    allow_script_arguments: bool,
+    in_pipeline: bool,
+}
+
+/// Prove that one plain command runs the written file with a supported
+/// interpreter. A pipeline stage gets the wider argv proof for Python and
+/// Node and the strict `interpreter FILE` proof for the others, as a
+/// statement of its own does across the two proofs.
+fn written_script_consumer<D: ast_grep_core::Doc>(
+    consumer: &ast_grep_core::Node<'_, D>,
+    proof: WrittenScriptConsumerProof<'_>,
+) -> Option<WrittenHeredocInterpreter> {
+    let WrittenScriptConsumerProof {
+        operator_start,
+        body,
+        destinations,
+        chained,
+        allow_script_arguments,
+        in_pipeline,
+    } = proof;
+    let strict_words = || {
         if consumer
             .children()
             .filter(ast_grep_core::Node::is_named)
@@ -12998,7 +13058,17 @@ fn written_heredoc_interpreter_with_argv(
         {
             return None;
         }
-        literal_script_words(&consumer)?
+        literal_script_words(consumer)
+    };
+    let words = if allow_script_arguments {
+        let wide = literal_script_consumer_prefix(consumer);
+        if in_pipeline {
+            wide.or_else(strict_words)?
+        } else {
+            wide?
+        }
+    } else {
+        strict_words()?
     };
     let (program, path) = if allow_script_arguments {
         literal_interpreter_script_operand(&words)?
@@ -13247,8 +13317,9 @@ fn literal_tee_file_write<'a, D: ast_grep_core::Doc>(
 /// Bash's grammar also attaches a statement chained on the heredoc line
 /// (`cat > f <<'EOF' && node f`) to the heredoc node. That statement is not
 /// part of the writer: it is returned separately, only when it is one plain
-/// command after `&&`, for the caller to prove as the file's sole consumer
-/// (#583). `||`, pipes and longer chains attached there are not a proof.
+/// command or one pipeline after `&&`, for the caller to prove as the file's
+/// sole consumer (#583); only the additive proof accepts a pipeline (#706).
+/// `||` and longer chains attached there are not a proof.
 fn literal_quoted_write_input<'a, D: ast_grep_core::Doc>(
     writer: &ast_grep_core::Node<'a, D>,
 ) -> Option<LiteralQuotedWriteInput<'a, D>> {
@@ -13268,7 +13339,8 @@ fn literal_quoted_write_input<'a, D: ast_grep_core::Doc>(
     let chained = match (heredoc.field("operator"), heredoc.field("right")) {
         (None, None) => None,
         (Some(operator), Some(right))
-            if operator.kind().as_ref() == "&&" && right.kind().as_ref() == "command" =>
+            if operator.kind().as_ref() == "&&"
+                && matches!(right.kind().as_ref(), "command" | "pipeline") =>
         {
             Some(right)
         }
@@ -26984,6 +27056,78 @@ fi"#;
             assert!(
                 written_javascript_arrow_offsets(command).is_empty(),
                 "unproven source cannot exempt an arrow: {command}"
+            );
+        }
+    }
+    /// #706: a written file run by a pipeline stage (`cat data | node f`) is
+    /// the program as it is for `node f`: the pipe is the script's data. The
+    /// additive proof takes the stage, so the body reaches its language's
+    /// checks; the strict proof behind the literal-data exemptions does not,
+    /// because another stage can read or rewrite the file.
+    #[test]
+    fn written_script_run_by_a_pipeline_stage_is_proven_for_analysis_706() {
+        for (command, language, interpreter, body) in [
+            (
+                "cat > /tmp/x/a.js <<'EOF'\nrequire('fs').rmSync('/home/user', {recursive: true});\nEOF\ncat data.json | node /tmp/x/a.js",
+                ScriptLanguage::JavaScript,
+                "node",
+                "require('fs').rmSync('/home/user', {recursive: true});",
+            ),
+            (
+                "cat > /tmp/x/a.py <<'EOF'\nimport shutil\nshutil.rmtree('/home/user')\nEOF\ncat data.json | python3 /tmp/x/a.py",
+                ScriptLanguage::Python,
+                "python3",
+                "import shutil\nshutil.rmtree('/home/user')",
+            ),
+            (
+                "cat > /tmp/x/a.rb <<'EOF'\nFileUtils.rm_rf('/home/user')\nEOF\ncat d | ruby /tmp/x/a.rb",
+                ScriptLanguage::Ruby,
+                "ruby",
+                "FileUtils.rm_rf('/home/user')",
+            ),
+            (
+                "cat > /tmp/x/a.pl <<'EOF'\nrmtree('/home/user');\nEOF\ncat d | perl /tmp/x/a.pl | sort",
+                ScriptLanguage::Perl,
+                "perl",
+                "rmtree('/home/user');",
+            ),
+            (
+                "cat > /tmp/x/a.js <<'EOF' && cat data.json | node /tmp/x/a.js\nf(u => !x);\nEOF",
+                ScriptLanguage::JavaScript,
+                "node",
+                "f(u => !x);",
+            ),
+            (
+                "cat > /tmp/x/a.sh <<'EOF'\ngit reset --hard\nEOF\ncat d | bash /tmp/x/a.sh",
+                ScriptLanguage::Bash,
+                "bash",
+                "git reset --hard",
+            ),
+        ] {
+            let proof = written_heredoc_interpreter_with_argv(command, true)
+                .unwrap_or_else(|| panic!("a pipeline stage runs the file: {command}"));
+            assert_eq!(proof.language, language, "{command}");
+            assert_eq!(proof.interpreter, interpreter, "{command}");
+            assert_eq!(&command[proof.body.clone()], body, "{command}");
+            assert!(
+                written_heredoc_interpreter(command).is_none(),
+                "no literal-data exemption rests on a pipeline: {command}"
+            );
+        }
+        for command in [
+            // No stage runs the written file.
+            "cat > /tmp/x/a.js <<'EOF'\nf(u => !x);\nEOF\ncat data.json | node /tmp/x/b.js",
+            "cat > /tmp/x/a.js <<'EOF'\nf(u => !x);\nEOF\ncat /tmp/x/a.js | sort",
+            // The writer is itself a pipeline stage.
+            "cat > /tmp/x/a.js <<'EOF' | node /tmp/x/a.js\nf(u => !x);\nEOF",
+            // A stage that is not one plain command.
+            "cat > /tmp/x/a.js <<'EOF'\nf(u => !x);\nEOF\ncat d | (node /tmp/x/a.js)",
+            // A shell chained on the heredoc line keeps raw-shell analysis.
+            "cat > /tmp/x/a.sh <<'EOF' && cat d | bash /tmp/x/a.sh\ngit reset --hard\nEOF",
+        ] {
+            assert!(
+                written_heredoc_interpreter_with_argv(command, true).is_none(),
+                "{command}"
             );
         }
     }

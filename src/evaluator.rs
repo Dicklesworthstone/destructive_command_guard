@@ -9589,12 +9589,19 @@ fn perl_ruby_option_word<'a>(
                 // named by a path or stdin is a file nothing here reads, as a
                 // script operand is. `un` and `mkmf` turn the program's words
                 // into file commands (`-run -e rm`), and `rake` and `shell`
-                // give it a shell.
+                // give it a shell. A debugger or REPL library (`-rdebug`,
+                // `-r debug/start`, `-rpry`) can take Ruby from stdin.
                 if language == crate::heredoc::ScriptLanguage::Ruby
                     && letter == b'r'
                     && !value.is_some_and(|name| {
                         names_installed_library(name)
-                            && !matches!(name, "un" | "mkmf" | "rake" | "shell")
+                            && !matches!(
+                                name,
+                                "un" | "mkmf" | "rake" | "shell" | "irb" | "pry" | "byebug"
+                            )
+                            && name != "debug"
+                            && !name.starts_with("debug/")
+                            && !name.starts_with("irb/")
                     })
                 {
                     return None;
@@ -10255,10 +10262,14 @@ fn raw_word_holds_an_expansion(word: &str) -> bool {
 /// stage unverified rather than guessing whether it takes a value. An inline
 /// program clears the stage only when [`piped_inline_program_is_inert`] says
 /// it does not run what it reads; with php's `-B`, `-R` and `-E` every one of
-/// them must. A script operand or php's `-F FILE`, whose program nothing here
-/// reads, stays unverified, and so does code loaded from a file named by path
-/// (`ruby -r ./x.rb`, `node --require ./x.js`, php's `-d auto_prepend_file=…`)
-/// or an option value that names stdin (`-c /dev/stdin`); a stdin device or
+/// them must. A script operand or php's `-F FILE` is the program, so the pipe
+/// is its data, as it is for `python3 x.py` and `bash x.sh` (#706), unless the
+/// script word is filled in by the shell, a setting loads other code
+/// (`NODE_OPTIONS=…`, `PERL5OPT=…`), or the operand is node's `inspect`
+/// debugger, which takes its commands from stdin. Code loaded from a file
+/// named by path (`ruby -r ./x.rb`, `node --require ./x.js`, php's
+/// `-d auto_prepend_file=…`), an option value that names stdin
+/// (`-c /dev/stdin`) and a debugger option stay unverified; a stdin device or
 /// `-` as the script reads the pipe.
 fn script_interpreter_pipeline_input_mode(
     command: &str,
@@ -10273,13 +10284,20 @@ fn script_interpreter_pipeline_input_mode(
     }
     let names_stdin =
         |word: &str| word == "-" || classify_shell_positional(word) == ShellPositional::StdinDevice;
-    // A script file is a program nothing here has read, so it stays
-    // unverified, as it was before the options were parsed.
+    // A script file is the program and the pipe is its data, as for
+    // `python3 x.py` (#706). A script word the shell fills in can be `-`, a
+    // code-loading setting runs other code first, and `node inspect FILE`
+    // starts a debugger that reads its commands from stdin.
     let operand_mode = |word: &str| {
         if names_stdin(word) {
             reads_stdin.clone()
-        } else {
+        } else if (language == crate::heredoc::ScriptLanguage::JavaScript && word == "inspect")
+            || stage_words_hold_an_expansion(command, &[word])
+            || INTERPRETER_CODE_SETTING.is_match(command)
+        {
             PipelineShellInputMode::Unverified
+        } else {
+            PipelineShellInputMode::DoesNotReadStdin
         }
     };
     let mut program = false;
@@ -48726,8 +48744,8 @@ mod tests {
     /// an option supplies one, read with each interpreter's own option
     /// grammar: a bundled `-pe CODE` supplies it (#611), while `-p` and
     /// ruby's `-E UTF-8` do not (#612). An inline Perl or Ruby program that
-    /// may run what it reads, and a script file nothing here reads, stay
-    /// unverified (#624).
+    /// may run what it reads stays unverified (#624). A script file is the
+    /// program and the pipe is its data, as for `python3 x.py` (#706).
     #[test]
     fn script_interpreter_stage_reads_the_program_its_options_name_611_612() {
         use std::mem::discriminant;
@@ -48794,8 +48812,31 @@ mod tests {
             "python3 -c 'import sys; print(sys.argv[1])' \"$ARG\"",
             "python3 -m json.tool",
             "python3 script.py \"$ARG\"",
+            // A script file is the program; the pipe is its data (#706).
+            "perl script.pl",
+            "perl -p script.pl",
+            "perl -w script.pl",
+            "perl -- script.pl",
+            "ruby script.rb",
+            "ruby -rjson script.rb",
+            "node script.js",
+            "node x.mjs",
+            "node scripts/x.js",
+            "node --no-warnings x.mjs",
+            "node -r dotenv/config x.js",
+            "nodejs x.js",
+            "php script.php",
+            "php -B 'echo 1;' -F x.php",
+            "php -E 'echo 1;' -F x.php",
+            // `-pie` is `-p -i` with backup suffix `e`: `s/x//` is the script
+            // file, not an inline program.
+            "perl -pie 's/x//'",
         ] {
-            assert_eq!(mode(cmd), data, "{cmd}: the program is the inline code");
+            assert_eq!(
+                mode(cmd),
+                data,
+                "{cmd}: the program is the inline code or the script"
+            );
         }
         for cmd in [
             "perl",
@@ -48827,15 +48868,24 @@ mod tests {
             assert_eq!(mode(cmd), program, "{cmd}: the program is the piped text");
         }
         for cmd in [
-            // A script file nothing here reads.
-            "perl script.pl",
-            "perl -p script.pl",
-            "perl -w script.pl",
-            "ruby script.rb",
-            "node script.js",
-            "php script.php",
-            // `-pie` is `-p -i` with backup suffix `e`: `s/x//` is a file.
-            "perl -pie 's/x//'",
+            // A script the shell names, code a setting loads first, a
+            // debugger that reads its commands from stdin, or a library
+            // that starts one (#706).
+            "node \"$SCRIPT\"",
+            "node $F",
+            "ruby ${DIR}/x.rb",
+            "perl $(which tool)",
+            "NODE_OPTIONS=--require=./x.js node x.js",
+            "PERL5OPT=-MFoo perl x.pl",
+            "RUBYOPT=-r./x ruby x.rb",
+            "node inspect x.js",
+            "perl -d x.pl",
+            "ruby -rdebug x.rb",
+            "ruby -r debug/start x.rb",
+            "ruby -rpry x.rb",
+            "ruby -rirb x.rb",
+            "ruby -r ./x.rb y.rb",
+            "node --require ./x.js y.js",
             // Inline programs that may run the text they read.
             "perl -ne 'system $_'",
             "perl -n -e 'system $_'",
@@ -48851,12 +48901,12 @@ mod tests {
             "ruby -e 'eval STDIN.read'",
             "ruby -ne 'puts %x(#{$_})'",
             "ruby -ne 'send(:system, $_)'",
-            // php's `-B` and `-E` code is judged like `-R`, and `-F FILE`
-            // runs a file per line whatever they hold.
+            // php's `-B` and `-E` code is judged like `-R`, before and
+            // beside a `-F FILE`.
             "php -B 'eval(stream_get_contents(STDIN));' -R ';'",
             "php -R 'echo $argn;' -E 'eval($s);'",
-            "php -B 'echo 1;' -F x.php",
-            "php -E 'echo 1;' -F x.php",
+            "php -B 'eval(stream_get_contents(STDIN));' -F x.php",
+            "php -E 'eval($s);' -F x.php",
             // Code loaded from a file named by path or stdin, or an option
             // that reads the pipe.
             "php -d auto_prepend_file=/dev/stdin -r 'echo 1;'",
@@ -49224,17 +49274,14 @@ mod tests {
             "cat x | php -r '$f = \"sys\" . \"tem\"; $f(stream_get_contents(STDIN));'",
             "cat x | php -B 'eval(stream_get_contents(STDIN));' -R ';'",
             "cat x | php -R 'echo $argn;' -E 'eval($s);'",
-            // Code from a file nothing here reads, or from the pipe.
-            "cat x | php -E 'echo 1;' -F x.php",
+            // Code from the pipe.
             "cat x | php -d auto_prepend_file=/dev/stdin -r 'echo 1;'",
             "cat x | ruby -r/dev/stdin -e '1'",
             "cat x | node -r /dev/stdin -e '1'",
             "cat x | node --require=./x.js -e '1'",
-            // No program, or one nothing here reads.
+            // No program: the pipe is the program.
             "cat /tmp/t.txt | perl",
             "cat /tmp/t.txt | perl -",
-            "cat /tmp/t.txt | perl -p script.pl",
-            "cat /tmp/t.txt | perl -pie 's/x//'",
             // An evaluating substitution with any delimiter or a later flag.
             "cat x | perl -ne 's/(.*)/$1/ee/1'",
             "cat x | perl -ne 's,(.*),$1,ee,1'",
@@ -49318,6 +49365,19 @@ mod tests {
         ] {
             let result = evaluate(cmd);
             assert!(result.is_denied(), "{cmd:?} must be denied: {result:?}");
+        }
+        // A script file is the program and the pipe is its data, as for
+        // `python3 x.py` (#706). `-pie` is `-p -i` with backup suffix `e`, so
+        // `s/x//` names the script file.
+        for cmd in [
+            "cat x | php -E 'echo 1;' -F x.php",
+            "cat /tmp/t.txt | perl -p script.pl",
+            "cat /tmp/t.txt | perl -pie 's/x//'",
+            "cat /tmp/t.txt | ruby script.rb",
+            "cat /tmp/t.txt | node script.mjs",
+        ] {
+            let result = evaluate(cmd);
+            assert!(!result.is_denied(), "{cmd:?} must be allowed: {result:?}");
         }
     }
 
