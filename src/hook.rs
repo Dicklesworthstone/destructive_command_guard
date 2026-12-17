@@ -1028,36 +1028,198 @@ pub enum HookReadError {
 /// denies unconditionally under `fail_closed`.
 pub const MAX_OVERSIZED_SCAN_BYTES: usize = 4 * 1024 * 1024;
 
+/// How long the hook waits for more of a request that has started to arrive
+/// and then stopped (issue #727).
+///
+/// A host writes the whole request when it starts the hook and closes the
+/// pipe, so the read normally ends at end-of-file at once. On Windows a hook
+/// can outlive the shell that launched it (Codex runs `pwsh` → `dcg.exe`),
+/// and when another process still holds the write end of dcg's stdin, that
+/// end-of-file never comes: the read used to wait forever, leaving idle
+/// `dcg.exe` processes behind. After this long with no new bytes the request
+/// is judged as received. A whole envelope is evaluated as usual; a cut-off
+/// one cannot be parsed and takes the malformed-input path (best-effort scan,
+/// then the usual fail-open or `DCG_FAIL_CLOSED` decision).
+pub const HOOK_INPUT_IDLE_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the hook waits for the first byte of a request (issue #727).
+///
+/// Ten minutes. A host writes its request as soon as it starts the hook, so
+/// this only ends a hook that will never get one: an orphan, or a hook started
+/// with a console instead of a pipe on stdin (#646). With nothing read there
+/// is no command to judge: the read fails as [`HookReadError::Io`]
+/// (`TimedOut`) and takes that path.
+pub const HOOK_INPUT_FIRST_BYTE_WAIT: Duration = Duration::from_secs(600);
+
+/// How a bounded hook-input read stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookInputEnd {
+    /// End-of-file: the host closed the pipe, the normal case.
+    Eof,
+    /// The byte cap was reached; the rest of the input is not read.
+    Cap,
+    /// No new bytes arrived within the wait that applied (see
+    /// [`HOOK_INPUT_FIRST_BYTE_WAIT`] and [`HOOK_INPUT_IDLE_WAIT`]).
+    Stalled,
+}
+
+/// Read at most `cap` bytes from `source`, giving up when it stalls.
+///
+/// The blocking reads run on a helper thread, so a source that never reaches
+/// end-of-file cannot hold the caller forever: it waits `first_byte_wait` for
+/// the first byte and then `idle_wait` for each later one. A helper left
+/// blocked after a stall ends with the process. If the thread cannot be
+/// started, this reads in the calling thread without the waits (the behaviour
+/// before #727) rather than failing the request.
+///
+/// Returns the bytes read and how the read ended; an error from `source`
+/// comes back with the bytes read before it.
+pub fn read_bounded_with_stall_limits<R>(
+    source: R,
+    cap: usize,
+    first_byte_wait: Duration,
+    idle_wait: Duration,
+) -> (Vec<u8>, io::Result<HookInputEnd>)
+where
+    R: Read + Send + 'static,
+{
+    use std::sync::mpsc;
+
+    const CHUNK: usize = 64 * 1024;
+    let source = std::sync::Arc::new(std::sync::Mutex::new(Some(source)));
+    // A small bound keeps the helper from buffering past the cap when the
+    // caller has stopped receiving.
+    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(4);
+    let thread_source = std::sync::Arc::clone(&source);
+    let spawned = std::thread::Builder::new()
+        .name("dcg-hook-input".to_string())
+        .spawn(move || {
+            let Some(mut source) = thread_source.lock().ok().and_then(|mut slot| slot.take())
+            else {
+                return;
+            };
+            let mut chunk = vec![0_u8; CHUNK];
+            loop {
+                match source.read(&mut chunk) {
+                    Ok(0) => {
+                        let _ = tx.send(Ok(Vec::new()));
+                        return;
+                    }
+                    Ok(n) => {
+                        if tx.send(Ok(chunk[..n].to_vec())).is_err() {
+                            return;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => {
+                        let _ = tx.send(Err(err));
+                        return;
+                    }
+                }
+            }
+        });
+
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+    if spawned.is_err() {
+        let Some(source) = source.lock().ok().and_then(|mut slot| slot.take()) else {
+            return (buf, Err(io::Error::other("hook input source unavailable")));
+        };
+        let mut limited = source.take(cap as u64);
+        let result = limited.read_to_end(&mut buf).map(|_| {
+            if buf.len() >= cap {
+                HookInputEnd::Cap
+            } else {
+                HookInputEnd::Eof
+            }
+        });
+        return (buf, result);
+    }
+
+    loop {
+        let wait = if buf.is_empty() {
+            first_byte_wait
+        } else {
+            idle_wait
+        };
+        match rx.recv_timeout(wait) {
+            Ok(Ok(chunk)) if chunk.is_empty() => return (buf, Ok(HookInputEnd::Eof)),
+            Ok(Ok(chunk)) => {
+                let room = cap.saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                if buf.len() >= cap {
+                    return (buf, Ok(HookInputEnd::Cap));
+                }
+            }
+            Ok(Err(err)) => return (buf, Err(err)),
+            Err(mpsc::RecvTimeoutError::Timeout) => return (buf, Ok(HookInputEnd::Stalled)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return (buf, Err(io::Error::other("hook input reader stopped")));
+            }
+        }
+    }
+}
+
 /// Read and parse hook input from stdin.
+///
+/// The read ends at end-of-file, or when the input stops arriving (see
+/// [`HOOK_INPUT_IDLE_WAIT`] and [`HOOK_INPUT_FIRST_BYTE_WAIT`]).
 ///
 /// # Errors
 ///
-/// Returns [`HookReadError::Io`] if stdin cannot be read,
+/// Returns [`HookReadError::Io`] if stdin cannot be read or nothing arrives,
 /// [`HookReadError::InvalidUtf8`] if the bytes are not valid UTF-8,
 /// [`HookReadError::Json`] if the input is not valid hook JSON, or
 /// [`HookReadError::InputTooLarge`] if the input exceeds `max_bytes`.
 pub fn read_hook_input(max_bytes: usize) -> Result<HookInput, HookReadError> {
-    let mut buf: Vec<u8> = Vec::with_capacity(256);
-    {
+    read_hook_input_from(
+        io::stdin(),
+        max_bytes,
+        HOOK_INPUT_FIRST_BYTE_WAIT,
+        HOOK_INPUT_IDLE_WAIT,
+    )
+}
+
+/// [`read_hook_input`] over any source and waits, for tests.
+///
+/// # Errors
+///
+/// As [`read_hook_input`].
+pub fn read_hook_input_from<R>(
+    source: R,
+    max_bytes: usize,
+    first_byte_wait: Duration,
+    idle_wait: Duration,
+) -> Result<HookInput, HookReadError>
+where
+    R: Read + Send + 'static,
+{
+    // One read covers both the size check (limit + 1 detects overflow) and,
+    // past the limit, the drain into the best-effort scan buffer up to the
+    // hard cap, so a pad-first payload cannot hide its command behind the
+    // size limit (#290).
+    let cap = max_bytes.saturating_add(1).max(MAX_OVERSIZED_SCAN_BYTES);
+    let (buf, end) = {
         let _phase = crate::perf::phase(crate::perf::ProfilePhase::InputRead);
-        let stdin = io::stdin();
-        // Read up to limit + 1 to detect overflow
-        let mut handle = stdin.lock().take(max_bytes as u64 + 1);
-        handle.read_to_end(&mut buf).map_err(HookReadError::Io)?;
+        read_bounded_with_stall_limits(source, cap, first_byte_wait, idle_wait)
+    };
+
+    match end {
+        // Past the limit a read error only shortens the scan buffer; it never
+        // changes the (already decided) oversized verdict.
+        Err(err) if buf.len() <= max_bytes => return Err(HookReadError::Io(err)),
+        Ok(HookInputEnd::Stalled) if buf.is_empty() => {
+            return Err(HookReadError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "no hook input arrived within {} s",
+                    first_byte_wait.as_secs()
+                ),
+            )));
+        }
+        _ => {}
     }
 
     if buf.len() > max_bytes {
-        // Keep draining into the scan buffer up to the hard cap so a
-        // pad-first payload cannot hide its command behind the size limit.
-        // Best-effort: a read error here just shortens the scan buffer, it
-        // never changes the (already decided) oversized verdict.
-        if buf.len() < MAX_OVERSIZED_SCAN_BYTES {
-            let _phase = crate::perf::phase(crate::perf::ProfilePhase::InputRead);
-            let remaining = (MAX_OVERSIZED_SCAN_BYTES - buf.len()) as u64;
-            let stdin = io::stdin();
-            let mut handle = stdin.lock().take(remaining);
-            let _ = handle.read_to_end(&mut buf);
-        }
         let len = buf.len();
         // Lossy: the cap can land mid-codepoint, and the scanner distrusts
         // anything it cannot decode cleanly anyway.
@@ -5129,6 +5291,116 @@ mod tests {
                 // SAFETY: as above.
                 unsafe { std::env::remove_var(self.key) };
             }
+        }
+    }
+
+    /// A pipe whose writer stays open: it yields `data`, then blocks like a
+    /// read with no end-of-file until the test drops the paired sender.
+    struct StallingSource {
+        data: std::io::Cursor<Vec<u8>>,
+        hold: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl StallingSource {
+        fn new(data: &[u8]) -> (Self, std::sync::mpsc::Sender<()>) {
+            let (release, hold) = std::sync::mpsc::channel();
+            (
+                Self {
+                    data: std::io::Cursor::new(data.to_vec()),
+                    hold,
+                },
+                release,
+            )
+        }
+    }
+
+    impl Read for StallingSource {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.data.read(out)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            let _ = self.hold.recv();
+            Ok(0)
+        }
+    }
+
+    const STALL_TEST_WAIT: Duration = Duration::from_millis(200);
+    const STALL_TEST_LIMIT: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn gh727_a_whole_request_without_end_of_file_is_judged_after_the_idle_wait() {
+        let payload = r#"{"tool_name":"Bash","tool_input":{"command":"git reset --hard"}}"#;
+        let (source, release) = StallingSource::new(payload.as_bytes());
+        let started = std::time::Instant::now();
+        let input = read_hook_input_from(source, 1024 * 1024, STALL_TEST_LIMIT, STALL_TEST_WAIT)
+            .expect("a whole envelope parses although the pipe never closed");
+        let elapsed = started.elapsed();
+        drop(release);
+        assert_eq!(
+            extract_command(&input),
+            Some("git reset --hard".to_string())
+        );
+        assert!(
+            elapsed >= STALL_TEST_WAIT && elapsed < STALL_TEST_LIMIT,
+            "the read must end after the idle wait, not at a deadline: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn gh727_a_cut_off_request_takes_the_malformed_input_path() {
+        // The reporter's reproduction: `{` written, pipe held open.
+        let (source, release) = StallingSource::new(b"{");
+        let started = std::time::Instant::now();
+        let result = read_hook_input_from(source, 1024 * 1024, STALL_TEST_LIMIT, STALL_TEST_WAIT);
+        let elapsed = started.elapsed();
+        drop(release);
+        match result {
+            Err(HookReadError::Json { raw, .. }) => assert_eq!(raw, "{"),
+            other => panic!("expected the malformed-input path, got {other:?}"),
+        }
+        assert!(elapsed < STALL_TEST_LIMIT, "read did not stop: {elapsed:?}");
+    }
+
+    #[test]
+    fn gh727_nothing_written_is_a_timed_out_read() {
+        let (source, release) = StallingSource::new(b"");
+        let result = read_hook_input_from(source, 1024 * 1024, STALL_TEST_WAIT, STALL_TEST_LIMIT);
+        drop(release);
+        match result {
+            Err(HookReadError::Io(err)) => {
+                assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected a timed-out read, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gh727_end_of_file_still_ends_the_read_at_once() {
+        let payload = br#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#;
+        let started = std::time::Instant::now();
+        let (bytes, end) = read_bounded_with_stall_limits(
+            std::io::Cursor::new(payload.to_vec()),
+            1024,
+            STALL_TEST_LIMIT,
+            STALL_TEST_LIMIT,
+        );
+        assert_eq!(end.expect("read ends cleanly"), HookInputEnd::Eof);
+        assert_eq!(bytes, payload);
+        assert!(started.elapsed() < STALL_TEST_LIMIT);
+    }
+
+    #[test]
+    fn gh727_oversized_input_still_drains_to_the_scan_cap() {
+        // #290: past the size limit the read continues into the best-effort
+        // scan buffer up to MAX_OVERSIZED_SCAN_BYTES, then stops.
+        let source = std::io::Read::take(std::io::repeat(b'x'), 64 * 1024 * 1024);
+        match read_hook_input_from(source, 1024, STALL_TEST_LIMIT, STALL_TEST_LIMIT) {
+            Err(HookReadError::InputTooLarge { len, prefix }) => {
+                assert_eq!(len, MAX_OVERSIZED_SCAN_BYTES);
+                assert_eq!(prefix.len(), MAX_OVERSIZED_SCAN_BYTES);
+            }
+            other => panic!("expected InputTooLarge, got {other:?}"),
         }
     }
 
