@@ -9126,6 +9126,15 @@ fn quoted_non_shell_heredoc_ranges(command: &str, limit: usize) -> Vec<Range<usi
             &mut overridden,
             &mut override_parse_error,
         );
+        // `uv run … python -` (#544): the shell looks up `uv` as well.
+        if heredoc_receiver_launched_by_uv(command, heredoc.operator_start) {
+            find_shell_name_override_deep(
+                ast.root(),
+                "uv",
+                &mut overridden,
+                &mut override_parse_error,
+            );
+        }
         if !overridden && !override_parse_error {
             ranges.push(body_start..body_end);
         }
@@ -9197,12 +9206,16 @@ fn heredoc_receiver_language(command: &str, heredoc_start: usize) -> Option<Scri
         .rfind(['\n', '\r'])
         .map_or(0, |at| at + 1);
     let words = tokenize_backwards(command.get(line_start..heredoc_start)?.trim_end());
-    if words
+    // The receiver is the command word, or the interpreter that
+    // `uv run … python` starts (#544).
+    let command_words: Vec<&String> = words
         .iter()
         .rev()
-        .find(|word| !is_shell_env_assignment(word))
-        != Some(&token)
-    {
+        .skip_while(|word| is_shell_env_assignment(word))
+        .collect();
+    let receiver = uv_run_python_index(&command_words)
+        .map_or_else(|| command_words.first(), |at| command_words.get(at));
+    if receiver.copied() != Some(&token) {
         return None;
     }
     let name = token.rsplit(['/', '\\']).next().unwrap_or(token.as_str());
@@ -9989,9 +10002,10 @@ fn extract_heredoc_target_resolution(
     // the command that owns the heredoc rather than the last argument before
     // the operator.
     let tokens = tokenize_backwards(trimmed);
+    let forward: Vec<&String> = tokens.iter().rev().collect();
     let mut wrapper_seen = false;
 
-    for token in tokens.iter().rev() {
+    for (position, token) in forward.iter().copied().enumerate() {
         if is_shell_env_assignment(token) {
             continue;
         }
@@ -10057,6 +10071,10 @@ fn extract_heredoc_target_resolution(
             continue;
         }
 
+        // `uv run … python -` hands the heredoc to the interpreter (#544).
+        if let Some(offset) = uv_run_python_index(&forward[position..]) {
+            return Some((forward[position + offset].clone(), wrapper_seen));
+        }
         return Some((token.clone(), wrapper_seen));
     }
 
@@ -10275,6 +10293,24 @@ pub(crate) fn stdin_data_sink_may_be_overridden(
         return !(is_trusted_os_data_sink_path(&lexical_target, target)
             || is_trusted_interpreter_path(&lexical_target, target));
     }
+    // `uv run … python -` (#544): the shell looks up `uv`, not the
+    // interpreter, so `uv` must be free of overrides as well.
+    if heredoc_receiver_launched_by_uv(command, redirection_start)
+        && heredoc_receiver_name_may_be_overridden(command, redirection_start, "uv")
+    {
+        return true;
+    }
+    heredoc_receiver_name_may_be_overridden(command, redirection_start, target)
+}
+
+/// Whether a function, alias, exported function or other override visible to
+/// the shell that feeds the heredoc at `redirection_start` may rebind the
+/// command name `target`.
+fn heredoc_receiver_name_may_be_overridden(
+    command: &str,
+    redirection_start: usize,
+    target: &str,
+) -> bool {
     if std::env::var_os(format!("BASH_FUNC_{target}%%")).is_some() {
         return true;
     }
@@ -11548,6 +11584,7 @@ fn direct_interpreter_stdin_owner(command: &str, operator_start: usize) -> bool 
             return None;
         }
         let words = shell_words::split(header).ok()?;
+        let words = uv_run_python_index(&words).map_or(&words[..], |at| &words[at..]);
         let (program, arguments) = words.split_first()?;
         if !is_non_shell_interpreter_stdin_command(program)
             || !interpreter_arguments_read_program_from_stdin(program, arguments)
@@ -11562,6 +11599,7 @@ fn direct_interpreter_stdin_owner(command: &str, operator_start: usize) -> bool 
     let Ok(words) = shell_words::split(&owner) else {
         return false;
     };
+    let words = uv_run_python_index(&words).map_or(&words[..], |at| &words[at..]);
     let Some((program, arguments)) = words.split_first() else {
         return false;
     };
@@ -11720,6 +11758,104 @@ fn node_warning_option(option: &str) -> bool {
             | "--trace-deprecation"
             | "--trace_deprecation"
     )
+}
+
+/// `uv run [OPTIONS] PYTHON [ARGS]…` runs PYTHON from the project's
+/// environment with ARGS, so for a heredoc it is the same receiver as
+/// `PYTHON [ARGS]…` (#544). Returns the index of the PYTHON word when `words`
+/// has exactly that shape: the bare word `uv`, `run`, options only from a
+/// closed list that cannot change which program uv starts, an optional `--`,
+/// then a bare word naming Python. Anything else keeps `uv` as the receiver:
+/// a path to uv, `--with` (it adds packages, which can add executables),
+/// `--python` with anything but a version number, `-m`, `--script`,
+/// `--env-file`, an unknown option, or `uv run -`, whose program uv reads
+/// itself.
+fn uv_run_python_index<S: AsRef<str>>(words: &[S]) -> Option<usize> {
+    const FLAGS: &[&str] = &[
+        "--no-project",
+        "--isolated",
+        "--frozen",
+        "--locked",
+        "--no-sync",
+        "--offline",
+        "--no-dev",
+        "--all-extras",
+        "--active",
+        "--exact",
+        "--no-editable",
+        "--no-config",
+        "--no-progress",
+        "--quiet",
+        "-q",
+        "--verbose",
+        "-v",
+    ];
+    const VALUED: &[&str] = &[
+        "--project",
+        "--directory",
+        "--extra",
+        "--group",
+        "--package",
+    ];
+    let version = |value: &str| {
+        value.starts_with(|c: char| c.is_ascii_digit())
+            && value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    };
+    let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
+    let word = |index: usize| words.get(index).copied();
+    if word(0)? != "uv" || word(1)? != "run" {
+        return None;
+    }
+    let mut index = 2;
+    loop {
+        let option = word(index)?;
+        if option == "--" {
+            index += 1;
+            break;
+        }
+        if !option.starts_with('-') {
+            break;
+        }
+        if FLAGS.contains(&option) {
+            index += 1;
+        } else if VALUED.contains(&option) {
+            word(index + 1)?;
+            index += 2;
+        } else if matches!(option, "--python" | "-p") {
+            if !version(word(index + 1)?) {
+                return None;
+            }
+            index += 2;
+        } else if let Some((name, value)) = option.split_once('=')
+            && (VALUED.contains(&name) || (name == "--python" && version(value)))
+        {
+            index += 1;
+        } else {
+            return None;
+        }
+    }
+    let interpreter = word(index)?;
+    (!interpreter.contains(['/', '\\'])
+        && ScriptLanguage::from_command(interpreter) == ScriptLanguage::Python)
+        .then_some(index)
+}
+
+/// Whether the physical line that owns the heredoc at `heredoc_start` starts a
+/// `uv run … PYTHON` launcher anywhere ([`uv_run_python_index`]). Used only to
+/// add `uv` to the names checked for overrides, so a match elsewhere on the
+/// line is merely more conservative.
+fn heredoc_receiver_launched_by_uv(command: &str, heredoc_start: usize) -> bool {
+    let Some(before) = command.get(..heredoc_start) else {
+        return false;
+    };
+    let line_start = before.rfind(['\n', '\r']).map_or(0, |at| at + 1);
+    let forward: Vec<String> = tokenize_backwards(before[line_start..].trim_end())
+        .into_iter()
+        .rev()
+        .collect();
+    (0..forward.len()).any(|at| uv_run_python_index(&forward[at..]).is_some())
 }
 
 /// Whether an interpreter invoked with these arguments reads its program
@@ -12123,6 +12259,7 @@ fn heredoc_program_is_isolated<D: ast_grep_core::Doc>(
     let Ok(words) = shell_words::split(owner_text) else {
         return false;
     };
+    let words = uv_run_python_index(&words).map_or(&words[..], |at| &words[at..]);
     let Some((program, arguments)) = words.split_first() else {
         return false;
     };

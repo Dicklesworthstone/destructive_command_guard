@@ -388,6 +388,21 @@ impl DocumentationProof {
                     .insert("sys".to_string(), DocumentationValue::PythonSys);
                 Some(Scalar)
             }
+            "import_statement" | "import_from_statement"
+                if self.allow_data_inspection && self.language == ScriptLanguage::Python =>
+            {
+                // Importing pathlib runs no code of the program's own (the
+                // pathlib write proof below admits the same import). The name
+                // it binds is unknown to this proof, so any later use of it
+                // still withdraws the proof (#544).
+                let bound = match node.text().as_ref() {
+                    "from pathlib import Path" => "Path",
+                    "import pathlib" => "pathlib",
+                    _ => return None,
+                };
+                self.values.remove(bound);
+                Some(Scalar)
+            }
             "attribute"
                 if self.allow_data_inspection
                     && self.language == ScriptLanguage::Python
