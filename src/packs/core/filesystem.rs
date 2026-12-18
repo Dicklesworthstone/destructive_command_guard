@@ -2631,6 +2631,15 @@ fn parse_unverified_rm_command_segment(
     let powershell_expression_argv = powershell_call_operator
         .then(|| powershell_call_expression_argv(command))
         .flatten();
+    // `f() { "$r" -rf /`, `case x in x) "$r" -rf /` and `then "$r" -rf /`
+    // put shell syntax before the command that runs; read the command after
+    // it, as the Git pack does.
+    let command = if matches!(dialect, ShellDialect::Posix | ShellDialect::Unknown) {
+        crate::packs::core::git::command_after_posix_control_prefixes(command, ShellDialect::Posix)
+            .0
+    } else {
+        command
+    };
     let (command, leading_stdin_redirect) = strip_leading_rm_prefixes(command);
     let normalized = strip_rm_dynamic_frontends(command);
     let tokens = tokenize_for_shell_dialect(&normalized, dialect);

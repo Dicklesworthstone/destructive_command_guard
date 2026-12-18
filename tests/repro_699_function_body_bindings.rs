@@ -62,8 +62,8 @@ fn bindings_do_not_cross_the_body_boundary_issue_699() {
     for cmd in [
         // `local` outside a function fails, so `r` is never set.
         r#"local r=/x/vm.sh; "$r" -d x"#,
-        // The function can run after the outer value changed.
-        r#"r=/x/vm.sh; f() { "$r" -d x; }; f"#,
+        // The function runs after the outer value changed.
+        r#"r=/x/vm.sh; f() { "$r" branch -D main; }; r=git; f"#,
         // A body's binding does not reach the caller.
         r#"f() { local r=/x/vm.sh; }; f; "$r" -d x"#,
         // Nor another function.
@@ -161,6 +161,6 @@ fn anything_that_can_change_the_assignment_keeps_the_denial_issue_699() {
     let cmd = format!("local() {{ :; }}; {local_body}");
     assert!(denied(&cmd), "must stay denied: {cmd:?}");
     // The caller may set IFS, so an unquoted use is not proven.
-    let cmd = r#"IFS=/; f() { r=/x/vm.sh; $r branch -D main; }; f"#;
+    let cmd = r"IFS=/; f() { r=/x/vm.sh; $r branch -D main; }; f";
     assert!(denied(cmd), "must stay denied: {cmd:?}");
 }

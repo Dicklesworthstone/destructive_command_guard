@@ -16712,6 +16712,11 @@ enum ModeledPosixExecutableInvocation {
 struct PosixExecutableAssignmentModel {
     inert_ranges: Vec<std::ops::Range<usize>>,
     invocations: Vec<ModeledPosixExecutableInvocation>,
+    /// `$name` command words the statement model did not reach, resolved with
+    /// the values the command assigns to the name. Judged only when the
+    /// command is otherwise a clean allow (see
+    /// [`append_unreached_posix_variable_uses`]).
+    unreached_uses: Vec<ResolvedPosixExecutableInvocation>,
 }
 
 #[derive(Debug)]
@@ -18195,10 +18200,202 @@ fn model_literal_posix_executable_assignments(
         ModeledPosixIfs::Default,
     );
     append_posix_function_body_models(command, dialect, &mut model);
+    append_unreached_posix_variable_uses(command, dialect, &mut model);
     if model.invocations.is_empty() {
-        return PosixExecutableAssignmentModel::default();
+        // Without a resolved use, no range may be masked; the unreached uses
+        // are still judged.
+        return PosixExecutableAssignmentModel {
+            unreached_uses: model.unreached_uses,
+            ..PosixExecutableAssignmentModel::default()
+        };
     }
     model
+}
+
+/// The most invocations [`append_unreached_posix_variable_uses`] adds to one
+/// command, and the most values it tries for one name.
+const MAX_UNREACHED_POSIX_USES: usize = 32;
+const MAX_UNREACHED_POSIX_VALUES: usize = 8;
+
+/// Resolve, deny-only, every `$name` command word the statement model did not
+/// reach.
+///
+/// The model reads straight-line statements and stops at the first construct
+/// it does not follow: `if`, `case`, a subshell, a function definition,
+/// `source`. A `$r` past that point was resolved by nothing, so a family with
+/// no rule for an unknown executable allowed it: `r=dd; if true; then "$r"
+/// of=/dev/sda; fi` and `r=git; f() { "$r" reset --hard; }; f` ran their
+/// literal commands unjudged. Each such use is evaluated with every literal
+/// value the command assigns to the name anywhere, since a function body
+/// runs when it is called and its `$r` can hold a value assigned after the
+/// definition (`r=/x/vm.sh; f() { "$r" branch -D main; }; r=git; f`).
+///
+/// These invocations only add findings, and only to a command that is
+/// otherwise a clean allow: a command already denied keeps its own finding
+/// (after `eval`, a value is unverified, not the one assigned before it). No
+/// range is masked, so the original command is still judged exactly as
+/// before.
+fn append_unreached_posix_variable_uses(
+    command: &str,
+    dialect: ShellDialect,
+    model: &mut PosixExecutableAssignmentModel,
+) {
+    if !matches!(dialect, ShellDialect::Posix | ShellDialect::Unknown)
+        || !command.contains('$')
+        || !command.contains('=')
+        || command.len() > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
+    {
+        return;
+    }
+    let heredoc_bodies = if command.contains("<<") {
+        crate::heredoc::heredoc_bodies_with_operators(command)
+    } else {
+        Vec::new()
+    };
+    let statements: Vec<(usize, &str)> = top_level_segment_ranges(command)
+        .into_iter()
+        .filter(|&(start, end)| {
+            !heredoc_bodies
+                .iter()
+                .any(|(body, _)| body.start < end && start < body.end)
+        })
+        .filter_map(|(start, end)| {
+            let segment = command.get(start..end)?;
+            let (statement, offset) = crate::packs::core::git::command_after_posix_control_prefixes(
+                segment,
+                ShellDialect::Posix,
+            );
+            (!statement.trim().is_empty()).then_some((start + offset, statement))
+        })
+        .collect();
+
+    let mut values: Vec<(String, Vec<String>)> = Vec::new();
+    let mut record = |name: &str, value: String| {
+        let index = values
+            .iter()
+            .position(|(known, _)| known == name)
+            .unwrap_or_else(|| {
+                values.push((name.to_string(), Vec::new()));
+                values.len() - 1
+            });
+        let candidates = &mut values[index].1;
+        if candidates.len() < MAX_UNREACHED_POSIX_VALUES && !candidates.contains(&value) {
+            candidates.push(value);
+        }
+    };
+    for &(_, statement) in &statements {
+        let assignments = posix_executable_assignment_parts(statement)
+            .map(|assignment| vec![assignment])
+            .or_else(|| posix_multiple_assignment_parts(statement))
+            .or_else(|| posix_declaration_assignment_parts(statement))
+            .or_else(|| posix_local_assignment_parts(statement))
+            .unwrap_or_default();
+        for (name, raw_value) in assignments {
+            if let Some(value) = literal_posix_executable_value(raw_value) {
+                record(name, value);
+            }
+        }
+        if let Some((name, words)) = parse_posix_for_loop_header_with(statement, true) {
+            for word in words {
+                record(&name, word);
+            }
+        }
+    }
+    if values.is_empty() {
+        return;
+    }
+
+    let covered = |range: &std::ops::Range<usize>| {
+        model.invocations.iter().any(|invocation| {
+            let other = match invocation {
+                ModeledPosixExecutableInvocation::Resolved(resolved) => &resolved.segment_range,
+                ModeledPosixExecutableInvocation::Unverified { range, .. } => range,
+            };
+            other.start < range.end && range.start < other.end
+        }) || model
+            .inert_ranges
+            .iter()
+            .any(|inert| inert.start <= range.start && range.end <= inert.end)
+    };
+    let ifs = if command.contains("IFS") {
+        ModeledPosixIfs::Unverified
+    } else {
+        ModeledPosixIfs::Default
+    };
+    let mut added = Vec::new();
+    let mut resolved_bytes = 0usize;
+    'statements: for &(start, statement) in &statements {
+        let segment_range = start..start + statement.len();
+        let Some((name, argv0_range, quoted, _)) = posix_variable_argv0(statement) else {
+            continue;
+        };
+        if covered(&segment_range) {
+            // The model resolved this use with the shell syntax in front of it
+            // still attached, as in `( 'find' … )`, which hides the command
+            // word from rules that read it at the start of a statement. Judge
+            // the same value again as a statement of its own.
+            let argv0_at = start + argv0_range.start;
+            let twin = model.invocations.iter().find_map(|invocation| {
+                let ModeledPosixExecutableInvocation::Resolved(resolved) = invocation else {
+                    return None;
+                };
+                let resolved_at = resolved.segment_range.start + resolved.argv0_range.start;
+                if resolved_at != argv0_at || resolved.segment_range.start >= start {
+                    return None;
+                }
+                let replacement = resolved.command.get(
+                    resolved.argv0_range.start
+                        ..resolved.argv0_range.start + resolved.replacement_len,
+                )?;
+                Some((replacement.to_string(), resolved.split_inline_launcher))
+            });
+            if let Some((replacement, split_inline_launcher)) = twin {
+                if added.len() >= MAX_UNREACHED_POSIX_USES {
+                    break;
+                }
+                let mut resolved = String::with_capacity(statement.len() + replacement.len());
+                resolved.push_str(&statement[..argv0_range.start]);
+                resolved.push_str(&replacement);
+                resolved.push_str(&statement[argv0_range.end..]);
+                added.push(ResolvedPosixExecutableInvocation {
+                    segment_range,
+                    argv0_range,
+                    replacement_len: replacement.len(),
+                    command: resolved,
+                    split_inline_launcher,
+                });
+            }
+            continue;
+        }
+        let Some((_, candidates)) = values.iter().find(|(known, _)| *known == name) else {
+            continue;
+        };
+        for value in candidates {
+            let Ok((replacement, split_inline_launcher)) =
+                render_posix_executable_expansion(value, quoted, ifs)
+            else {
+                continue;
+            };
+            let mut resolved = String::with_capacity(statement.len() + replacement.len());
+            resolved.push_str(&statement[..argv0_range.start]);
+            resolved.push_str(&replacement);
+            resolved.push_str(&statement[argv0_range.end..]);
+            resolved_bytes = resolved_bytes.saturating_add(resolved.len());
+            if added.len() >= MAX_UNREACHED_POSIX_USES
+                || resolved_bytes > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
+            {
+                break 'statements;
+            }
+            added.push(ResolvedPosixExecutableInvocation {
+                segment_range: segment_range.clone(),
+                argv0_range: argv0_range.clone(),
+                replacement_len: replacement.len(),
+                command: resolved,
+                split_inline_launcher,
+            });
+        }
+    }
+    model.unreached_uses = added;
 }
 
 /// Where a modeled statement list runs (#699).
@@ -20856,8 +21053,13 @@ fn evaluate_command_in_dialect_union(
     primary
 }
 
+/// Evaluate one dialect view, then judge the `$name` command words the
+/// executable-assignment model did not reach.
+///
+/// Those uses are judged last and only when the command is otherwise a clean
+/// allow, so they add a denial to a command that had none and never replace a
+/// finding, an allowlist grant or an allow-once grant the command already has.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines)]
 fn evaluate_command_in_single_dialect_view(
     command: &str,
     enabled_keywords: &[&str],
@@ -20872,6 +21074,89 @@ fn evaluate_command_in_single_dialect_view(
     shell_dialect: crate::normalize::ShellDialect,
     nested_command_depth: usize,
     inherited_automated_stdin: bool,
+) -> EvaluationResult {
+    let mut unreached_uses = Vec::new();
+    let result = evaluate_command_in_single_dialect_view_reached(
+        command,
+        enabled_keywords,
+        ordered_packs,
+        keyword_index,
+        compiled_overrides,
+        allowlists,
+        heredoc_settings,
+        allow_once_audit,
+        project_path,
+        deadline,
+        shell_dialect,
+        nested_command_depth,
+        inherited_automated_stdin,
+        &mut unreached_uses,
+    );
+    if unreached_uses.is_empty()
+        || nested_result_decides(&result)
+        || result.allowlist_override.is_some()
+        || result.bypass_method.is_some()
+    {
+        return result;
+    }
+    let project_path = resolve_project_path(heredoc_settings, project_path);
+    let project_path = project_path.as_deref();
+    if command_allowlisted_as_written(command, allowlists, project_path) {
+        return result;
+    }
+    let mut first_allowlist_hit = None;
+    for invocation in &unreached_uses {
+        let mut nested = evaluate_command_with_pack_order_deadline_at_path_inner(
+            &invocation.command,
+            enabled_keywords,
+            ordered_packs,
+            keyword_index,
+            compiled_overrides,
+            allowlists,
+            heredoc_settings,
+            allow_once_audit,
+            project_path,
+            deadline,
+            ShellDialect::Posix,
+            nested_command_depth + 1,
+            inherited_automated_stdin,
+        );
+        if nested_result_decides(&nested) {
+            remap_modeled_posix_invocation_result(&mut nested, invocation, command);
+            return nested;
+        }
+        if invocation.split_inline_launcher
+            && let Some(denial) = launcher_unverified_denial(
+                POSIX_INLINE_LAUNCHER_UNVERIFIED_RULE,
+                "Field splitting introduces an interpreter's inline-code options from an executable variable; this launcher form requires explicit review",
+                allowlists,
+                project_path,
+                &mut first_allowlist_hit,
+            )
+        {
+            return denial;
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
+fn evaluate_command_in_single_dialect_view_reached(
+    command: &str,
+    enabled_keywords: &[&str],
+    ordered_packs: &[String],
+    keyword_index: Option<&crate::packs::EnabledKeywordIndex>,
+    compiled_overrides: &crate::config::CompiledOverrides,
+    allowlists: &LayeredAllowlist,
+    heredoc_settings: &crate::config::HeredocSettings,
+    allow_once_audit: Option<&crate::pending_exceptions::AllowOnceAuditConfig<'_>>,
+    project_path: Option<&Path>,
+    deadline: Option<&Deadline>,
+    shell_dialect: crate::normalize::ShellDialect,
+    nested_command_depth: usize,
+    inherited_automated_stdin: bool,
+    unreached_uses: &mut Vec<ResolvedPosixExecutableInvocation>,
 ) -> EvaluationResult {
     if nested_command_depth > MAX_EMBEDDED_SHELL_DEPTH {
         return EvaluationResult::denied_by_legacy(
@@ -20990,7 +21275,9 @@ fn evaluate_command_in_single_dialect_view(
     let project_path = resolve_project_path(heredoc_settings, project_path);
     let project_path = project_path.as_deref();
 
-    let posix_executable_model = model_literal_posix_executable_assignments(command, shell_dialect);
+    let mut posix_executable_model =
+        model_literal_posix_executable_assignments(command, shell_dialect);
+    *unreached_uses = std::mem::take(&mut posix_executable_model.unreached_uses);
 
     // Launcher and substitution evaluation may recurse before pack matching.
     // Honor an authorization for the original outer command first, after

@@ -1523,7 +1523,158 @@ pub(crate) fn command_after_posix_control_prefixes(
     segment: &str,
     dialect: ShellDialect,
 ) -> (&str, usize) {
-    command_after_posix_control_prefixes_bounded(segment, dialect, 0)
+    let (command, offset) = command_after_posix_control_prefixes_bounded(segment, dialect, 0);
+    if dialect == ShellDialect::Posix {
+        (without_trailing_posix_closers(command), offset)
+    } else {
+        (command, offset)
+    }
+}
+
+/// `"$g" reset --hard )` is the last command of a subshell: the `)` and any
+/// redirections after it are the group's syntax, not arguments. Cut them off
+/// so the command reads as itself. Anything else after an unbalanced `)` (in
+/// a well-formed command there is nothing) keeps the slice whole.
+fn without_trailing_posix_closers(command: &str) -> &str {
+    if !command.contains(')') {
+        return command;
+    }
+    let tokens = tokenize_for_shell_dialect(command, ShellDialect::Posix);
+    let mut depth = 0usize;
+    let Some(close) = tokens.iter().position(|token| {
+        if token.kind != NormalizeTokenKind::Separator {
+            return false;
+        }
+        match token.text(command) {
+            Some("(") => {
+                depth += 1;
+                false
+            }
+            Some(")") if depth > 0 => {
+                depth -= 1;
+                false
+            }
+            Some(")") => true,
+            _ => false,
+        }
+    }) else {
+        return command;
+    };
+    let mut expect_target = false;
+    for token in &tokens[close + 1..] {
+        let Some(raw) = token.text(command) else {
+            return command;
+        };
+        if token.kind == NormalizeTokenKind::Separator {
+            if raw != ")" || expect_target {
+                return command;
+            }
+            continue;
+        }
+        if expect_target {
+            expect_target = false;
+            continue;
+        }
+        let operator = raw.trim_start_matches(|c: char| c.is_ascii_digit());
+        if !(operator.starts_with(['<', '>']) || operator.starts_with("&>")) {
+            return command;
+        }
+        expect_target = operator.bytes().all(|byte| b"<>&|".contains(&byte));
+    }
+    if expect_target {
+        return command;
+    }
+    command[..tokens[close].byte_range.start].trim_end()
+}
+
+/// The syntax a POSIX segment can carry before the command it runs, besides
+/// reserved words: a subshell's `(`, a function definition's `NAME ( )`
+/// before its body, `case WORD in` and a case item's `PATTERN )` or
+/// `( PATTERN )`. Returns the rest of the segment after one such head, which
+/// may begin with another (`f() ( "$g" reset --hard`).
+///
+/// A segment that is only a `WORD )` is a subshell's last command with no
+/// arguments, or a case item with an empty body; either way nothing here
+/// runs Git with arguments.
+fn command_after_posix_structural_head(segment: &str) -> Option<(&str, usize)> {
+    let trimmed = segment.trim_start();
+    let mut first_words = trimmed.split_whitespace();
+    let first = first_words.next()?;
+    let second = first_words.next().unwrap_or_default();
+    if !(first.starts_with('(')
+        || first == "case"
+        || first.contains([')', '('])
+        || second.starts_with(['(', ')']))
+    {
+        return None;
+    }
+    let tokens = tokenize_for_shell_dialect(segment, ShellDialect::Posix);
+    let text = |index: usize| tokens.get(index).and_then(|token| token.text(segment));
+    let is_separator = |index: usize, value: &str| {
+        tokens
+            .get(index)
+            .is_some_and(|token| token.kind == NormalizeTokenKind::Separator)
+            && text(index) == Some(value)
+    };
+    let is_word = |index: usize| {
+        tokens
+            .get(index)
+            .is_some_and(|token| token.kind == NormalizeTokenKind::Word)
+    };
+    let rest_from = |index: Option<usize>| match index.and_then(|index| tokens.get(index)) {
+        Some(token) => Some((&segment[token.byte_range.start..], token.byte_range.start)),
+        None => Some((&segment[segment.len()..], segment.len())),
+    };
+    let head = next_posix_prefix_token(segment, &tokens, 0)?;
+    if is_separator(head, "(") {
+        // `((` opens arithmetic, not a subshell.
+        let after = tokens[head].byte_range.end;
+        if segment[after..].starts_with('(') {
+            return None;
+        }
+        return rest_from(next_posix_prefix_token(segment, &tokens, head + 1));
+    }
+    if !is_word(head) {
+        return None;
+    }
+    let next = next_posix_prefix_token(segment, &tokens, head + 1);
+    if text(head) == Some("case") {
+        // `case WORD in PATTERN) …` or `case WORD in (PATTERN) …`.
+        let subject = next?;
+        let keyword = next_posix_prefix_token(segment, &tokens, subject + 1)?;
+        if !is_word(subject) || text(keyword) != Some("in") {
+            return None;
+        }
+        let mut pattern = next_posix_prefix_token(segment, &tokens, keyword + 1)?;
+        if is_separator(pattern, "(") {
+            pattern = next_posix_prefix_token(segment, &tokens, pattern + 1)?;
+        }
+        let close = next_posix_prefix_token(segment, &tokens, pattern + 1)?;
+        if !is_word(pattern) || !is_separator(close, ")") {
+            return None;
+        }
+        return rest_from(next_posix_prefix_token(segment, &tokens, close + 1));
+    }
+    let next = next?;
+    if is_separator(next, ")") {
+        // A case item's `PATTERN)`.
+        return rest_from(next_posix_prefix_token(segment, &tokens, next + 1));
+    }
+    if is_separator(next, "(") {
+        // `NAME ( ) compound-command`: the body is what runs when it is called.
+        let close = next_posix_prefix_token(segment, &tokens, next + 1)?;
+        if !is_separator(close, ")") {
+            return None;
+        }
+        let Some(opener) = next_posix_prefix_token(segment, &tokens, close + 1) else {
+            return rest_from(None);
+        };
+        if !posix_compound_command_opener(segment, &tokens, opener) {
+            return None;
+        }
+        return posix_command_after_compound_opener(segment, &tokens, opener);
+    }
+    None
 }
 
 fn command_after_posix_control_prefixes_bounded(
@@ -1546,6 +1697,15 @@ fn command_after_posix_control_prefixes_bounded(
             return (&segment[git_offset..], git_offset);
         }
         return (segment, 0);
+    }
+
+    if let Some((body, offset)) = command_after_posix_structural_head(segment) {
+        if body.is_empty() {
+            return (body, offset);
+        }
+        let (command, nested_offset) =
+            command_after_posix_control_prefixes_bounded(body, dialect, nesting_depth + 1);
+        return (command, offset.saturating_add(nested_offset));
     }
 
     // Direct Git invocations dominate this hot path. Avoid a second shell
@@ -1576,6 +1736,16 @@ fn command_after_posix_control_prefixes_bounded(
             return (segment, 0);
         };
         if token.kind != NormalizeTokenKind::Word {
+            // `then ( git …` / `do ( git …`: a subshell after a reserved word.
+            if stripped_reserved_word && token.text(segment) == Some("(") {
+                let start = token.byte_range.start;
+                let (command, nested_offset) = command_after_posix_control_prefixes_bounded(
+                    &segment[start..],
+                    dialect,
+                    nesting_depth + 1,
+                );
+                return (command, start.saturating_add(nested_offset));
+            }
             return (segment, 0);
         }
         let Some(raw) = token.text(segment) else {
@@ -1631,8 +1801,15 @@ fn command_after_posix_control_prefixes_bounded(
             return (segment, 0);
         }
         if stripped_reserved_word {
+            // The rest begins with an ordinary word, but it can still carry a
+            // structural head (`do f() { git …`, `then ( git …`).
             let start = token.byte_range.start;
-            return (&segment[start..], start);
+            let (command, nested_offset) = command_after_posix_control_prefixes_bounded(
+                &segment[start..],
+                dialect,
+                nesting_depth + 1,
+            );
+            return (command, start.saturating_add(nested_offset));
         }
         return (segment, 0);
     }
