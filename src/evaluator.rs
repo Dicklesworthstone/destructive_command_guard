@@ -18536,7 +18536,20 @@ fn model_literal_posix_executable_statements(
             match record_posix_executable_assignment(name, raw_value, &mut bindings, &mut ifs) {
                 PosixAssignmentOutcome::Recorded => assignment_ranges.push(start..end),
                 PosixAssignmentOutcome::Skipped => {}
-                PosixAssignmentOutcome::Stop => break,
+                PosixAssignmentOutcome::Stop => {
+                    if !deny_only && confirmed_before_branch.is_none() {
+                        append_fixed_basename_uses(
+                            command,
+                            &ranges,
+                            &separators,
+                            segment_index,
+                            (name, raw_value),
+                            &mut assignment_ranges,
+                            &mut model,
+                        );
+                    }
+                    break;
+                }
             }
             continue;
         }
@@ -18576,18 +18589,29 @@ fn model_literal_posix_executable_statements(
                 deny_only = true;
             }
             let mut recorded = false;
-            let mut stop = false;
+            let mut stopped_at = None;
             for (name, raw_value) in assignments {
                 match record_posix_executable_assignment(name, raw_value, &mut bindings, &mut ifs) {
                     PosixAssignmentOutcome::Recorded => recorded = true,
                     PosixAssignmentOutcome::Skipped => {}
                     PosixAssignmentOutcome::Stop => {
-                        stop = true;
+                        stopped_at = Some((name, raw_value));
                         break;
                     }
                 }
             }
-            if stop {
+            if let Some(assignment) = stopped_at {
+                if !deny_only && confirmed_before_branch.is_none() {
+                    append_fixed_basename_uses(
+                        command,
+                        &ranges,
+                        &separators,
+                        segment_index,
+                        assignment,
+                        &mut assignment_ranges,
+                        &mut model,
+                    );
+                }
                 break;
             }
             if recorded {
@@ -18946,6 +18970,165 @@ fn posix_local_assignment_parts(segment: &str) -> Option<Vec<(&str, &str)>> {
         .map(|word| word.and_then(posix_assignment_word_parts))
         .collect::<Option<Vec<_>>>()?;
     (!parts.is_empty()).then_some(parts)
+}
+
+/// The directory a fixed-basename executable is evaluated under (#699). The
+/// real directory depends on parameters, so every rule sees only what the
+/// value proves: a file run by path, with this basename.
+const FIXED_BASENAME_PLACEHOLDER_DIRECTORY: &str = "/dcg-dynamic-directory";
+
+/// The last path component of an assignment value whose only runtime parts are
+/// plain parameter expansions (`$1`, `$name`, `${name}`) and which ends in a
+/// literal suffix containing `/`, such as `"/data/exp-$1/repo/vm.sh"` (#699).
+/// A quoted expansion of such a variable is one word that names a file by
+/// path, so it runs a file with that basename whatever the parameters hold.
+/// `None` for anything else: command or arithmetic substitution, `${…}`
+/// operators, special parameters, a suffix without `/`, or a final component
+/// that is empty, `.`, `..` or a pattern.
+fn posix_fixed_basename_value(raw: &str) -> Option<String> {
+    let mut chars = raw.char_indices().peekable();
+    let mut in_double = false;
+    let mut expanded = false;
+    let mut suffix = String::new();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '"' => in_double = !in_double,
+            '\'' if !in_double => {
+                let close = raw.get(index + 1..)?.find('\'')? + index + 1;
+                suffix.push_str(raw.get(index + 1..close)?);
+                while chars.next_if(|&(next, _)| next <= close).is_some() {}
+            }
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                if escaped == '\n' {
+                    continue;
+                }
+                if in_double && !matches!(escaped, '$' | '`' | '"' | '\\') {
+                    suffix.push('\\');
+                }
+                suffix.push(escaped);
+            }
+            '$' => {
+                let rest = raw.get(index + 1..)?;
+                let length = if let Some(braced) = rest.strip_prefix('{') {
+                    let name = braced.get(..braced.find('}')?)?;
+                    let positional = name.len() == 1 && name.as_bytes()[0].is_ascii_digit();
+                    if !(is_valid_posix_identifier(name) || positional) {
+                        return None;
+                    }
+                    name.len() + 2
+                } else {
+                    match rest.bytes().next()? {
+                        b'0'..=b'9' => 1,
+                        b'a'..=b'z' | b'A'..=b'Z' | b'_' => rest
+                            .bytes()
+                            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                            .count(),
+                        _ => return None,
+                    }
+                };
+                // The parameter's spelling is ASCII: one char per byte.
+                for _ in 0..length {
+                    chars.next();
+                }
+                expanded = true;
+                suffix.clear();
+            }
+            '`' => return None,
+            _ => suffix.push(ch),
+        }
+    }
+    if in_double || !expanded {
+        return None;
+    }
+    let (_, basename) = suffix.rsplit_once('/')?;
+    (!basename.is_empty()
+        && !matches!(basename, "." | "..")
+        && !basename.contains(['*', '?', '[', ']', '\n']))
+    .then(|| basename.to_string())
+}
+
+/// Resolve the quoted uses of a fixed-basename variable that directly follow
+/// its assignment through `;` (#699). The model stops at any assignment it
+/// cannot read as a literal; this lets only those uses through first, each
+/// evaluated as a file run by path under a placeholder directory. Unquoted
+/// uses stay unresolved: field splitting can turn the parameters into other
+/// words.
+fn append_fixed_basename_uses(
+    command: &str,
+    ranges: &[(usize, usize)],
+    separators: &[PosixListSeparator],
+    assignment_index: usize,
+    (name, raw_value): (&str, &str),
+    assignment_ranges: &mut Vec<std::ops::Range<usize>>,
+    model: &mut PosixExecutableAssignmentModel,
+) {
+    if name == "IFS" || shell_maintained_posix_variable(name) {
+        return;
+    }
+    let Some(basename) = posix_fixed_basename_value(raw_value) else {
+        return;
+    };
+    let value = format!("{FIXED_BASENAME_PLACEHOLDER_DIRECTORY}/{basename}");
+    // A path of plain bytes is the same word bare or quoted. Spell it bare so
+    // rules that read a path-qualified program (`/x/rm -rf /`) see it as one.
+    let replacement = if basename
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
+    {
+        value
+    } else {
+        let Ok((replacement, false)) =
+            render_posix_executable_expansion(&value, true, ModeledPosixIfs::Default)
+        else {
+            return;
+        };
+        replacement
+    };
+    let mut uses = Vec::new();
+    for (index, &(start, end)) in ranges.iter().enumerate().skip(assignment_index + 1) {
+        if separators.get(index - 1) != Some(&PosixListSeparator::Sequential) {
+            break;
+        }
+        let Some(segment) = command.get(start..end) else {
+            break;
+        };
+        let Some((use_name, argv0_range, true, false)) = posix_variable_argv0(segment) else {
+            break;
+        };
+        if use_name != name {
+            break;
+        }
+        let mut resolved = String::with_capacity(segment.len() + replacement.len());
+        resolved.push_str(&segment[..argv0_range.start]);
+        resolved.push_str(&replacement);
+        resolved.push_str(&segment[argv0_range.end..]);
+        // An assigning argument (`$((r=1))`) can rebind the variable before
+        // the next use.
+        let mutates = modeled_posix_invocation_may_mutate_bindings(&resolved);
+        uses.push(ResolvedPosixExecutableInvocation {
+            segment_range: start..end,
+            argv0_range,
+            replacement_len: replacement.len(),
+            command: resolved,
+            split_inline_launcher: false,
+        });
+        if mutates {
+            break;
+        }
+    }
+    if uses.is_empty() {
+        return;
+    }
+    let (assignment_start, assignment_end) = ranges[assignment_index];
+    model.inert_ranges.append(assignment_ranges);
+    model.inert_ranges.push(assignment_start..assignment_end);
+    for invocation in uses {
+        model.inert_ranges.push(invocation.segment_range.clone());
+        model
+            .invocations
+            .push(ModeledPosixExecutableInvocation::Resolved(invocation));
+    }
 }
 
 fn mask_modeled_posix_executable_assignments<'a>(

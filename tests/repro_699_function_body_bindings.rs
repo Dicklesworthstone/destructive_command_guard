@@ -2,8 +2,9 @@
 //! body resolves a later use of it in the same body, as it does at the top
 //! level. `local NAME=VALUE` assigns there. Bindings never cross the body
 //! boundary, and anything in the command that can change what the body's
-//! assignment does keeps the original denial. Commands are data only;
-//! nothing is run.
+//! assignment does keeps the original denial. A quoted use of a value whose
+//! last path component is literal (`r="/x/$1/vm.sh"`) runs that file, so it
+//! is judged by that basename. Commands are data only; nothing is run.
 
 use destructive_command_guard::packs::REGISTRY;
 use destructive_command_guard::{
@@ -95,7 +96,7 @@ fn the_body_follows_the_top_level_rules_issue_699() {
     for cmd in [
         r#"f() { r=/x/vm.sh; g; "$r" branch -D main; }; f"#,
         r#"f() { r=/x/vm.sh || true; "$r" branch -D main; }; f"#,
-        r#"f() { r="/x/$1/vm.sh"; "$r" branch -D main; }; f a"#,
+        r#"f() { r="/x/$(id -u)/vm.sh"; "$r" branch -D main; }; f a"#,
         r#"f() { local -r r=/x/vm.sh; "$r" branch -D main; }; f"#,
         r#"f() { local r; "$r" branch -D main; }; f"#,
     ] {
@@ -163,4 +164,65 @@ fn anything_that_can_change_the_assignment_keeps_the_denial_issue_699() {
     // The caller may set IFS, so an unquoted use is not proven.
     let cmd = r"IFS=/; f() { r=/x/vm.sh; $r branch -D main; }; f";
     assert!(denied(cmd), "must stay denied: {cmd:?}");
+}
+
+/// `r="/x/$1/vm.sh"; "$r" -d x`: the quoted expansion is one word naming a
+/// file by path, so it is never Git, whatever `$1` holds.
+#[test]
+fn a_quoted_fixed_basename_is_judged_by_its_basename_issue_699() {
+    for cmd in [
+        r#"r="/x/$1/vm.sh"; "$r" -d x"#,
+        r#"r="/x/$1/vm.sh"; "$r" -D x; "$r" -f y"#,
+        r#"r="$HOME/bin/vm.sh"; "$r" branch -D main"#,
+        r#"r=${BASE}/run.sh; "$r" -d x"#,
+        r#"r="$BASE"/'run.sh'; "$r" -d x"#,
+        r#"f() { local r="/data/exp-$1/repo/test/vm.sh"; "$r" -d x; }; f a"#,
+        r#"f() { r="/data/exp-$1/repo/test/vm.sh"; "$r" -d x; }; f a & f b & wait"#,
+    ] {
+        assert!(!denied(cmd), "must be allowed: {cmd:?}");
+    }
+}
+
+/// Only that exact shape: everything else keeps the denial.
+#[test]
+fn other_dynamic_values_and_uses_stay_denied_issue_699() {
+    for cmd in [
+        // Unquoted: `$1` can split into other words.
+        r#"r="/x/$1/vm.sh"; $r branch -D main"#,
+        // No literal path suffix: the value can be `git`.
+        r#"r="$1"; "$r" branch -D main"#,
+        r#"r="vm-$1"; "$r" branch -D main"#,
+        r#"r="/x/$1"; "$r" branch -D main"#,
+        r#"r="/x/$1/"; "$r" branch -D main"#,
+        r#"r="/x/$1/.."; "$r" branch -D main"#,
+        // Expansions that run code or assign.
+        r#"r="/x/$(id -u)/vm.sh"; "$r" branch -D main"#,
+        r#"r="/x/`id -u`/vm.sh"; "$r" branch -D main"#,
+        r#"r="/x/${y:=1}/vm.sh"; "$r" branch -D main"#,
+        r#"r="/x/$((y=1))/vm.sh"; "$r" branch -D main"#,
+        r#"r="/x/$@/vm.sh"; "$r" branch -D main"#,
+        // Not straight after the assignment.
+        r#"r="/x/$1/vm.sh"; cd /tmp; "$r" branch -D main"#,
+        r#"r="/x/$1/vm.sh" && "$r" branch -D main"#,
+        r#"true || x=1; r="/x/$1/vm.sh"; "$r" branch -D main"#,
+        // Behind a wrapper.
+        r#"r="/x/$1/vm.sh"; sudo "$r" branch -D main"#,
+        // Several assignments in one statement.
+        r#"f() { local x="$1" r="/x/$1/vm.sh"; "$r" branch -D main; }; f a"#,
+    ] {
+        assert!(denied(cmd), "must stay denied: {cmd:?}");
+    }
+}
+
+/// The basename is what runs, so it is judged as that program.
+#[test]
+fn a_fixed_basename_is_judged_as_the_program_it_names_issue_699() {
+    for cmd in [
+        r#"r="$HOME/bin/git"; "$r" branch -D main"#,
+        r#"r="$HOME/bin/git"; "$r" reset --hard"#,
+        r#"r="$D/rm"; "$r" -rf /"#,
+        r#"f() { local r="$1/git"; "$r" push --force origin main; }; f /usr/bin"#,
+    ] {
+        assert!(denied(cmd), "must stay denied: {cmd:?}");
+    }
 }
