@@ -3737,6 +3737,23 @@ fn parse_find_exec_rm_actions(
     RmParseDecision::NoMatch
 }
 
+/// Whether a command word runs rm: `rm` itself, or a path whose last component
+/// is `rm` (`/opt/x/rm`, `./rm`, `"/opt/x/rm"`). The shell runs the file
+/// at that path, so a program installed as `rm` is judged as rm wherever it
+/// lives, as [`rm_executable_certainty`] already does for a word it can only
+/// partly read.
+///
+/// Normalization strips only a directory ending in `bin/`, so `/bin/rm` arrived
+/// here as `rm` while `/opt/x/rm` and `./rm` stayed paths. Those reached no rm
+/// verdict: only a fallback regex saw them, which needs whitespace after `rm`
+/// and knows nothing of protected files, so `/opt/x/rm -r /etc`,
+/// `"/opt/x/rm" -rf ~`, `find / -exec "/opt/x/rm" -rf {} +` and
+/// `/opt/x/rm ~/.ssh/id_rsa` were allowed.
+fn command_word_names_rm(word: &str) -> bool {
+    let word = strip_outer_quotes(word).1;
+    word == "rm" || word.rsplit_once('/').is_some_and(|(_, name)| name == "rm")
+}
+
 fn parse_normalized_rm_command_segment(command: &str, automated_stdin: bool) -> RmParseDecision {
     let tokens = tokenize_for_normalization(command);
     if tokens.is_empty() {
@@ -3756,7 +3773,7 @@ fn parse_normalized_rm_command_segment(command: &str, automated_stdin: bool) -> 
             continue;
         };
 
-        if text == "rm" {
+        if command_word_names_rm(text) {
             return parse_rm_segment(command, &tokens, i + 1, automated_stdin);
         }
 

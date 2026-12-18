@@ -63,6 +63,8 @@ fn bindings_do_not_cross_the_body_boundary_issue_699() {
     for cmd in [
         // `local` outside a function fails, so `r` is never set.
         r#"local r=/x/vm.sh; "$r" -d x"#,
+        // The function can run after the outer value changed.
+        r#"r=/x/vm.sh; f() { "$r" -d x; }; f"#,
         // The function runs after the outer value changed.
         r#"r=/x/vm.sh; f() { "$r" branch -D main; }; r=git; f"#,
         // A body's binding does not reach the caller.
