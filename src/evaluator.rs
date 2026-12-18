@@ -18180,10 +18180,44 @@ fn remap_posix_pipeline_result(
 /// `typeset`, `local`), and use-site wrappers (`sudo`, `env`, `time`, `exec`,
 /// `command`, `nohup`, `nice`) in deny-only mode
 /// (bd-executable-assignment-scope, bd-binding-model-variants-fd5q).
-#[allow(clippy::too_many_lines)] // One bounded state machine keeps assignments, branches, taint and source masks in order.
+///
+/// The body of each function the command defines is a statement list of its
+/// own, modeled from no bindings (#699); see
+/// [`append_posix_function_body_models`].
 fn model_literal_posix_executable_assignments(
     command: &str,
     dialect: ShellDialect,
+) -> PosixExecutableAssignmentModel {
+    let mut model = model_literal_posix_executable_statements(
+        command,
+        dialect,
+        PosixStatementScope::Shell,
+        ModeledPosixIfs::Default,
+    );
+    append_posix_function_body_models(command, dialect, &mut model);
+    if model.invocations.is_empty() {
+        return PosixExecutableAssignmentModel::default();
+    }
+    model
+}
+
+/// Where a modeled statement list runs (#699).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PosixStatementScope {
+    /// The submitted command itself.
+    Shell,
+    /// The body of a function the command defines. `local NAME=VALUE` assigns
+    /// there exactly as `NAME=VALUE` does, unless something may have replaced
+    /// the `local` builtin.
+    FunctionBody { local_is_builtin: bool },
+}
+
+#[allow(clippy::too_many_lines)] // One bounded state machine keeps assignments, branches, taint and source masks in order.
+fn model_literal_posix_executable_statements(
+    command: &str,
+    dialect: ShellDialect,
+    scope: PosixStatementScope,
+    initial_ifs: ModeledPosixIfs,
 ) -> PosixExecutableAssignmentModel {
     if !matches!(dialect, ShellDialect::Posix | ShellDialect::Unknown) {
         return PosixExecutableAssignmentModel::default();
@@ -18236,7 +18270,7 @@ fn model_literal_posix_executable_assignments(
     // (e.g. `d=git && false && d=echo; $d reset --hard` still evaluates `git`).
     let mut bindings = ModeledPosixBindings::default();
     let mut confirmed_before_branch: Option<ModeledPosixBindings> = None;
-    let mut ifs = ModeledPosixIfs::Default;
+    let mut ifs = initial_ifs;
     let mut assignment_ranges = Vec::new();
     let mut reconstructed_bytes = 0usize;
     let mut model = PosixExecutableAssignmentModel::default();
@@ -18311,6 +18345,39 @@ fn model_literal_posix_executable_assignments(
         }
         if let Some(assignments) = posix_multiple_assignment_parts(segment) {
             deny_only = true;
+            let mut recorded = false;
+            let mut stop = false;
+            for (name, raw_value) in assignments {
+                match record_posix_executable_assignment(name, raw_value, &mut bindings, &mut ifs) {
+                    PosixAssignmentOutcome::Recorded => recorded = true,
+                    PosixAssignmentOutcome::Skipped => {}
+                    PosixAssignmentOutcome::Stop => {
+                        stop = true;
+                        break;
+                    }
+                }
+            }
+            if stop {
+                break;
+            }
+            if recorded {
+                assignment_ranges.push(start..end);
+            }
+            continue;
+        }
+        // Inside a function body, `local r=/x/vm.sh` assigns `r` for the rest
+        // of the body like `r=/x/vm.sh` (#699). Several assignments in one
+        // statement stay deny-only, as they do without `local`. At the top
+        // level `local` fails, so it keeps the declaration handling below.
+        if scope
+            == (PosixStatementScope::FunctionBody {
+                local_is_builtin: true,
+            })
+            && let Some(assignments) = posix_local_assignment_parts(segment)
+        {
+            if assignments.len() > 1 {
+                deny_only = true;
+            }
             let mut recorded = false;
             let mut stop = false;
             for (name, raw_value) in assignments {
@@ -18468,6 +18535,220 @@ fn model_literal_posix_executable_assignments(
         return PosixExecutableAssignmentModel::default();
     }
     model
+}
+
+/// The most function bodies one command's binding model reads (#699).
+const MAX_POSIX_FUNCTION_BODIES: usize = 16;
+
+/// Command names that can change, from anywhere in a command, what a function
+/// body's own assignment does: make its variable read-only, give it an
+/// attribute that rewrites the assigned value (`declare -l`, `-i`, `-n`), run
+/// code the model cannot read, install a `DEBUG` trap or an alias, or replace
+/// `local` (#699).
+const POSIX_FUNCTION_BODY_BINDING_HAZARDS: &[&str] = &[
+    "eval", "source", ".", "trap", "shopt", "enable", "builtin", "command", "alias", "declare",
+    "typeset", "readonly", "local", "export",
+];
+
+fn posix_function_body_binding_hazard(word: &str) -> bool {
+    let basename = word.rsplit('/').next().unwrap_or(word);
+    POSIX_FUNCTION_BODY_BINDING_HAZARDS.contains(&word)
+        || POSIX_FUNCTION_BODY_BINDING_HAZARDS.contains(&basename)
+}
+
+/// A command word the shell runs exactly as written: no quoting, escape,
+/// expansion or pattern can make it name something else.
+fn posix_plain_command_word(word: &str) -> bool {
+    word == "["
+        || (!word.is_empty()
+            && word
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_./+:@%,-".contains(&byte)))
+}
+
+/// The program a resolved invocation runs: the first word of its rendered
+/// executable expansion.
+fn resolved_posix_invocation_program(
+    invocation: &ResolvedPosixExecutableInvocation,
+) -> Option<String> {
+    let start = invocation.argv0_range.start;
+    let rendered = invocation
+        .command
+        .get(start..start.checked_add(invocation.replacement_len)?)?;
+    shell_words::split(rendered).ok()?.into_iter().next()
+}
+
+/// Model the body of every function the command defines (#699).
+///
+/// A body runs when the function is called, from whatever bindings the caller
+/// has, so it is modeled from none: an outer binding never resolves a use
+/// inside it, and its own bindings never leave it. Within one call its
+/// statements run in order, so the straight-line model applies to them as it
+/// does to the command itself.
+///
+/// A call can come after any statement of the command, and a function can be
+/// called more than once, so a binding made in a body holds only if nothing in
+/// the whole command can change what its assignment does. Its proof may mask
+/// source only when every command the command runs is named by a use one of
+/// the models resolved and masked, or by a plain word outside
+/// [`POSIX_FUNCTION_BODY_BINDING_HAZARDS`], and no `local` or `export` takes an
+/// option. Otherwise the resolved invocations are still evaluated, so their
+/// denials stand, and the source stays visible to every rule. A body use the
+/// model cannot verify adds nothing: its text is read as it was before.
+fn append_posix_function_body_models(
+    command: &str,
+    dialect: ShellDialect,
+    model: &mut PosixExecutableAssignmentModel,
+) {
+    if !matches!(dialect, ShellDialect::Posix | ShellDialect::Unknown)
+        || !command.contains('$')
+        || !command.contains('=')
+        || (!command.contains('(') && !command.contains("function"))
+        || command.len() > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
+    {
+        return;
+    }
+    let ast = crate::heredoc::parse_shell_ast(command);
+    let root = ast.root();
+    if root.get_inner_node().has_error() {
+        return;
+    }
+    let mut bodies = Vec::new();
+    for node in root.dfs() {
+        if node.kind().as_ref() != "function_definition" {
+            continue;
+        }
+        let Some(body) = node.field("body") else {
+            continue;
+        };
+        let (open, close) = match body.kind().as_ref() {
+            "compound_statement" => ('{', '}'),
+            "subshell" => ('(', ')'),
+            _ => continue,
+        };
+        let range = body.range();
+        let Some(text) = command.get(range.clone()) else {
+            continue;
+        };
+        if text.len() < 2 || !text.starts_with(open) || !text.ends_with(close) {
+            continue;
+        }
+        if bodies.len() == MAX_POSIX_FUNCTION_BODIES {
+            return;
+        }
+        bodies.push(range.start + 1..range.end - 1);
+    }
+    if bodies.is_empty() {
+        return;
+    }
+    let local_is_builtin = std::env::var_os("BASH_FUNC_local%%").is_none()
+        && !crate::heredoc::shell_name_may_be_rebound(command, "local");
+    // The caller may have changed IFS before the call.
+    let initial_ifs = if command.contains("IFS") {
+        ModeledPosixIfs::Unverified
+    } else {
+        ModeledPosixIfs::Default
+    };
+    let mut invocations = Vec::new();
+    let mut inert_ranges = Vec::new();
+    for body in bodies {
+        let inner = model_literal_posix_executable_statements(
+            &command[body.clone()],
+            dialect,
+            PosixStatementScope::FunctionBody { local_is_builtin },
+            initial_ifs,
+        );
+        for invocation in inner.invocations {
+            if let ModeledPosixExecutableInvocation::Resolved(mut resolved) = invocation {
+                resolved.segment_range = resolved.segment_range.start + body.start
+                    ..resolved.segment_range.end + body.start;
+                invocations.push(resolved);
+            }
+        }
+        inert_ranges.extend(
+            inner
+                .inert_ranges
+                .into_iter()
+                .map(|range| range.start + body.start..range.end + body.start),
+        );
+    }
+    if !inert_ranges.is_empty() {
+        let outer_masked = model.invocations.iter().filter_map(|invocation| {
+            let ModeledPosixExecutableInvocation::Resolved(resolved) = invocation else {
+                return None;
+            };
+            model
+                .inert_ranges
+                .contains(&resolved.segment_range)
+                .then_some(resolved)
+        });
+        let body_masked = invocations
+            .iter()
+            .filter(|resolved| inert_ranges.contains(&resolved.segment_range));
+        let masked_argv0: HashSet<(usize, usize)> = outer_masked
+            .chain(body_masked)
+            .filter(|resolved| {
+                resolved_posix_invocation_program(resolved)
+                    .is_some_and(|program| !posix_function_body_binding_hazard(&program))
+            })
+            .map(|resolved| {
+                let start = resolved.segment_range.start;
+                (
+                    start + resolved.argv0_range.start,
+                    start + resolved.argv0_range.end,
+                )
+            })
+            .collect();
+        let bindings_hold = root.dfs().all(|node| match node.kind().as_ref() {
+            "declaration_command" => {
+                let mut children = node.children();
+                let keyword = children.next().map(|keyword| keyword.text().into_owned());
+                matches!(keyword.as_deref(), Some("local" | "export"))
+                    && children.all(|argument| !argument.text().starts_with(['-', '+']))
+            }
+            "command" => node.field("name").is_none_or(|name| {
+                let range = name.range();
+                let text = name.text();
+                masked_argv0.contains(&(range.start, range.end))
+                    || (posix_plain_command_word(&text)
+                        && !posix_function_body_binding_hazard(&text))
+            }),
+            _ => true,
+        });
+        if !bindings_hold {
+            inert_ranges.clear();
+        }
+    }
+    model.invocations.extend(
+        invocations
+            .into_iter()
+            .map(ModeledPosixExecutableInvocation::Resolved),
+    );
+    model.inert_ranges.extend(inert_ranges);
+}
+
+/// The assignments of `local` followed only by assignment words, such as
+/// `local r=/x/vm.sh` (#699). `None` when an option, a bare name or any other
+/// word follows.
+fn posix_local_assignment_parts(segment: &str) -> Option<Vec<(&str, &str)>> {
+    let tokens = tokenize_for_shell_dialect(segment, ShellDialect::Posix);
+    if tokens
+        .iter()
+        .any(|token| token.kind == NormalizeTokenKind::Separator)
+    {
+        return None;
+    }
+    let mut words = tokens
+        .iter()
+        .filter(|token| token.kind == NormalizeTokenKind::Word)
+        .map(|token| token.text(segment));
+    if words.next()?? != "local" {
+        return None;
+    }
+    let parts = words
+        .map(|word| word.and_then(posix_assignment_word_parts))
+        .collect::<Option<Vec<_>>>()?;
+    (!parts.is_empty()).then_some(parts)
 }
 
 fn mask_modeled_posix_executable_assignments<'a>(
