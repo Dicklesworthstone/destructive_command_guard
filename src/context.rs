@@ -399,6 +399,10 @@ impl ContextClassifier {
         // This is true at the start of a command, or right after a command separator (|, ||, &&, ;).
         // Used to treat double-quoted strings at command position as Executed rather than Argument.
         let mut in_command_position = true;
+        // Whether the word being read began in command position. A word that
+        // only introduces a command (`(`, `then`, `x=1`, see
+        // `word_keeps_command_position`) passes command position on.
+        let mut word_in_command_position = true;
 
         let in_inline_context = |state_stack: &[TokenizerState]| {
             state_stack
@@ -442,7 +446,14 @@ impl ContextClassifier {
                             let ansi_c = byte == b'$';
                             if i > span_start {
                                 spans.push(Span::new(current_kind, span_start, i));
-                                in_command_position = false;
+                                if quote_ends_command_position(
+                                    command,
+                                    last_word_start,
+                                    i,
+                                    word_in_command_position,
+                                ) {
+                                    in_command_position = false;
+                                }
                             }
                             span_start = i;
                             stack.push(if ansi_c {
@@ -483,7 +494,14 @@ impl ContextClassifier {
                                 spans.push(Span::new(current_kind, span_start, i));
                                 // If we pushed content before the quote, we're past command position
                                 // (e.g., VAR="..." - VAR= is not the command, the quote is not at cmd start)
-                                in_command_position = false;
+                                if quote_ends_command_position(
+                                    command,
+                                    last_word_start,
+                                    i,
+                                    word_in_command_position,
+                                ) {
+                                    in_command_position = false;
+                                }
                             }
                             span_start = i;
                             stack.push(TokenizerState::DoubleQuote);
@@ -555,6 +573,8 @@ impl ContextClassifier {
                             pending_inline_code = false;
                             // After a command separator, the next word is a new command
                             in_command_position = true;
+                            last_word_start = i;
+                            word_in_command_position = true;
                             continue;
                         }
                         b'<' if i + 1 < len
@@ -613,8 +633,14 @@ impl ContextClassifier {
                                 if in_command_position && !word.is_empty() {
                                     in_command_position = false;
                                 }
+                                // ... unless that word only introduces the command:
+                                // `( 'git' reset --hard )` runs git.
+                                if word_in_command_position && word_keeps_command_position(word) {
+                                    in_command_position = true;
+                                }
                             }
                             last_word_start = i + 1;
+                            word_in_command_position = in_command_position;
                         }
                         _ => {}
                     }
@@ -1467,6 +1493,53 @@ struct PendingSafeFlag<'a> {
 /// data-only arguments remain visible to destructive regexes. Exact matching is
 /// intentional: quoted words and paths such as `'then'` or `/usr/bin/then` are
 /// ordinary executable spellings and must retain their arguments.
+/// Whether a word read in command position leaves the next word there too:
+/// a reserved word that introduces a command (`then`, `do`, `{`, `!`), a
+/// subshell's `(`, `time`, a prefix assignment (`x=1`) or a function header
+/// (`f()`). A quoted word after one of them is the command the shell runs,
+/// so `( 'shred' -u /etc/passwd )` and `x=1 'git' reset --hard` are not
+/// quoted data.
+fn word_keeps_command_position(word: &str) -> bool {
+    is_shell_command_prefix_reserved_word(word)
+        || matches!(word, "(" | "time")
+        || is_prefix_assignment_word(word)
+        || word.strip_suffix("()").is_some_and(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+        })
+}
+
+/// `NAME=…` or `NAME+=…`, with `NAME` a shell variable name.
+fn is_prefix_assignment_word(word: &str) -> bool {
+    let Some(eq) = word.find('=') else {
+        return false;
+    };
+    let name = word[..eq].strip_suffix('+').unwrap_or(&word[..eq]);
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether a quote opening at `quote` ends command position: it does when
+/// the word it is in already has text before it (`VAR="…"`), except a
+/// subshell's `(` written against the quote (`('git' reset --hard)`).
+fn quote_ends_command_position(
+    command: &str,
+    last_word_start: usize,
+    quote: usize,
+    word_in_command_position: bool,
+) -> bool {
+    let prefix = command.get(last_word_start.min(quote)..quote).unwrap_or("");
+    if prefix.is_empty() {
+        return false;
+    }
+    !(word_in_command_position && prefix == "(")
+}
+
 #[inline]
 #[must_use]
 pub(crate) fn is_shell_command_prefix_reserved_word(word: &str) -> bool {
