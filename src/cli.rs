@@ -924,6 +924,14 @@ pub struct BatchHookOutput {
     /// Pack ID if a rule matched
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pack_id: Option<String>,
+    /// Byte offsets `[start, end)` of the match in the line's command, the
+    /// same `matched_span` `dcg test --format json` reports (#741). Present
+    /// only when a rule matched in the line's first (or only) command and
+    /// the span lies inside it on character boundaries; omitted for a match
+    /// in another entry of a plural payload. For presentation only: the
+    /// decision never depends on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_span: Option<(usize, usize)>,
     /// Error message if parsing failed
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -3522,6 +3530,7 @@ fn batch_line_outcome(
             mode: None,
             rule_id: None,
             pack_id: None,
+            matched_span: None,
             error: Some(format!("IO error: {error}")),
         },
     }
@@ -3555,6 +3564,7 @@ fn evaluate_batch_line(
             mode: None,
             rule_id: None,
             pack_id: None,
+            matched_span: None,
             error: Some("Empty line".to_string()),
         };
     }
@@ -3576,6 +3586,7 @@ fn evaluate_batch_line(
                 mode: None,
                 rule_id: None,
                 pack_id: None,
+                matched_span: None,
                 error: Some(format!("JSON parse error: {e}")),
             };
         }
@@ -3588,6 +3599,7 @@ fn evaluate_batch_line(
             mode: None,
             rule_id: None,
             pack_id: None,
+            matched_span: None,
             error: Some("Not a supported shell tool invocation or missing command".to_string()),
         };
     };
@@ -3633,7 +3645,7 @@ fn evaluate_batch_line(
     };
 
     let mut decisive: Option<BatchEntryOutcome> = None;
-    for (command, dialect) in entries {
+    for (entry, (command, dialect)) in entries.into_iter().enumerate() {
         // Each entry runs where its own `cd`s take it, as in hook mode (#387, #725).
         let scope_dir = hook_scope_dir(scope_base, &command, dialect);
         let evaluate = |command: &str, allowlists: &crate::allowlist::LayeredAllowlist| {
@@ -3659,7 +3671,12 @@ fn evaluate_batch_line(
             evaluate(&command, allowlists),
             evaluate,
         );
-        let outcome = resolve_batch_entry(config, &command, result);
+        let mut outcome = resolve_batch_entry(config, &command, result);
+        // A span locates bytes of the line's own command; another entry's
+        // offsets would point into a different string (#741).
+        if entry > 0 {
+            outcome.matched_span = None;
+        }
         if decisive
             .as_ref()
             .is_none_or(|current| outcome.rank() > current.rank())
@@ -3680,6 +3697,7 @@ fn evaluate_batch_line(
         mode: decisive.mode,
         rule_id: decisive.rule_id,
         pack_id: decisive.pack_id,
+        matched_span: decisive.matched_span,
         error: decisive.error,
     }
 }
@@ -3692,6 +3710,7 @@ struct BatchEntryOutcome {
     mode: Option<&'static str>,
     rule_id: Option<String>,
     pack_id: Option<String>,
+    matched_span: Option<(usize, usize)>,
     error: Option<String>,
     rank: u8,
 }
@@ -3724,6 +3743,7 @@ fn resolve_batch_entry(
             mode: None,
             rule_id: None,
             pack_id: None,
+            matched_span: None,
             error: None,
             rank: 0,
         },
@@ -3732,6 +3752,7 @@ fn resolve_batch_entry(
             mode: None,
             rule_id: None,
             pack_id: None,
+            matched_span: None,
             error: Some(indeterminate_reason(&eval_result).into_owned()),
             rank: 4,
         },
@@ -3771,11 +3792,20 @@ fn resolve_batch_entry(
                 );
             }
 
+            // Only a span that lies inside this command on character
+            // boundaries is a location a client can use (#741).
+            let matched_span = eval_result
+                .pattern_info
+                .as_ref()
+                .and_then(|info| info.matched_span.as_ref())
+                .filter(|span| span.start < span.end && command.get(span.start..span.end).is_some())
+                .map(|span| (span.start, span.end));
             BatchEntryOutcome {
                 decision,
                 mode: Some(mode_label),
                 rule_id,
                 pack_id,
+                matched_span,
                 error: eval_result
                     .regex_failure
                     .map(|failure| format!("Safety analysis also incomplete: {failure}")),
@@ -34835,6 +34865,43 @@ console.log(JSON.stringify({
         assert_eq!(results[1].index, 1);
         assert_eq!(results[0].decision, "deny");
         assert_eq!(results[1].decision, "allow");
+    }
+
+    /// #741: a batch result locates its match in the line's command, as
+    /// `dcg test --format json` does, and only when the offsets point into
+    /// that command.
+    #[test]
+    fn test_batch_reports_the_match_location_in_the_line_command() {
+        let command = "echo start; rm -rf /";
+        let lines = [
+            r#"{"tool_name":"Bash","tool_input":{"command":"echo start; rm -rf /"}}"#,
+            r#"{"tool_name":"Bash","tool_input":{"command":"git status"}}"#,
+            // The deny comes from the second command of the payload; its
+            // offsets would point into a different string.
+            r#"{"tool_name":"Bash","tool_input":{"command":"ls"},"tool_args":{"command":"rm -rf /"}}"#,
+        ];
+        let results = process_batch_lines(&lines);
+
+        assert_eq!(results[0].decision, "deny");
+        let (start, end) = results[0]
+            .matched_span
+            .expect("a match in the line's command has a location");
+        let rm = command.find("rm -rf").expect("fixture names rm");
+        assert!(
+            rm <= start && start < end && end <= command.len(),
+            "span {start}..{end} must lie inside {:?}",
+            &command[rm..]
+        );
+        let json = serde_json::to_value(&results[0]).expect("serialize");
+        assert_eq!(json["matched_span"], serde_json::json!([start, end]));
+
+        assert_eq!(results[1].decision, "allow");
+        assert_eq!(results[1].matched_span, None);
+        let json = serde_json::to_value(&results[1]).expect("serialize");
+        assert!(json.get("matched_span").is_none(), "{json}");
+
+        assert_eq!(results[2].decision, "deny");
+        assert_eq!(results[2].matched_span, None);
     }
 
     #[test]
