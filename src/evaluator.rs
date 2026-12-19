@@ -41746,6 +41746,112 @@ fn is_core_filesystem_recursive_rm_rule(pack_id: &str, name: Option<&str>) -> bo
         )
 }
 
+/// `source` with the connection options of a leading `ssh` replaced by spaces,
+/// so every other byte keeps its offset and [`literal_bash_source_range`] can
+/// judge `ssh [options] destination '<script>'` by its unchanged strict rules
+/// (#735). `None` when there are no options or any of them is not listed here.
+///
+/// Only options that say how to connect or log in are listed. Left out are the
+/// ones that can choose what runs or what interprets it: `-o` keys such as
+/// `RemoteCommand`, `ProxyCommand`, `LocalCommand`, `SetEnv` and `SendEnv`,
+/// another config file (`-F`), subsystems (`-s`), and `-N`, `-G`, `-W`, `-O`.
+/// Every value is one literal word the local shell passes through unchanged.
+///
+/// This is for the single literal temp cleanup alone. The redirect and
+/// `mktemp` proofs must keep refusing every option (#554).
+fn blank_ssh_connection_options(source: &str) -> Option<String> {
+    const FLAGS: &str = "46AaCKknqTtvXxY";
+    const OPTION_KEYS: &[&str] = &[
+        "addressfamily",
+        "batchmode",
+        "compression",
+        "connectionattempts",
+        "connecttimeout",
+        "identitiesonly",
+        "identityfile",
+        "loglevel",
+        "passwordauthentication",
+        "port",
+        "requesttty",
+        "serveralivecountmax",
+        "serveraliveinterval",
+        "stricthostkeychecking",
+        "user",
+        "userknownhostsfile",
+    ];
+    let literal = |value: &str| {
+        !value.is_empty()
+            && value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'@' | b'.' | b'_' | b'-' | b'/' | b':' | b'+')
+            })
+    };
+    let value_is_listed = |flag: char, value: &str| match flag {
+        'p' => !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
+        'l' => literal(value),
+        // The shell expands a leading `~/` to one word, the home directory.
+        'i' => literal(value.strip_prefix("~/").unwrap_or(value)),
+        'o' => value.split_once('=').is_some_and(|(key, value)| {
+            OPTION_KEYS
+                .iter()
+                .any(|listed| key.eq_ignore_ascii_case(listed))
+                && literal(value.strip_prefix("~/").unwrap_or(value))
+        }),
+        _ => false,
+    };
+    // The next space-separated word at or after `from`, with its offset.
+    let word_at = |from: usize| -> Option<(usize, &str)> {
+        let rest = source.get(from..)?;
+        let start = from + (rest.len() - rest.trim_start_matches([' ', '\t']).len());
+        let rest = source.get(start..)?;
+        let end = rest.find([' ', '\t', '\n', '\r']).unwrap_or(rest.len());
+        (end > 0).then(|| (start, &rest[..end]))
+    };
+
+    let (program_at, program) = word_at(0)?;
+    if !matches!(program, "ssh" | "/bin/ssh" | "/usr/bin/ssh") {
+        return None;
+    }
+    let options_at = program_at + program.len();
+    let mut next = options_at;
+    loop {
+        let (at, word) = word_at(next)?;
+        let Some(letters) = word.strip_prefix('-') else {
+            // The destination: the strict proof judges it and what follows.
+            break;
+        };
+        next = at + word.len();
+        if letters == "-" {
+            break;
+        }
+        let flags = letters.trim_start_matches(|letter| FLAGS.contains(letter));
+        let Some(flag) = flags.chars().next() else {
+            if letters.is_empty() {
+                return None;
+            }
+            continue;
+        };
+        let attached = &flags[flag.len_utf8()..];
+        let value = if attached.is_empty() {
+            let (at, value) = word_at(next)?;
+            next = at + value.len();
+            value
+        } else {
+            attached
+        };
+        if !value_is_listed(flag, value) {
+            return None;
+        }
+    }
+    (next > options_at).then(|| {
+        let mut blanked = String::with_capacity(source.len());
+        blanked.push_str(&source[..options_at]);
+        blanked.extend(std::iter::repeat_n(' ', next - options_at));
+        blanked.push_str(&source[next..]);
+        blanked
+    })
+}
+
 /// Whether an operation-specific regex hit repeats a verified safe literal
 /// shell payload: a temporary cleanup (#576) or a proven preview (#598).
 ///
@@ -41827,8 +41933,15 @@ fn command_match_is_literal_safe_inline_script(
     else {
         return false;
     };
+    // Only the single literal temp cleanup looks past ssh connection options
+    // (#735). Every other proof refuses any option (#554).
+    let without_ssh_options = temp_cleanup
+        .then(|| blank_ssh_connection_options(source))
+        .flatten();
     contents.iter().any(|content| {
-        literal_bash_source_range(source, content).is_some_and(|range| {
+        let range = literal_bash_source_range(source, content)
+            .or_else(|| literal_bash_source_range(without_ssh_options.as_deref()?, content));
+        range.is_some_and(|range| {
             range.start <= start
                 && end <= range.end
                 && if temp_cleanup {
@@ -67062,6 +67175,99 @@ mod tests {
             mismatches.push(format!("core.filesystem alone: {:?}", result.pattern_info));
         }
         assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// #735: an unquoted local expansion later in the line has the outer view
+    /// checked too, where the recursive-rm rules match inside the quoted
+    /// payload. Listed connection options keep the #576 exemption there; what
+    /// could choose the remote command or its interpreter does not.
+    #[test]
+    fn ssh_connection_options_keep_the_literal_temp_cleanup_issue_735() {
+        let mut mismatches = Vec::new();
+        for options in [
+            "-p 22",
+            "-p22",
+            "-o BatchMode=yes",
+            "-oBatchMode=yes",
+            "-o connecttimeout=5 -o StrictHostKeyChecking=accept-new",
+            "-l u",
+            "-t",
+            "-tt -p 22 -i ~/.ssh/key.pem",
+            "-Tp 22",
+            "-p 22 --",
+        ] {
+            let command = format!("ssh {options} h 'rm -rf /tmp/x'; echo $x");
+            let verdict = default_posix_verdict(&command);
+            if verdict != "Allow " {
+                mismatches.push(format!("{command:?}: {verdict}, expected Allow"));
+            }
+            for script in [
+                "rm -rf /",
+                "rm -rf /tmp",
+                "rm -rf /tmp/../home/user",
+                "rm -rf /tmp/x /home/user",
+                "rm -rf /tmp/x; rm -rf /",
+            ] {
+                let command = format!("ssh {options} h '{script}'; echo $x");
+                let verdict = default_posix_verdict(&command);
+                if verdict == "Allow " {
+                    mismatches.push(format!("{command:?}: allowed"));
+                }
+            }
+        }
+        // A temp target, so only the option list can decide these.
+        for options in [
+            "-o RemoteCommand=pwsh",
+            "-o remotecommand=pwsh",
+            "-oRemoteCommand=pwsh",
+            "-o ProxyCommand=x",
+            "-o LocalCommand=x",
+            "-o SetEnv=BASH_ENV=/tmp/e",
+            "-o BatchMode",
+            "-F /tmp/config",
+            "-p 22 -F /tmp/config",
+            "-p $P",
+            "-o \"$OPT\"",
+            "-l $(whoami)",
+            "-i 'key file'",
+            "-p x",
+        ] {
+            let command = format!("ssh {options} h 'rm -rf /tmp/x'; echo $x");
+            let verdict = default_posix_verdict(&command);
+            if verdict == "Allow " {
+                mismatches.push(format!("{command:?}: allowed"));
+            }
+            if blank_ssh_connection_options(&command).is_some() {
+                mismatches.push(format!("{command:?}: options accepted"));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:#?}");
+    }
+
+    /// The blanked view keeps every offset and touches nothing but options.
+    #[test]
+    fn blanked_ssh_options_keep_offsets_issue_735() {
+        for (source, expected) in [
+            ("ssh -p 22 h 'a'", Some("ssh       h 'a'")),
+            ("ssh -tt -p22 -- h 'a'", Some("ssh             h 'a'")),
+            (
+                "  /usr/bin/ssh -l u h 'a'",
+                Some("  /usr/bin/ssh      h 'a'"),
+            ),
+            ("ssh h 'a'", None),
+            ("ssh h -p 22 'a'", None),
+            ("ssh -p 22", None),
+            ("ssh -s h sftp", None),
+            ("ssh -Z h 'a'", None),
+            ("ssh - h 'a'", None),
+            ("ssh --port=22 h 'a'", None),
+            ("sudo ssh -p 22 h 'a'", None),
+            ("/tmp/ssh -p 22 h 'a'", None),
+        ] {
+            let blanked = blank_ssh_connection_options(source);
+            assert_eq!(blanked.as_deref(), expected, "{source:?}");
+            assert!(blanked.is_none_or(|view| view.len() == source.len()));
+        }
     }
 
     /// #576, other direction: the exemption covers exactly one literal
