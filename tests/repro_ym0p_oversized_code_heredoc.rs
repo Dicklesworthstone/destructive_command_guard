@@ -88,6 +88,8 @@ fn run_hook_with_config_and_env(
         .env("TMP", home)
         .env("DCG_CONFIG", &config_path)
         .env("DCG_ALLOWLIST_SYSTEM_PATH", "")
+        // Replaces any system-wide `packs.custom_paths` (/etc/dcg).
+        .env("DCG_CUSTOM_PATHS", "")
         .env("DCG_ALLOW_ONCE_PATH", home.join("allow-once.jsonl"))
         .env(
             "DCG_PENDING_EXCEPTIONS_PATH",

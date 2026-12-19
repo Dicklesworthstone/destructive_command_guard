@@ -83,6 +83,8 @@ fn classify(source: &str, external_pack: bool, route: Route) -> Verdict {
     };
     command
         .env_clear()
+        // Replaces any system-wide `packs.custom_paths` (/etc/dcg).
+        .env("DCG_CUSTOM_PATHS", "")
         .env("HOME", &home)
         .env("USERPROFILE", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -109,7 +111,10 @@ fn classify(source: &str, external_pack: bool, route: Route) -> Verdict {
             ),
         )
         .expect("write config");
-        command.env("DCG_CONFIG", &config);
+        // This file's own `custom_paths` replaces the system layer's.
+        command
+            .env("DCG_CONFIG", &config)
+            .env_remove("DCG_CUSTOM_PATHS");
     }
     let mut child = command
         .stdin(Stdio::piped())
@@ -506,6 +511,8 @@ fn bd_oxtg_tight_heredoc_budget_reports_incomplete_analysis_not_literal_rule() {
         };
         command
             .env_clear()
+            // Replaces any system-wide `packs.custom_paths` (/etc/dcg).
+            .env("DCG_CUSTOM_PATHS", "")
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))

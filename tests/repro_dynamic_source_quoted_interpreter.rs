@@ -19,6 +19,8 @@ fn decide(command: &str) -> serde_json::Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_dcg"))
         .args(["test", "--stdin", "--dialect", "posix", "--format", "json"])
         .env_clear()
+        // Replaces any system-wide `packs.custom_paths` (/etc/dcg).
+        .env("DCG_CUSTOM_PATHS", "")
         .env("HOME", &home)
         .env("TMPDIR", temp.path())
         // These assert semantics. The shipped 20 ms budget is measured in the
@@ -359,6 +361,8 @@ fn hook_verdict(command: &str, config: &str) -> String {
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_dcg"))
         .env_clear()
+        // Replaces any system-wide `packs.custom_paths` (/etc/dcg).
+        .env("DCG_CUSTOM_PATHS", "")
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("TMPDIR", temp.path())
@@ -785,6 +789,8 @@ fn decide_with_allowlist_rule(rule: Option<&str>) -> serde_json::Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_dcg"))
         .args(["test", "--stdin", "--dialect", "posix", "--format", "json"])
         .env_clear()
+        // Replaces any system-wide `packs.custom_paths` (/etc/dcg).
+        .env("DCG_CUSTOM_PATHS", "")
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("TMPDIR", temp.path())
