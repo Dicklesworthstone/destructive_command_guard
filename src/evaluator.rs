@@ -19769,6 +19769,48 @@ pub fn evaluate_command_with_pack_order_deadline_at_path_in_dialect(
 /// already covered by the quote bytes.
 const DIALECT_DIVERGENT_BYTES: [u8; 8] = *b"'\"^`%!&|";
 
+/// Whether `command` holds any [`DIALECT_DIVERGENT_BYTES`].
+fn fanout_bytes_may_diverge(command: &str) -> bool {
+    command
+        .as_bytes()
+        .iter()
+        .any(|byte| DIALECT_DIVERGENT_BYTES.contains(byte))
+}
+
+/// Whether an enabled custom pack may need `command` replayed in another
+/// dialect (#736). The keyword index cannot hold a custom pack, so this is the
+/// question the index answers for the built-in ones: do the pack's keywords
+/// appear in the text, or in what cmd.exe or PowerShell decodes it to? A pack
+/// without keywords, a program that is not spelled out and a cmd expansion in
+/// the program's name leave the question open, which keeps the replay.
+fn custom_pack_may_need_replay(command: &str, ordered_packs: &[String]) -> bool {
+    let Some(store) = crate::packs::get_external_packs() else {
+        return false;
+    };
+    let custom_packs: Vec<_> = ordered_packs
+        .iter()
+        .filter_map(|pack_id| store.get(pack_id))
+        .collect();
+    if custom_packs.is_empty() {
+        return false;
+    }
+    let names_a_keyword = |text: &str| custom_packs.iter().any(|pack| pack.might_match(text));
+    external_pack_needs_identity_selection(command, ShellDialect::Posix, ordered_packs)
+        || cmd_expansion_in_executable_word(command)
+        || [ShellDialect::Cmd, ShellDialect::PowerShell]
+            .into_iter()
+            .any(|view| {
+                names_a_keyword(
+                    crate::normalize::normalize_command_in_dialect(command, view).as_ref(),
+                )
+            })
+        || elide_cmd_percent_expansions(command).is_some_and(|elided| {
+            names_a_keyword(
+                crate::normalize::normalize_command_in_dialect(&elided, ShellDialect::Cmd).as_ref(),
+            )
+        })
+}
+
 /// Cheap pre-signal for the unknown-dialect fan-out (dcg#294).
 ///
 /// Returns `true` only when a second dialect's parse could plausibly differ
@@ -19786,11 +19828,7 @@ fn unknown_dialect_fanout_candidate(
     command: &str,
     keyword_index: Option<&crate::packs::EnabledKeywordIndex>,
 ) -> bool {
-    if !command
-        .as_bytes()
-        .iter()
-        .any(|byte| DIALECT_DIVERGENT_BYTES.contains(byte))
-    {
+    if !fanout_bytes_may_diverge(command) {
         return false;
     }
     keyword_index.is_none_or(|index| {
@@ -21177,27 +21215,47 @@ fn evaluate_command_in_dialect_union(
     };
     let fanout_command = fanout_source.as_ref();
 
+    // The hook drops the keyword index whenever a custom pack is loaded. The
+    // gates below then assumed every keyword, so one unrelated custom pack
+    // replayed commands the built-in packs alone would not, and a quoted
+    // heredoc body was read as cmd.exe text (#736). Ask for the built-in packs
+    // with their own index, and keep the keyword-free question only for a
+    // custom pack that may need the replay. No gate reads an index without one
+    // of these bytes (`.` can dot-source in PowerShell), so none is built then.
+    let gates_read_keywords =
+        fanout_bytes_may_diverge(fanout_command) || fanout_command.contains('.');
+    let built_in_index = if keyword_index.is_none() && gates_read_keywords {
+        REGISTRY.build_enabled_keyword_index(ordered_packs)
+    } else {
+        None
+    };
+    let mut gates = vec![keyword_index.or(built_in_index.as_ref())];
+    if built_in_index.is_some() && custom_pack_may_need_replay(fanout_command, ordered_packs) {
+        gates.push(None);
+    }
+
     let powershell_execution_proof = std::cell::OnceCell::new();
     let may_expose_powershell_execution = || {
         *powershell_execution_proof.get_or_init(|| {
-            powershell_invocation_reaches_pack_keyword(fanout_command, keyword_index)
+            gates
+                .iter()
+                .any(|index| powershell_invocation_reaches_pack_keyword(fanout_command, *index))
                 || powershell_has_dynamic_call_expression(fanout_command)
                 || powershell_pipeline_scan_required(fanout_command)
         })
     };
-    if !unknown_dialect_fanout_candidate(fanout_command, keyword_index)
+    if !gates
+        .iter()
+        .any(|index| unknown_dialect_fanout_candidate(fanout_command, *index))
         && !may_expose_powershell_execution()
     {
         return primary;
     }
 
     for view in [ShellDialect::Cmd, ShellDialect::PowerShell] {
-        let reveals_execution = dialect_view_may_expose_hidden_execution(
-            fanout_command,
-            view,
-            keyword_index,
-            ordered_packs,
-        ) || (view == ShellDialect::PowerShell
+        let reveals_execution = gates.iter().any(|index| {
+            dialect_view_may_expose_hidden_execution(fanout_command, view, *index, ordered_packs)
+        }) || (view == ShellDialect::PowerShell
             && may_expose_powershell_execution());
         if !reveals_execution {
             continue;

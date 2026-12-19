@@ -99,7 +99,16 @@ const DATA_ALLOWS: &[(&str, &[&str])] = &[
     ),
     ("echo \"x & git reset --hard & y\"", &["cmd"]),
     ("echo 'x & git reset --hard & y'", &["posix", "powershell"]),
+    // #736: quoted heredoc bodies are data. Only the missing keyword index
+    // had cmd.exe's reading of them decide.
+    (QUOTED_NOTES_736, &["posix", "unknown"]),
 ];
+
+/// #736's command: three quoted bodies, the last with `<name>` and a backtick.
+const QUOTED_NOTES_736: &str = "cat > /tmp/r/rows.yaml <<'YAML'\nYAML\n\
+    cat > /tmp/r/phase2.md <<'BODY'\n  read-only example.\nBODY\n\
+    cat > /tmp/r/phase4.md <<'BODY'\n  Use `tool.sh apply <name>` here.\nBODY\n\
+    ./demo /tmp/r/rows.yaml";
 
 fn write_pack(dir: &Path) -> String {
     let path = dir.join("trivial-pack.yaml");
@@ -157,6 +166,17 @@ fn cmd_hook_denies(command: &str, custom_paths: &str) -> bool {
     let payload = serde_json::json!({
         "hook_event_name": "PreToolUse",
         "tool_name": "cmd",
+        "tool_input": { "command": command },
+    })
+    .to_string();
+    hook_denies(&payload, command, custom_paths)
+}
+
+/// Run `dcg hook` on a Claude `Bash` tool call; `true` means it was denied.
+fn bash_hook_denies(command: &str, custom_paths: &str) -> bool {
+    let payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
         "tool_input": { "command": command },
     })
     .to_string();
@@ -270,6 +290,35 @@ fn cmd_hook_denies_split_commands_with_an_external_pack_loaded() {
         assert!(
             !cmd_hook_denies("echo \"x & git reset --hard & y\"", custom_paths),
             "cmd hook denied double-quoted data, custom_paths={custom_paths:?}"
+        );
+    }
+}
+
+/// #736: the Bash hook decides the same with and without an unrelated custom
+/// pack, for data and for a command only another dialect's reading reveals.
+#[test]
+fn bash_hook_verdicts_ignore_an_unrelated_external_pack_issue_736() {
+    let pack_dir = tempfile::tempdir().expect("pack dir");
+    let pack = write_pack(pack_dir.path());
+    for custom_paths in ["", pack.as_str()] {
+        assert!(
+            !bash_hook_denies(QUOTED_NOTES_736, custom_paths),
+            "quoted notes denied, custom_paths={custom_paths:?}"
+        );
+        assert!(
+            bash_hook_denies("git reset --hard", custom_paths),
+            "reset allowed, custom_paths={custom_paths:?}"
+        );
+    }
+    // The pack's own keyword still reaches its rule, in the hook and behind
+    // quoting that only cmd.exe ignores.
+    assert!(bash_hook_denies("zzqqxx now", pack.as_str()));
+    for command in ["zzqqxx now", "echo 'x & zzqqxx now & y'", "zzqq^xx now"] {
+        let (decision, rule_id) = cli_verdict(command, "unknown", pack.as_str());
+        assert_eq!(
+            (decision.as_str(), rule_id.as_str()),
+            ("deny", "scratch.trivial:zzqqxx-run"),
+            "{command:?}"
         );
     }
 }
