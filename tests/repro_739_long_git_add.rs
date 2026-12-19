@@ -85,3 +85,25 @@ fn checkout_ref_discard_is_unchanged_issue_739() {
         );
     }
 }
+
+/// #744: past dcg's 512-word Git bound, a literal `git add` of 520 paths was
+/// denied as an unverifiable alias. Git never applies an alias that shadows
+/// a known command, so the words past the bound cannot make it one.
+#[test]
+fn a_git_add_past_the_word_bound_is_not_an_alias_issue_744() {
+    let paths: Vec<String> = (0..520).map(|i| format!("p{i:04}")).collect();
+    let paths = paths.join(" ");
+    let cmd = format!("git add -- {paths}");
+    let (denied, indeterminate, rule) = verdict(&cmd);
+    assert!(
+        !denied && !indeterminate,
+        "denied={denied} indeterminate={indeterminate} rule={rule:?} {}",
+        incomplete_cause(&cmd)
+    );
+    // An option before the command keeps the conservative answer.
+    let cmd = format!("git -C repo add -- {paths}");
+    assert!(verdict(&cmd).0, "{:?}", verdict(&cmd).2);
+    // A destructive command past the bound still denies.
+    let cmd = format!("git reset --hard {paths}");
+    assert!(verdict(&cmd).0, "{:?}", verdict(&cmd).2);
+}

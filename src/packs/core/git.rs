@@ -3574,6 +3574,87 @@ fn is_known_git_command(command: &str) -> bool {
     )
 }
 
+/// Commands built into Git itself, never a separate `git-<name>` program, so
+/// Git never runs an alias of the same name. `is_known_git_command` also lists
+/// programs a distribution may package separately (`svn`, `send-email`, `p4`);
+/// where those are missing, an alias of that name does run. Neither `config`
+/// (it can write an alias a later command invokes) nor `branch` (the branch
+/// rules read its argv) is listed.
+const BUILTIN_GIT_COMMANDS_PAST_THE_WORD_BOUND: &[&str] = &[
+    "add",
+    "am",
+    "apply",
+    "archive",
+    "blame",
+    "cat-file",
+    "check-attr",
+    "check-ignore",
+    "checkout",
+    "checkout-index",
+    "cherry-pick",
+    "clean",
+    "commit",
+    "describe",
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "fetch",
+    "format-patch",
+    "grep",
+    "hash-object",
+    "log",
+    "ls-files",
+    "ls-remote",
+    "ls-tree",
+    "merge",
+    "mv",
+    "notes",
+    "pull",
+    "push",
+    "read-tree",
+    "rebase",
+    "reset",
+    "restore",
+    "rev-list",
+    "rev-parse",
+    "revert",
+    "rm",
+    "shortlog",
+    "show",
+    "show-ref",
+    "stash",
+    "status",
+    "switch",
+    "tag",
+    "update-index",
+    "update-ref",
+];
+
+/// Past [`MAX_GIT_SEMANTIC_TOKENS`] words the walks below cannot see every
+/// word, so one shape is still decidable: a literal `git` followed at once by
+/// a literal built-in command. Git never applies an alias that shadows a
+/// built-in, so the words past the bound cannot turn the invocation into an
+/// alias or a `branch` command (`git add -- <520 paths>`, #744). Anything
+/// else, including global options before the command, stays unverified.
+fn over_limit_invokes_builtin_git_command(words: &[GitSemanticWord]) -> bool {
+    let [executable, command, ..] = words else {
+        return false;
+    };
+    // Exactly `git`: a glob that may match it (`gi?`, `git*`) could expand to
+    // several words and move the command to a later position.
+    let program = executable
+        .decoded
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    !executable.dynamic
+        && !command.dynamic
+        && !executable.decoded.contains(['*', '?', '[', '{'])
+        && matches!(program, "git" | "git.exe")
+        && BUILTIN_GIT_COMMANDS_PAST_THE_WORD_BOUND.contains(&command.decoded.as_str())
+}
+
 fn invoked_git_alias_segment_in_dialect(
     command: &str,
     dialect: ShellDialect,
@@ -3592,7 +3673,11 @@ fn invoked_git_alias_segment_in_dialect(
         return InvokedGitAliasDecision::NoMatch;
     };
     if decoded.over_limit {
-        return InvokedGitAliasDecision::Unverified;
+        return if over_limit_invokes_builtin_git_command(&decoded.words) {
+            InvokedGitAliasDecision::NoMatch
+        } else {
+            InvokedGitAliasDecision::Unverified
+        };
     }
     let words = decoded.words;
     let mut environment = HashMap::new();
@@ -4379,6 +4464,11 @@ fn cross_segment_git_alias_decision(
             continue;
         };
         if decoded.over_limit {
+            // A literal `git <built-in>` neither sets the environment of
+            // later segments nor invokes an alias itself.
+            if over_limit_invokes_builtin_git_command(&decoded.words) {
+                continue;
+            }
             return InvokedGitAliasDecision::Unverified;
         }
         let words = decoded.words;
@@ -4729,7 +4819,10 @@ fn dynamic_git_branch_may_mutate(command: &str, dialect: ShellDialect) -> bool {
         return false;
     };
     if decoded.over_limit {
-        return contains_git_ascii_case_insensitive(&command);
+        // A literal `git <built-in>` other than `branch` is not a branch
+        // command, as the walk below decides for a known command (#744).
+        return !over_limit_invokes_builtin_git_command(&decoded.words)
+            && contains_git_ascii_case_insensitive(&command);
     }
     let words = decoded.words;
     if !powershell_expression && !words.iter().any(|word| word.dynamic) {
@@ -7682,6 +7775,60 @@ mod tests {
                 "{expression}"
             );
         }
+    }
+
+    /// Past the word bound only `git <built-in> …` is decidable: Git never
+    /// applies an alias that shadows a built-in (#744).
+    #[test]
+    fn a_builtin_command_past_the_word_bound_is_not_an_alias() {
+        let paths = (0..=MAX_GIT_SEMANTIC_TOKENS)
+            .map(|index| format!("p{index:04}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        for command in [
+            format!("git add -- {paths}"),
+            format!("/usr/bin/git rm --cached -- {paths}"),
+            format!("echo staged; git add -- {paths}"),
+            // An environment prefix is set aside before the walk, and an
+            // alias from the environment cannot shadow a built-in either.
+            format!("GIT_DIR=x git add -- {paths}"),
+        ] {
+            assert_eq!(
+                invoked_visible_git_alias_in_dialect(&command, ShellDialect::Posix),
+                InvokedGitAliasDecision::NoMatch,
+                "{}",
+                &command[..40]
+            );
+        }
+        for command in [
+            // Global options, an unknown command, a known command that may
+            // be a separate program (`svn`), `config`, a glob executable and
+            // a dynamic word keep the bound conservative.
+            format!("git -C repo add -- {paths}"),
+            format!("git st -- {paths}"),
+            format!("git svn dcommit {paths}"),
+            format!("git config alias.st status {paths}"),
+            format!("gi? add -- {paths}"),
+            format!("git $cmd -- {paths}"),
+            format!("echo staged; git st -- {paths}"),
+        ] {
+            assert_eq!(
+                invoked_visible_git_alias_in_dialect(&command, ShellDialect::Posix),
+                InvokedGitAliasDecision::Unverified,
+                "{}",
+                &command[..40]
+            );
+        }
+        // The branch rules: a built-in other than `branch` is no branch
+        // command; `branch` itself, past the bound, stays conservative.
+        assert!(!dynamic_git_branch_may_mutate(
+            &format!("git add -- {paths} \"$b\""),
+            ShellDialect::Posix
+        ));
+        assert!(dynamic_git_branch_may_mutate(
+            &format!("git branch -D {paths} \"$b\""),
+            ShellDialect::Posix
+        ));
     }
 
     #[test]

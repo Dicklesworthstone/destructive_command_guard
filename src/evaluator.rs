@@ -1188,9 +1188,16 @@ impl EvaluationResult {
     #[must_use]
     pub fn denied_by_embedded_sink(rule_id: &str, reason: &str) -> Self {
         let (pack_id, pattern_name) = split_ast_rule_id(rule_id);
+        // Shared by every embedded sink: eval and substitutions feed a shell,
+        // but a computed executable or an interpreter launcher may feed any
+        // program, a redirected file supplies its own code, and some of these
+        // rules fire at dcg's own analysis bounds; so the wording must not
+        // say "a shell" alone (#744).
         let explanation = format!(
-            "dcg cannot statically verify the executable source this command feeds into a \
-             shell. If you have reviewed the specific idiom, allow the exact command with \
+            "dcg cannot statically verify what this command runs: the program, or the code \
+             it hands to a shell, interpreter or launcher, comes from an expansion, a computed \
+             executable, another command's output or a file, or lies beyond what dcg \
+             analyzes. If you have reviewed the specific idiom, allow the exact command with \
              `dcg allowlist add-command '<command>' -r \"reviewed\" --user`, or allow this \
              rule with `dcg allowlist add '{pack_id}:{pattern_name}' -r \"reviewed\" --user`."
         );
