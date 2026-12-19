@@ -29,18 +29,39 @@ fn verdict(cmd: &str) -> (bool, Option<String>) {
 
 /// Ways to name rm by a path; `rm` is replaced by each.
 ///
-/// Not covered yet: a quoted path containing whitespace, such as
-/// `"/opt/my tools/rm" -r /etc`. Command-word normalization drops the quotes
-/// and splits that one shell word into two (`/opt/my` and `tools/rm`), so the
-/// rm classifier sees a command named `/opt/my`. That needs a fix in
-/// normalization itself, which every pack reads.
+/// A quoted path with whitespace in a directory (`"/opt/my tools/rm"`) is one
+/// shell word. Command-word normalization used to drop the quotes and split it
+/// into two, so the rm classifier saw a command named `/opt/my`.
 const SPELLINGS: &[&str] = &[
     "/opt/x/rm",
     "\"/opt/x/rm\"",
     "'/opt/x/rm'",
     "./rm",
     "\"./rm\"",
+    "\"/opt/my tools/rm\"",
+    "'/opt/my tools/rm'",
 ];
+
+/// Quoted text with whitespace that is not a path to a program keeps the old
+/// reading: the words inside it are read as a command line.
+#[test]
+fn quoted_command_text_without_a_directory_keeps_its_reading() {
+    for cmd in [
+        "\"rm -rf /\"",
+        "\"rm -rf ~\" && true",
+        "\"/usr/bin/rm -rf /\"",
+    ] {
+        assert!(verdict(cmd).0, "{cmd}: {:?}", verdict(cmd).1);
+    }
+}
+
+/// The same holds for unlink, which had the same split in the default view.
+#[test]
+fn a_quoted_path_with_a_space_to_unlink_is_unlink() {
+    let (denied, rule) = verdict("\"/opt/my tools/unlink\" /etc/passwd");
+    assert!(denied, "{rule:?}");
+    assert_eq!(verdict("unlink /etc/passwd").0, denied);
+}
 
 /// rm invocations, each written with a bare `rm` command word.
 const DENIED: &[&str] = &[

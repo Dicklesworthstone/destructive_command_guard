@@ -4573,6 +4573,37 @@ impl NormalizeWrapper {
     }
 }
 
+/// A dequoted command word that is a path with whitespace in a directory
+/// (`"/opt/my tools/rm"`) names one program: `rm` in `/opt/my tools`. Dropping
+/// the quotes made it two words, `/opt/my` and `tools/rm`, so the rm rules saw
+/// a command named `/opt/my`. Escape its spaces and tabs so the word
+/// stays whole. Every other dequoted word with whitespace keeps the old
+/// reading: `"rm -rf /"` (no directory before the space) is still read as
+/// `rm -rf /`, and so is a word whose last path component is empty or holds
+/// the whitespace itself (`"/usr/bin/rm -rf /"`).
+fn keep_quoted_path_word_whole(word: String) -> String {
+    let (Some(space), Some(last_slash)) = (word.find([' ', '\t']), word.rfind('/')) else {
+        return word;
+    };
+    let basename = &word[last_slash + 1..];
+    if word.contains(['\n', '\r'])
+        || space > last_slash
+        || !word[..space].contains('/')
+        || basename.is_empty()
+        || basename.contains([' ', '\t'])
+    {
+        return word;
+    }
+    let mut escaped = String::with_capacity(word.len() + 4);
+    for character in word.chars() {
+        if matches!(character, ' ' | '\t') {
+            escaped.push('\\');
+        }
+        escaped.push(character);
+    }
+    escaped
+}
+
 #[must_use]
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::while_let_on_iterator)]
@@ -4678,7 +4709,11 @@ fn normalize_command_word_token_in_dialect(token: &str, dialect: ShellDialect) -
             }
         }
         if local_changed {
-            out = result;
+            out = if windows_shell {
+                result
+            } else {
+                keep_quoted_path_word_whole(result)
+            };
             changed = true;
         }
     }
