@@ -33784,6 +33784,28 @@ fn evaluate_packs_with_allowlists_at_depth(
                 continue;
             }
 
+            // The container packs' open gaps can pair a `docker` that is only
+            // an argument of one command with words of the next one:
+            // `shasum docker-cleanup.service; ssh h 'grep -c "volume prune" f'`
+            // (#732). Drop such a match only when no segment holding its first
+            // byte may run the pack's program. A match that starts where
+            // docker runs stays, even when the segmenter splits a single
+            // command: `docker ${u#;} volume prune`, or PowerShell's
+            // `docker stop $(docker ps -q)`, which it cuts at the parentheses.
+            if has_compound_segments
+                && let Some(executables) = container_gap_pack_executables(pack_id)
+                && !span_is_inside_any_segment(span, &segment_ranges)
+                && !segment_ranges.iter().any(|&(start, end)| {
+                    start <= span.start
+                        && span.start < end
+                        && command_for_packs.get(start..end).is_some_and(|segment| {
+                            segment_may_run_executable(segment, executables, shell_dialect)
+                        })
+                })
+            {
+                continue;
+            }
+
             // Same rule, second boundary source: under a dialect that does not
             // split on `;` (Cmd), a POSIX command boundary inside the matched
             // span is still a cross-command pairing for these POSIX utilities.
@@ -34075,6 +34097,26 @@ fn mask_nested_segment_ranges<'a>(
 /// a segment boundary are discarded for these packs (issue #287); the
 /// per-segment pass is authoritative.
 const SEGMENT_SCOPED_PACKS: &[&str] = &["system.permissions"];
+
+/// The container packs, whose rules bridge words with an open gap
+/// (`docker\b.*?\bvolume\s+prune`), and the programs they govern (#732).
+fn container_gap_pack_executables(pack_id: &str) -> Option<&'static [&'static str]> {
+    match pack_id {
+        "containers.docker" => Some(&["docker", "docker.exe"]),
+        "containers.podman" => Some(&["podman", "podman.exe"]),
+        _ => None,
+    }
+}
+
+/// Whether `segment` may run one of `executables`: it resolves or launches
+/// one, its wrapper chain is too long to follow, or its argv0 is dynamic.
+fn segment_may_run_executable(segment: &str, executables: &[&str], dialect: ShellDialect) -> bool {
+    segment_invokes_executable_in_dialect(segment, executables, dialect)
+        || matches!(
+            segment_executable_in_dialect(segment, dialect),
+            SegmentExecutable::Unresolvable
+        )
+}
 
 fn span_is_inside_any_segment(span: MatchSpan, segment_ranges: &[(usize, usize)]) -> bool {
     segment_ranges

@@ -1,0 +1,112 @@
+# Cross-pack false positives: #732 — container rules pairing two commands
+#
+# The docker and podman rules (`docker\b.*?\bvolume\s+prune` and friends) let
+# their gap cross a command separator, so a `docker` inside one command's file
+# name paired with `volume prune` inside the next command's quoted search text.
+# A full-line match that crosses segments is now dropped when no segment
+# holding its first byte may run docker (or podman); the per-segment pass still
+# judges every command. A match that starts where docker runs is kept, so a
+# real prune still denies even when the segmenter splits one command.
+#
+# The allow rows are claimed for POSIX (the Bash hook) and PowerShell, which
+# both end a command at `;`, `&&` and `|`. cmd.exe does not split on `;`, so
+# there the first line is one `shasum` command and the pairing stays inside
+# it; `unknown` is the union and follows cmd.
+
+[[case]]
+description = "a checksum of a docker-named file, then a remote grep for the phrase"
+command = "shasum docker-cleanup.service; ssh host1 'grep -c \"volume prune\" f'"
+expected = "allow"
+issue = 732
+dialects = ["posix", "ps"]
+
+[[case]]
+description = "the same two commands in the reverse order"
+command = "ssh host1 'grep -c \"volume prune\" f'; shasum docker-cleanup.service"
+expected = "allow"
+issue = 732
+dialects = ["posix", "ps"]
+
+[[case]]
+description = "a docker-named file listed, then the phrase searched after &&"
+command = "ls docker-compose.yml && grep -n 'system prune' NOTES.md"
+expected = "allow"
+issue = 732
+dialects = ["posix", "ps"]
+
+[[case]]
+description = "a podman-named file, then the phrase searched after a pipe"
+command = "cat podman-notes.txt | grep 'volume prune'"
+expected = "allow"
+issue = 732
+dialects = ["posix", "ps"]
+
+[[case]]
+description = "control: a real docker volume prune in the second segment"
+command = "docker ps; docker volume prune -f"
+expected = "deny"
+issue = 732
+rule_id = "containers.docker:volume-prune"
+
+[[case]]
+description = "control: a real docker system prune after &&"
+command = "echo ok && docker system prune -af"
+expected = "deny"
+issue = 732
+rule_id = "containers.docker:system-prune"
+
+[[case]]
+description = "control: a separator inside a quoted substitution is not a segment boundary"
+command = "docker --context \"$(cat ctx | head -1)\" volume prune -f"
+expected = "deny"
+issue = 732
+rule_id = "containers.docker:volume-prune"
+
+[[case]]
+description = "control: a real podman volume prune after a semicolon"
+command = "podman ps; podman volume prune -f"
+expected = "deny"
+issue = 732
+rule_id = "containers.podman:volume-prune"
+
+# Controls found by the second read: the segmenter splits these single
+# commands, but the match starts in a segment that runs docker or podman.
+[[case]]
+description = "control: PowerShell cuts a stop-all at the substitution's parentheses"
+command = "docker stop $(docker ps -q)"
+expected = "deny"
+issue = 732
+
+[[case]]
+description = "control: PowerShell cuts a kill-all at the substitution's parentheses"
+command = "docker kill $(docker ps -q)"
+expected = "deny"
+issue = 732
+
+[[case]]
+description = "control: a PowerShell subexpression inside the global options"
+command = "docker -H (Get-Content host.txt) system prune -af"
+expected = "deny"
+issue = 732
+dialects = ["ps", "unknown"]
+
+[[case]]
+description = "control: a PowerShell subexpression before a podman reset"
+command = "podman --connection $(Get-Content c.txt) system reset --force"
+expected = "deny"
+issue = 732
+dialects = ["ps", "unknown"]
+
+[[case]]
+description = "control: a parameter expansion whose pattern is a semicolon"
+command = "docker ${u#;} volume prune -f"
+expected = "deny"
+issue = 732
+dialects = ["posix", "unknown"]
+
+[[case]]
+description = "control: an ANSI-C quoted word holding an escaped quote and a semicolon"
+command = "docker --context $'a\\';b' volume prune -f"
+expected = "deny"
+issue = 732
+dialects = ["posix", "unknown"]
