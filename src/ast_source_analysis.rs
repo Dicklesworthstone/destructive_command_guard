@@ -448,6 +448,12 @@ impl DocumentationProof {
             }
             "identifier" => self.values.get(node.text().as_ref()).copied(),
             "integer" | "float" | "number" | "true" | "false" | "none" | "null" => Some(Scalar),
+            // `pass` does nothing and `...` is a constant: neither binds,
+            // calls or reads anything, so neither can withdraw the proof
+            // (#738: a trailing `pass` exposed a split SQL literal).
+            "pass_statement" | "ellipsis" if self.language == ScriptLanguage::Python => {
+                Some(Scalar)
+            }
             "regex" if self.language == ScriptLanguage::JavaScript => {
                 // #560: regex source is literal data, not a shell program.
                 // Keep its object type: only a known text replacement may
@@ -3454,6 +3460,33 @@ mod tests {
                     assert_eq!(commands[0].command, "$(git reset --hard)");
                 }
             }
+        }
+    }
+
+    /// #738: `pass` and `...` keep the proof; an unknown name still withdraws it.
+    #[test]
+    fn documentation_literal_proof_accepts_pass_and_ellipsis_issue_738() {
+        let literal_kept = |source: &str| {
+            inert_documentation_literal_ranges(source, ScriptLanguage::Python)
+                .iter()
+                .any(|range| {
+                    source
+                        .get(range.clone())
+                        .is_some_and(|literal| literal.contains("UPDATE t"))
+                })
+        };
+        for source in [
+            "q = (\"UPDATE t SET a=1 \"\n     \"WHERE id=2\")\npass\n",
+            "q = (\"UPDATE t SET a=1 \"\n     \"WHERE id=2\")\n...\n",
+            "pass\nq = \"UPDATE t SET a=1\"\npass\n",
+        ] {
+            assert!(literal_kept(source), "{source:?}");
+        }
+        for source in [
+            "q = (\"UPDATE t SET a=1 \"\n     \"WHERE id=2\")\nfoo\n",
+            "q = \"UPDATE t SET a=1\"\nrun(q)\npass\n",
+        ] {
+            assert!(!literal_kept(source), "{source:?}");
         }
     }
 

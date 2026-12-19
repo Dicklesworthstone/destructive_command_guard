@@ -1,0 +1,28 @@
+# #738: `pass` in a Python body no longer withdraws the inert-program proof
+#
+# The proof that a Python body only handles data (so its string literals are
+# data, not SQL or shell) accepted literals, bound names, assignments and known
+# calls, but not `pass` or `...`. A trailing `pass` withdrew it, the literals
+# stayed visible, and the first of two concatenated SQL literals read as an
+# UPDATE with no WHERE.
+
+[[case]]
+description = "a Python body that builds a scoped UPDATE across two literals, then pass"
+command = "python3 - <<'PY'\nq = (\"UPDATE t SET a=1 \"\n     \"WHERE id=2\")\npass\nPY"
+expected = "allow"
+issue = 738
+dialects = ["posix"]
+
+[[case]]
+description = "the same body ending in an Ellipsis statement"
+command = "python3 - <<'PY'\nq = (\"UPDATE t SET a=1 \"\n     \"WHERE id=2\")\n...\nPY"
+expected = "allow"
+issue = 738
+dialects = ["posix"]
+
+[[case]]
+description = "control: a program that passes the unscoped UPDATE to an unknown call"
+command = "python3 - <<'PY'\nq = \"UPDATE t SET a=1\"\nrun(q)\npass\nPY"
+expected = "deny"
+issue = 738
+dialects = ["posix"]
