@@ -3312,6 +3312,38 @@ fn shell_alias_args_cross_function_scope(shell_body: &str) -> bool {
     has_positional_expansion && has_function_definition
 }
 
+/// Known commands that a distribution may ship as a separate package
+/// (git-svn, git-email, git-gui, gitk, gitweb, git-cvs, git-p4, git-lfs).
+/// Where one is not installed, Git runs an alias of the same name instead.
+const GIT_COMMANDS_SHIPPED_SEPARATELY: &[&str] = &[
+    "archimport",
+    "citool",
+    "cvsexportcommit",
+    "cvsimport",
+    "cvsserver",
+    "gitk",
+    "gitweb",
+    "gui",
+    "instaweb",
+    "lfs",
+    "p4",
+    "send-email",
+    "svn",
+];
+
+/// Whether `command` is a known Git command that no alias can replace: a
+/// built-in, or a separately shipped command with no alias of that name in
+/// sight. An alias defined in the same command for a separately shipped
+/// command runs wherever that package is missing, so it is resolved.
+fn known_git_command_shadows_aliases(
+    definitions: &[VisibleAliasDefinition],
+    command: &str,
+) -> bool {
+    is_known_git_command(command)
+        && !(GIT_COMMANDS_SHIPPED_SEPARATELY.contains(&command)
+            && lookup_visible_alias(definitions, command).is_some())
+}
+
 fn resolve_visible_alias_invocation(
     definitions: &[VisibleAliasDefinition],
     mut command: String,
@@ -3319,7 +3351,7 @@ fn resolve_visible_alias_invocation(
 ) -> InvokedGitAliasDecision {
     let mut visited = HashSet::new();
     for _ in 0..MAX_GIT_ALIAS_DEPTH {
-        if is_known_git_command(&command) {
+        if known_git_command_shadows_aliases(definitions, &command) {
             return InvokedGitAliasDecision::Expanded(ExpandedGitAlias {
                 subcommand: command,
                 arguments,
@@ -3905,7 +3937,7 @@ fn invoked_git_alias_segment_in_dialect(
     if invoked.dynamic {
         return InvokedGitAliasDecision::Unverified;
     }
-    if is_known_git_command(&invoked.decoded) {
+    if known_git_command_shadows_aliases(&definitions, &invoked.decoded) {
         return InvokedGitAliasDecision::NoMatch;
     }
     let command = invoked.decoded.clone();
@@ -7773,6 +7805,38 @@ mod tests {
                 decode_powershell_static_executable(expression),
                 Err(PowerShellStaticExecutableError::NotStatic),
                 "{expression}"
+            );
+        }
+    }
+
+    /// A command a distribution may ship separately runs an alias of its name
+    /// where the package is missing, so an alias defined in sight for it is
+    /// resolved. A built-in still ignores such an alias.
+    #[test]
+    fn a_visible_alias_for_a_separately_shipped_command_is_resolved() {
+        for command in [
+            "git -c alias.svn='!rm -rf ~' svn dcommit",
+            "git -c alias.send-email='!rm -rf ~' send-email x.patch",
+            "git config alias.svn '!rm -rf ~'; git svn dcommit",
+        ] {
+            assert!(
+                matches!(
+                    invoked_visible_git_alias_in_dialect(command, ShellDialect::Posix),
+                    InvokedGitAliasDecision::Shell(_)
+                ),
+                "{command}: {:?}",
+                invoked_visible_git_alias_in_dialect(command, ShellDialect::Posix)
+            );
+        }
+        for command in [
+            "git -c alias.add='!rm -rf ~' add x",
+            "git svn dcommit",
+            "git lfs pull",
+        ] {
+            assert_eq!(
+                invoked_visible_git_alias_in_dialect(command, ShellDialect::Posix),
+                InvokedGitAliasDecision::NoMatch,
+                "{command}"
             );
         }
     }
