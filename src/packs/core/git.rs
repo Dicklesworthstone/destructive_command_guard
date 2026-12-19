@@ -7531,6 +7531,58 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
             }
         ),
     ]
+    .into_iter()
+    .map(|mut pattern| {
+        if let Some(superset) = pattern.name.and_then(git_word_loop_superset) {
+            pattern.regex = pattern.regex.requiring_linear_superset(superset);
+        }
+        pattern
+    })
+    .collect()
+}
+
+/// The shared `git (word )*` / `git-` prefix of the lookaround rules,
+/// followed by the subcommand word each one names.
+macro_rules! git_word_loop_superset {
+    ($subcommand:literal) => {
+        concat!(
+            r"(?:(?:^|[^[:alnum:]_-])git\s+(?:\S+\s+)*|(?:^|[;&|(\n]\s*)(?:[^\s;&|<>()]*/)?git-)",
+            $subcommand
+        )
+    };
+}
+
+/// `rm-force` walks shell words with quoting (#690) rather than the shared
+/// prefix, in atomic groups. Every match still starts at `git` followed by a
+/// blank or a line continuation, with `rm` later as a whole word, or at a
+/// `git-rm` command, so this is its superset (#739).
+const GIT_RM_FORCE_SUPERSET: &str = r"(?:^|[^[:alnum:]_-])git[\x20\t\\][\s\S]*\brm\b|git-rm\b";
+
+/// A linear superset for each rule that pairs the `git (word )*` prefix with
+/// a lookaround or back-reference (#739). Either puts a rule on the
+/// backtracking engine, capped at 100,000 steps, and that prefix walks every
+/// word of the command before it can fail: a 21 KB `git add -- <490 paths>`
+/// exhausted `checkout-ref-discard`, then `checkout-discard-cwd`, then
+/// `show-redirect-overwrite-source`, and came back unverified though it
+/// names none of them. Every match of one of these rules
+/// starts with its prefix and subcommand word, so that pair is a superset,
+/// and the linear engine runs it in one pass. A command without the word
+/// never reaches the backtracking search; one with it is judged by the rule's
+/// own regex exactly as before.
+fn git_word_loop_superset(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "checkout-ref-discard" | "checkout-discard-cwd" => git_word_loop_superset!("checkout"),
+        "read-tree-reset" => git_word_loop_superset!("read-tree"),
+        "show-redirect-overwrite-source" => git_word_loop_superset!("show"),
+        "restore-worktree" => git_word_loop_superset!("restore"),
+        "reset-hard" | "reset-merge" => git_word_loop_superset!("reset"),
+        "clean-force" => git_word_loop_superset!("clean"),
+        "rm-force" => GIT_RM_FORCE_SUPERSET,
+        "lfs-migrate-rewrite" | "lfs-prune" | "lfs-uninstall" => {
+            git_word_loop_superset!(r"lfs\s")
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -7544,6 +7596,39 @@ mod tests {
     use crate::packs::Severity;
     use crate::packs::test_helpers::*;
     use std::fmt::Write as _;
+
+    /// #739: no core.git pattern, destructive or safe, may exhaust its search
+    /// on a long `git add`. Fixing one rule at a time only moved the failure
+    /// to the next, so every pattern is run here and every exhausted one is
+    /// named at once.
+    #[test]
+    fn no_git_pattern_exhausts_its_search_on_a_long_git_add_issue_739() {
+        use crate::packs::regex_engine::RegexEvaluationScope;
+        let paths: Vec<String> = (0..490).map(|i| format!("p{i:0>63}")).collect();
+        let cmd = format!("git add -- {}", paths.join(" "));
+        let mut exhausted = Vec::new();
+        for pattern in create_destructive_patterns() {
+            let scope = RegexEvaluationScope::enter();
+            let _ = pattern.regex.is_match(&cmd);
+            let _ = pattern.regex.find(&cmd);
+            if scope.has_failed() {
+                exhausted.push(pattern.name.unwrap_or("<unnamed>"));
+            }
+        }
+        for pattern in create_safe_patterns() {
+            let scope = RegexEvaluationScope::enter();
+            let _ = pattern.regex.is_match(&cmd);
+            let _ = pattern.regex.find(&cmd);
+            if scope.has_failed() {
+                exhausted.push(pattern.name);
+            }
+        }
+        assert!(
+            exhausted.is_empty(),
+            "exhausted on {} bytes: {exhausted:?}",
+            cmd.len()
+        );
+    }
 
     #[test]
     fn powershell_static_executable_decoder_reuses_bounded_literal_grammar() {
