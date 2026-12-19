@@ -341,9 +341,11 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
         // (`container`, `image`, `compose`, `node`, ...), flags after operands
         // (`docker rm c1 -f`), clusters (`-vf`) and quoted flags still match,
         // including Bash's `$'-f'` and `$"-f"` spellings of the same word.
+        // `context` is not a management word here (#729): `docker context rm
+        // -f` removes a client endpoint configuration, not a container.
         destructive_pattern!(
             "rm-force",
-            r#"\bdocker(?:\.exe)?['"]?(?:(?:[ \t]|\\\n)+--?[A-Za-z][\w.-]*(?:=(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+)|(?:[ \t]|\\\n)+(?!-)(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+))?)*(?:(?:[ \t]|\\\n)+[a-z][a-z0-9-]*(?:(?:[ \t]|\\\n)+--?[A-Za-z][\w.-]*(?:=(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+)|(?:[ \t]|\\\n)+(?!-)(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+))?)*)?(?:[ \t]|\\\n)+['"]?(?:rm|remove)['"]?(?:(?:[ \t]|\\\n)+(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+))*?(?:[ \t]|\\\n)+(?:\$?['"])?(?:-[A-Za-z0-9]*f[A-Za-z0-9]*|--force(?:=(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+))?)['"]?(?=[\s;&|)'"]|$)"#,
+            r#"\bdocker(?:\.exe)?['"]?(?:(?:[ \t]|\\\n)+--?[A-Za-z][\w.-]*(?:=(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+)|(?:[ \t]|\\\n)+(?!-)(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+))?)*(?:(?:[ \t]|\\\n)+(?!context\b)[a-z][a-z0-9-]*(?:(?:[ \t]|\\\n)+--?[A-Za-z][\w.-]*(?:=(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+)|(?:[ \t]|\\\n)+(?!-)(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+))?)*)?(?:[ \t]|\\\n)+['"]?(?:rm|remove)['"]?(?:(?:[ \t]|\\\n)+(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+))*?(?:[ \t]|\\\n)+(?:\$?['"])?(?:-[A-Za-z0-9]*f[A-Za-z0-9]*|--force(?:=(?>(?:'[^']*'|"(?:[^"\\]|\\[\s\S])*"|\\.|[<>]&|&>|[^\s;&|'"\\])+))?)['"]?(?=[\s;&|)'"]|$)"#,
             "docker rm -f forcibly removes containers, potentially losing data.",
             High,
             "docker rm -f forcibly stops and removes containers. This is dangerous because:\n\n\
@@ -538,6 +540,29 @@ mod tests {
             ("docker rmi $'-f' img", "rmi-force"),
         ] {
             assert_blocks_with_pattern(&pack, command, rule);
+        }
+    }
+
+    /// #729: `docker context rm -f` removes a client endpoint configuration.
+    /// It stops and removes no container, so the container rule must not
+    /// claim it; a container removal through `--context` still blocks.
+    #[test]
+    fn context_removal_is_not_a_container_removal_issue_729() {
+        let pack = create_pack();
+        for command in [
+            "docker context rm -f demo",
+            "docker context rm --force demo",
+            "docker context remove -f demo",
+            "docker --context prod context rm -f demo",
+        ] {
+            assert_allows(&pack, command);
+        }
+        for command in [
+            "docker --context prod rm -f prod-db",
+            "docker --context prod container rm -f prod-db",
+            "docker context ls; docker rm -f c1",
+        ] {
+            assert_blocks_with_pattern(&pack, command, "rm-force");
         }
     }
 
