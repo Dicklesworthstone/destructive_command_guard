@@ -114,8 +114,13 @@ pub(crate) const TRUNCATE_TABLE_PATTERN: &str = r#"(?i)(?:(?:^|[;"'`])(?:\s|/\*(
 /// out; `sql_mutation_patterns_are_shared` keeps the copies identical).
 /// Covers MySQL `LOW_PRIORITY`/`IGNORE`, SQLite `OR <conflict>`, quoted,
 /// backticked and bracketed identifiers, and a table alias.
+///
+/// After `SET`, a quoted value right after `=`, `,` or `(` is read as one unit
+/// (#742), but only while the text parses cleanly. At the first other quote,
+/// backslash, `$` or backquote the quoting may be the shell's, or MySQL's own
+/// escaping, so from there every `;` ends the statement again.
 #[cfg(test)]
-pub(crate) const UPDATE_WITHOUT_WHERE_PATTERN: &str = r#"(?i)\bUPDATE\s+(?:(?:LOW_PRIORITY|IGNORE|ONLY|OR\s+(?:ROLLBACK|ABORT|REPLACE|FAIL|IGNORE))\s+)*(?:[A-Za-z_][\w$]*|"[^"]+"|`[^`]+`|\[[^\]]+\])(?:\s*\.\s*(?:[A-Za-z_][\w$]*|"[^"]+"|`[^`]+`|\[[^\]]+\]))?\s+(?:(?:AS\s+)?(?!SET\b)[A-Za-z_]\w*\s+)?SET\b(?:(?>[=,(]\s*(?:'(?:[^']|'')*'|"(?:[^"]|"")*")|(?!\bWHERE\b)[^;]))*(?:;|$)"#;
+pub(crate) const UPDATE_WITHOUT_WHERE_PATTERN: &str = r#"(?i)\bUPDATE\s+(?:(?:LOW_PRIORITY|IGNORE|ONLY|OR\s+(?:ROLLBACK|ABORT|REPLACE|FAIL|IGNORE))\s+)*(?:[A-Za-z_][\w$]*|"[^"]+"|`[^`]+`|\[[^\]]+\])(?:\s*\.\s*(?:[A-Za-z_][\w$]*|"[^"]+"|`[^`]+`|\[[^\]]+\]))?\s+(?:(?:AS\s+)?(?!SET\b)[A-Za-z_]\w*\s+)?SET\b(?>(?:[=,(]\s*(?:'(?:[^'"\\$`]|'')*'|"(?:[^'"\\$`]|"")*")|"[A-Za-z_]\w*"(?=\s*=)|(?!\bWHERE\b)[^;'"\\$`])*)(?:;|$|['"\\$`](?:(?!\bWHERE\b)[^;])*(?:;|$))"#;
 
 /// `ALTER TABLE … DROP [COLUMN] <col>` deletes that column's data in every
 /// row. Metadata-only drops stay allowed: `DROP CONSTRAINT|DEFAULT|NOT NULL|
@@ -186,6 +191,10 @@ mod tests {
             // quote that closes the SQL cannot pair with a later shell quote.
             "sqlite3 db 'UPDATE t SET a = 1 '; echo ' WHERE'",
             "sqlite3 db 'UPDATE t SET a = 1'; echo 'x WHERE'",
+            // Quotes that are the shell's or escaped never pair across a `;`.
+            "mysql app -e 'UPDATE users SET admin='\"$FLAG;\"' SELECT id FROM users WHERE admin=1'",
+            "psql -c 'UPDATE users SET admin='$FLAG\\; -c 'SELECT count(*) FROM users WHERE admin=1'",
+            "mysql -e \"UPDATE notes SET body = 'y\\'all, '; SELECT 'ok' AS s FROM notes WHERE id = 1\"",
         ] {
             assert!(matches(UPDATE_WITHOUT_WHERE_PATTERN, sql), "{sql}");
         }
@@ -200,6 +209,8 @@ mod tests {
             "UPDATE t SET c = 'it''s; x' WHERE id = 1",
             "UPDATE t SET c = concat('a', ';') WHERE id = 1",
             "UPDATE t SET c = 1, d = 'x;y' WHERE id IN ('a;b')",
+            "UPDATE t SET \"userName\" = 'a; b' WHERE id = 1",
+            "UPDATE t SET a = $1 WHERE id = $2",
         ] {
             assert!(!matches(UPDATE_WITHOUT_WHERE_PATTERN, sql), "{sql}");
         }

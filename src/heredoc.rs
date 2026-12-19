@@ -18530,7 +18530,7 @@ fn continuation_forms_substitution(body: &str) -> bool {
 
 /// Bash 5.3 runs `${ cmd; }` and `${| cmd; }` in the current shell. The
 /// grammar does not model them, so their presence makes a body unmaskable.
-fn contains_bash_funsub(text: &str) -> bool {
+pub(crate) fn contains_bash_funsub(text: &str) -> bool {
     text.match_indices("${").any(|(at, _)| {
         matches!(
             text.as_bytes().get(at + 2),

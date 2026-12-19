@@ -4581,6 +4581,11 @@ impl NormalizeWrapper {
 /// reading: `"rm -rf /"` (no directory before the space) is still read as
 /// `rm -rf /`, and so is a word whose last path component is empty or holds
 /// the whitespace itself (`"/usr/bin/rm -rf /"`).
+///
+/// So is a word that reads as a command line: one with a later part that looks
+/// like an option, an absolute or home path, an assignment or shell syntax, as
+/// in `"/sbin/mkfs.ext4 /dev/sdb1"`. No directory name is likely to continue
+/// that way, and such text is often run later, from an array or a call.
 fn keep_quoted_path_word_whole(word: String) -> String {
     let (Some(space), Some(last_slash)) = (word.find([' ', '\t']), word.rfind('/')) else {
         return word;
@@ -4591,6 +4596,11 @@ fn keep_quoted_path_word_whole(word: String) -> String {
         || !word[..space].contains('/')
         || basename.is_empty()
         || basename.contains([' ', '\t'])
+        || word.contains(['=', '$', '`', ';', '|', '&', '<', '>'])
+        || word
+            .split([' ', '\t'])
+            .skip(1)
+            .any(|part| part.starts_with(['-', '/', '~']))
     {
         return word;
     }
@@ -4607,7 +4617,11 @@ fn keep_quoted_path_word_whole(word: String) -> String {
 #[must_use]
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::while_let_on_iterator)]
-fn normalize_command_word_token_in_dialect(token: &str, dialect: ShellDialect) -> Option<String> {
+fn normalize_command_word_token_in_dialect(
+    token: &str,
+    dialect: ShellDialect,
+    starts_command: bool,
+) -> Option<String> {
     let mut out = token.to_string();
     let windows_shell = matches!(dialect, ShellDialect::PowerShell | ShellDialect::Cmd);
 
@@ -4709,7 +4723,7 @@ fn normalize_command_word_token_in_dialect(token: &str, dialect: ShellDialect) -
             }
         }
         if local_changed {
-            out = if windows_shell {
+            out = if windows_shell || !starts_command {
                 result
             } else {
                 keep_quoted_path_word_whole(result)
@@ -4810,7 +4824,7 @@ fn normalize_command_word_token_in_dialect(token: &str, dialect: ShellDialect) -
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn normalize_command_word_token(token: &str) -> Option<String> {
-    normalize_command_word_token_in_dialect(token, ShellDialect::Unknown)
+    normalize_command_word_token_in_dialect(token, ShellDialect::Unknown, true)
 }
 
 fn attached_redirection_index(token: &str) -> Option<usize> {
@@ -5357,7 +5371,13 @@ fn dequote_segment_command_words_in_dialect(command: &str, dialect: ShellDialect
         // Found the segment's command word.
         segment_has_cmd = true;
 
-        let replacement = normalize_command_word_token_in_dialect(current, dialect);
+        // After `(` or a newline a quoted word is as likely an array element, a
+        // call argument or a line of a script in another language, so it does
+        // not get the one-program reading of a quoted path.
+        let starts_command = !command[..tok.byte_range.start]
+            .trim_end_matches([' ', '\t'])
+            .ends_with(['(', '\n', '\r']);
+        let replacement = normalize_command_word_token_in_dialect(current, dialect, starts_command);
         // Track the normalized command word for safe registry checks
         current_cmd_word = Some(replacement.clone().unwrap_or_else(|| current.to_string()));
         if matches!(dialect, ShellDialect::Posix | ShellDialect::PowerShell)

@@ -4418,6 +4418,7 @@ fn collect_command_segments<'a>(
             && b == b'$'
             && i + 1 < end
             && bytes[i + 1] == b'\''
+            && dollar_opens_one_word(cmd, start, i)
             && let Some(close) = find_ansi_c_quote_end(cmd, i + 2, end)
         {
             i = close + 1;
@@ -4430,7 +4431,9 @@ fn collect_command_segments<'a>(
             && b == b'$'
             && i + 1 < end
             && bytes[i + 1] == b'{'
+            && dollar_opens_one_word(cmd, start, i)
             && let Some(close) = find_matching_parameter_expansion(cmd, i + 2, end)
+            && !crate::heredoc::contains_bash_funsub(&cmd[i..close])
         {
             collect_command_segments(cmd, i + 2, close, recursion_depth + 1, false, segments);
             i = close + 1;
@@ -4652,6 +4655,7 @@ fn collect_quoted_shell_separator_offsets(
             && b == b'$'
             && i + 1 < end
             && bytes[i + 1] == b'\''
+            && dollar_opens_one_word(cmd, start, i)
             && let Some(close) = find_ansi_c_quote_end(cmd, i + 2, end)
         {
             offsets.extend((i + 2..close).filter(|&at| matches!(bytes[at], b';' | b'|' | b'&')));
@@ -4663,7 +4667,9 @@ fn collect_quoted_shell_separator_offsets(
             && b == b'$'
             && i + 1 < end
             && bytes[i + 1] == b'{'
+            && dollar_opens_one_word(cmd, start, i)
             && let Some(close) = find_matching_parameter_expansion(cmd, i + 2, end)
+            && !crate::heredoc::contains_bash_funsub(&cmd[i..close])
         {
             collect_parameter_expansion_separator_offsets(
                 cmd,
@@ -4986,6 +4992,27 @@ fn collect_parameter_expansion_separator_offsets(
         }
         i += 1;
     }
+}
+
+/// Whether the `$` at `at` can open a `${…}` or `$'…'` whose separators are
+/// data. Not when it ends `$$`, the shell's process id: the `{` or quote after
+/// that is ordinary text, so `ls $${x;rm -r y}` is two commands. And not in an
+/// `eval`, which reads the expanded text as shell code again. The caller also
+/// refuses a body with `${ cmd; }` in it, which bash 5.3, ksh and mksh run.
+/// Every refusal keeps the plain split, which exposes more text to the rules.
+fn dollar_opens_one_word(cmd: &str, start: usize, at: usize) -> bool {
+    let before = &cmd[start..at];
+    let dollars = before
+        .bytes()
+        .rev()
+        .take_while(|&byte| byte == b'$')
+        .count();
+    let own_command = before.rsplit([';', '|', '&', '\n', '(']).next();
+    dollars % 2 == 0
+        && !own_command.is_some_and(|text| {
+            text.split_whitespace()
+                .any(|word| word.trim_matches(['\'', '"', '\\']) == "eval")
+        })
 }
 
 /// The closing quote of an ANSI-C quoted word (`$'…'`) whose body starts at
@@ -6144,6 +6171,28 @@ destructive_patterns:
         assert_eq!(
             split_command_segments("echo ${x; rm -rf /tmp/y"),
             vec!["echo ${x", "rm -rf /tmp/y"]
+        );
+        // `$$` is the process id, `${ …; }` runs its body in bash 5.3, ksh
+        // and mksh, and eval reads the expansion as code: all still split.
+        for (command, segment) in [
+            ("ls $${x;rm -r notes;echo }", "rm -r notes"),
+            (r"ls $$'\'; rm -r notes; echo ''", "rm -r notes"),
+            ("ls ${ cd a; rm -r notes; }", "rm -r notes"),
+            ("ls ${x:-${ cd a; rm -r notes; }}", "rm -r notes"),
+            ("ls ${|cd a; rm -r notes; }", "rm -r notes"),
+            ("eval ${X:-cd a; rm -r notes}", "rm -r notes}"),
+        ] {
+            let segments = split_command_segments(command);
+            assert!(segments.contains(&segment), "{command}: {segments:?}");
+            assert_eq!(
+                segments.len(),
+                split_command_segments(&mask_quoted_shell_separators(command)).len(),
+                "{command}"
+            );
+        }
+        assert_eq!(
+            split_command_segments("echo $$${u#;} x"),
+            vec!["echo $$${u#;} x"]
         );
         // The mask covers exactly the separators the segmenter declined.
         for (command, masked) in [

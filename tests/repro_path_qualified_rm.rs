@@ -146,3 +146,19 @@ fn other_names_and_arguments_are_not_rm() {
         assert!(!verdict(cmd).0, "must be allowed: {cmd:?}");
     }
 }
+
+/// A quoted command line kept as data and run later is read as before: an
+/// array element, a call argument, or a path followed by options or operands.
+/// Reading it as one program path hid the command from every rule.
+#[test]
+fn quoted_command_lines_run_later_keep_their_verdict() {
+    for command in [
+        "cmds=(\"/bin/rm -rf /srv/data/x\"); ${cmds[0]}",
+        "cmds=(\n  \"/bin/rm -rf /srv/data/x\"\n)\nfor c in \"${cmds[@]}\"; do $c; done",
+        "\"/bin/rm -rf /srv/data/x\"",
+        "\"/usr/bin/git reset --hard origin/main\"",
+    ] {
+        let (denied, rule) = verdict(command);
+        assert!(denied, "{command:?}: {rule:?}");
+    }
+}

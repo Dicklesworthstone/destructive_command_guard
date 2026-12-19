@@ -2153,6 +2153,13 @@ fn token_mask_ranges(
             }
             if search_option_value_pending {
                 search_option_value_pending = false;
+                // A redirection is never the value. Its target comes next, so
+                // stop guessing which word is the pattern and mask no more.
+                if is_shell_redirect_operator(token_text)
+                    || glued_redirect_split_position(token_text).is_some()
+                {
+                    search_pattern_masked = true;
+                }
                 continue;
             }
             if flag_text == "--" {
@@ -2785,6 +2792,7 @@ fn search_option_value_is_next_word(cmd: &str, flag: &str) -> bool {
                 "--ignore-file",
                 "--pre",
                 "--pre-glob",
+                "--hostname-bin",
             ],
         ),
         "ag" => (
@@ -6020,6 +6028,15 @@ mod tests {
                 sanitized.ends_with(" f") || sanitized.ends_with(" src"),
                 "{cmd} -> {sanitized}"
             );
+        }
+        // A redirection between an option and its value keeps its target.
+        for cmd in [
+            "grep -C > /etc/hosts 4 foo notes.txt",
+            "grep -C >/etc/hosts 4 foo notes.txt",
+            "git grep -C > /etc/hosts 4 foo",
+        ] {
+            let sanitized = sanitize_for_pattern_matching(cmd);
+            assert!(sanitized.contains("/etc/hosts"), "{cmd} -> {sanitized}");
         }
         // Inline code in the pattern stays visible, as before.
         let cmd = r#"grep -C 4 "$(rm -rf /)" f"#;
