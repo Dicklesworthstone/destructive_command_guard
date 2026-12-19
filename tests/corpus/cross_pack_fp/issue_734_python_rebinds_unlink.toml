@@ -1,0 +1,33 @@
+# #734: `unlink = Path.unlink` rebinds a name, it does not delete
+#
+# A file that is written and then run is also scanned with the shell rules.
+# The assignment read as the shell utility with `=` as its first operand.
+
+[[case]]
+description = "the issue's command: a test file that rebinds unlink, written then run"
+command = "cat > tests/x.py <<'PY'\nfrom pathlib import Path\nunlink = Path.unlink\nPY\nuv run pytest tests/x.py"
+expected = "allow"
+issue = 734
+dialects = ["posix"]
+
+[[case]]
+description = "the same file run by python3"
+command = "cat > tests/x.py <<'PY'\nfrom pathlib import Path\nunlink = Path.unlink\nPY\npython3 tests/x.py"
+expected = "allow"
+issue = 734
+dialects = ["posix"]
+
+[[case]]
+description = "control: the file calls the method on a path"
+command = "cat > tests/x.py <<'PY'\nfrom pathlib import Path\nPath('notes.txt').unlink()\nPY\npython3 tests/x.py"
+expected = "deny"
+issue = 734
+dialects = ["posix"]
+
+[[case]]
+description = "control: a shell script with a real unlink, written then run"
+command = "cat > x.sh <<'SH'\nunlink notes.txt\nSH\nsh x.sh"
+expected = "deny"
+issue = 734
+rule_id = "core.filesystem:unlink-general"
+dialects = ["posix"]

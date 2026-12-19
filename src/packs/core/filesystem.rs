@@ -1170,6 +1170,24 @@ pub(crate) fn unlink_command_for_pattern_matching(
         && matches!(arguments.as_slice(), [argument] if
             crate::normalize::decode_posix_literal_word(argument)
                 .is_some_and(|value| matches!(value.as_ref(), "--help" | "--version")));
+    // `unlink = Path.unlink` is how Python, Ruby and JavaScript rebind the
+    // name, and interpreter source is scanned with these rules too (#734). As
+    // a shell command it has at least two operands, `=` first. unlink takes
+    // exactly one and fails on more before it removes anything, so neither
+    // reading deletes a file. Only plain words count: a redirect, expansion,
+    // glob, substitution or second command keeps the denial, and `unlink =`
+    // alone names a file.
+    let assignment = single_command
+        && matches!(arguments.as_slice(), ["=", value, rest @ ..] if
+        std::iter::once(value).chain(rest).all(|word| {
+            word.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'_' | b'.' | b'-' | b'+' | b'/' | b',' | b':' | b'\'' | b'"'
+                    )
+            })
+        }));
     let operand = match arguments.as_slice() {
         [operand] => Some(*operand),
         [options_end, operand]
@@ -1218,7 +1236,7 @@ pub(crate) fn unlink_command_for_pattern_matching(
             });
     Some(UnlinkCommand {
         matching_view: format!("unlink {}", &source[executable_end..]),
-        safe: informational || temporary,
+        safe: informational || temporary || assignment,
     })
 }
 
@@ -7564,6 +7582,35 @@ mod tests {
             "unlink '(hello)'",
             "(unlink /etc/hosts)",
             "xargs unlink",
+        ] {
+            assert_blocks(&pack, command, "unlink");
+        }
+    }
+
+    /// #734: rebinding the name in interpreter source is not a deletion.
+    #[test]
+    fn unlink_assignment_is_not_a_deletion_issue_734() {
+        let pack = create_pack();
+        for command in [
+            "unlink = Path.unlink",
+            "unlink = os.unlink",
+            "unlink = None",
+            "  unlink = 'x'",
+            "unlink = lambda p: None",
+        ] {
+            assert_allows(&pack, command);
+        }
+        for command in [
+            "unlink =",
+            "unlink = < list",
+            "unlink = $(cat list)",
+            "unlink = *",
+            "unlink = a; unlink /etc/passwd",
+            "unlink = a && unlink notes.txt",
+            "unlink =x",
+            "unlink x = y",
+            "unlink /etc/passwd = x",
+            "xargs unlink = x",
         ] {
             assert_blocks(&pack, command, "unlink");
         }
