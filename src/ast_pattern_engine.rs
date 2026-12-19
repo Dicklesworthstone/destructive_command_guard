@@ -1675,11 +1675,73 @@ static PY_EXEC_SINK_LITERAL: LazyLock<Regex> = LazyLock::new(|| {
     // `detect_destructive_in_args`), so it descends into list/tuple elements and
     // is not fooled by an inert first literal (#136). Longer names precede their
     // prefixes (`check_call` before `call`) so alternation picks the full sink.
+    // The process family (#731, see `python_process_call`) is listed longest
+    // first for the same reason. It has no ast-grep patterns: this one
+    // name-anchored scan reaches `os.execvp(`, `o.execvp(` and a bare
+    // `execvp(` alike, and every blocking hit already comes from here.
     Regex::new(
-        r"(?m)\b(?P<sink>system|popen|check_call|check_output|call|run|Popen|getoutput|getstatusoutput)\s*\(",
+        r"(?m)\b(?P<sink>system|popen|check_call|check_output|call|run|Popen|getoutput|getstatusoutput|posix_spawnp|posix_spawn|exec[lv]pe|exec[lv]p|exec[lv]e|exec[lv]|spawn[lv]pe|spawn[lv]p|spawn[lv]e|spawn[lv])\s*\(",
     )
     .expect("python exec sink literal regex compiles")
 });
+
+/// How a Python process call passes its command (#731): `os.exec*`,
+/// `os.spawn*` and `os.posix_spawn[p]`. `subprocess` was the only argv family
+/// the Python sinks covered, so `os.execvp('rm', ['rm', '-rf', target])` was
+/// allowed while `subprocess.run` with the same list was denied.
+#[derive(Clone, Copy)]
+struct PythonProcessCall {
+    /// Position of the program path: after `spawn*`'s mode.
+    path_index: usize,
+    /// argv is one sequence (`execv`, `spawnv`, `posix_spawn`) rather than
+    /// the remaining positional arguments (`execl`, `spawnl`).
+    sequence: bool,
+    /// An `e` variant's last positional argument is the environment.
+    trailing_env: bool,
+}
+
+fn python_process_call(sink: &str) -> Option<PythonProcessCall> {
+    if let Some(rest) = sink.strip_prefix("posix_spawn") {
+        return matches!(rest, "" | "p").then_some(PythonProcessCall {
+            path_index: 0,
+            sequence: true,
+            trailing_env: false,
+        });
+    }
+    let (path_index, rest) = if let Some(rest) = sink.strip_prefix("exec") {
+        (0, rest)
+    } else {
+        (1, sink.strip_prefix("spawn")?)
+    };
+    let sequence = match rest.as_bytes().first()? {
+        b'v' => true,
+        b'l' => false,
+        _ => return None,
+    };
+    let trailing_env = match &rest[1..] {
+        "" | "p" => false,
+        "e" | "pe" => true,
+        _ => return None,
+    };
+    Some(PythonProcessCall {
+        path_index,
+        sequence,
+        trailing_env,
+    })
+}
+
+/// `name=value` (not `==`): a keyword argument, which ends the positionals.
+fn is_python_keyword_argument(argument: &str) -> bool {
+    let name_end = argument
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(argument.len());
+    name_end > 0
+        && !argument.as_bytes()[0].is_ascii_digit()
+        && argument[name_end..]
+            .trim_start()
+            .strip_prefix('=')
+            .is_some_and(|rest| !rest.starts_with('='))
+}
 
 static RUBY_EXEC_SINK_LITERAL: LazyLock<Regex> = LazyLock::new(|| {
     // Aliased/qualified Ruby shell sinks with a string-literal first arg.
@@ -4574,7 +4636,13 @@ fn detect_destructive_in_args_counting(
     // prior evidence, and their argv is read structurally. A template's quoted
     // fragments are not argv words either: `` $`echo 'rm -rf /'` `` only
     // prints its `'rm -rf /'`.
-    let fragments = if js_native_sink(call_text, language).is_some() {
+    //
+    // A Python process call (#731) has no such prior evidence either, and its
+    // fragments include argv[0], which would read as an operand: `rm` in
+    // `os.execvp('rm', ['rm', '-rf', '/tmp/x'])` is not a path to delete.
+    let python_process = language == ScriptLanguage::Python
+        && python_process_call(exec_call_sink_name(call_text)).is_some();
+    let fragments = if js_native_sink(call_text, language).is_some() || python_process {
         Vec::new()
     } else {
         literal_fragment_operands(exec_argv_region(call_text))
@@ -4646,24 +4714,51 @@ fn exec_argv_operands(call_text: &str, language: ScriptLanguage) -> ExecArgv<'_>
     let Some(arguments) = split_exec_operands(region, b",", language) else {
         return unverified_exec_argv(region, language);
     };
-    let sink = call_text
-        .split(['(', ' ', '\t', '\n'])
-        .next()
-        .unwrap_or_default()
-        .rsplit('.')
-        .next()
-        .unwrap_or_default();
+    let sink = exec_call_sink_name(call_text);
     let skip_context = language == ScriptLanguage::Go && sink == "CommandContext";
     let mut argv = ExecArgv {
         values: Vec::new(),
         unverified: false,
     };
+    // #731: a Python process call names its program in its own parameter
+    // (after `spawn*`'s mode) and passes argv separately. argv[0] only names
+    // the program to itself, so the command is the program followed by
+    // argv[1..]; an `e` variant's environment and keyword options are not
+    // arguments.
+    let process = if language == ScriptLanguage::Python {
+        python_process_call(sink).map(|call| {
+            let positional = arguments
+                .iter()
+                .take_while(|argument| {
+                    !is_python_keyword_argument(skip_exec_trivia(argument, language))
+                })
+                .count();
+            let last = if call.sequence {
+                call.path_index + 1
+            } else {
+                positional.saturating_sub(1 + usize::from(call.trailing_env))
+            };
+            (call, positional, last)
+        })
+    } else {
+        None
+    };
 
     for (index, argument) in arguments.into_iter().enumerate() {
-        // These APIs take a command (string or argv) in their first parameter;
-        // later parameters are modes, output references, options, or callbacks.
-        // Preserving *their* positions as command arguments would invent argv.
-        if index > 0
+        let mut skip_argv0 = false;
+        if let Some((call, positional, last)) = process {
+            if index >= positional || index > last {
+                break;
+            }
+            if index < call.path_index || !call.sequence && index == call.path_index + 1 {
+                continue;
+            }
+            skip_argv0 = call.sequence && index == call.path_index + 1;
+        } else if index > 0
+            // These APIs take a command (string or argv) in their first
+            // parameter; later parameters are modes, output references,
+            // options, or callbacks. Preserving *their* positions as command
+            // arguments would invent argv.
             && (language == ScriptLanguage::Python
                 || matches!(
                     language,
@@ -4690,7 +4785,7 @@ fn exec_argv_operands(call_text: &str, language: ScriptLanguage) -> ExecArgv<'_>
             return unverified_exec_argv(region, language);
         };
 
-        let tuple_argv = argv.values.is_empty()
+        let tuple_argv = (argv.values.is_empty() || skip_argv0)
             && matches!(language, ScriptLanguage::Python | ScriptLanguage::Unknown)
             && argument.starts_with('(');
         let list_argv = argument.starts_with('[');
@@ -4706,25 +4801,28 @@ fn exec_argv_operands(call_text: &str, language: ScriptLanguage) -> ExecArgv<'_>
             let Some(elements) = split_exec_operands(inner, b",", language) else {
                 return unverified_exec_argv(region, language);
             };
-            for element in elements {
-                if element.trim().is_empty() {
-                    continue;
-                }
+            for element in elements
+                .into_iter()
+                .filter(|element| !element.trim().is_empty())
+                .skip(usize::from(skip_argv0))
+            {
                 push_exec_operand(&mut argv, element, language);
             }
         } else {
             // Node's second positional argument is an entire argv array.
             // `spawnSync('git', flags)` cannot borrow the scalar proof used
-            // for a Ruby `system('git', flag)` call.
-            if index == 1
-                && exec_literal_operand(argument, language).is_none()
-                && (matches!(
-                    language,
-                    ScriptLanguage::JavaScript | ScriptLanguage::TypeScript
-                ) && matches!(
-                    sink,
-                    "spawn" | "spawnSync" | "execFile" | "execFileSync" | "fork"
-                ) || language == ScriptLanguage::Php && sink == "pcntl_exec")
+            // for a Ruby `system('git', flag)` call, and neither can a Python
+            // process call's argv sequence (#731).
+            if skip_argv0 && exec_literal_operand(argument, language).is_none()
+                || index == 1
+                    && exec_literal_operand(argument, language).is_none()
+                    && (matches!(
+                        language,
+                        ScriptLanguage::JavaScript | ScriptLanguage::TypeScript
+                    ) && matches!(
+                        sink,
+                        "spawn" | "spawnSync" | "execFile" | "execFileSync" | "fork"
+                    ) || language == ScriptLanguage::Php && sink == "pcntl_exec")
             {
                 argv.unverified = true;
             }
@@ -4732,6 +4830,17 @@ fn exec_argv_operands(call_text: &str, language: ScriptLanguage) -> ExecArgv<'_>
         }
     }
     argv
+}
+
+/// The called name without its receiver: `os.execvp(...)` gives `execvp`.
+fn exec_call_sink_name(call_text: &str) -> &str {
+    call_text
+        .split(['(', ' ', '\t', '\n'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
 }
 
 /// Parentheses around a value do not turn an argv list into a scalar. A comma
@@ -11599,6 +11708,74 @@ mod tests {
                     );
                 }
             }
+        }
+
+        /// #731: process replacement and spawn read the same argv as
+        /// `subprocess`: the program, then argv after argv[0]. The family is
+        /// name-anchored in the exec-sink scan, which returns only blocking
+        /// matches; `subprocess` reaches the same scan by name too.
+        #[test]
+        fn python_process_calls_escalate_a_destructive_argv_issue_731() {
+            let findings = |code: &str| {
+                scan_executing_sink_matches(code, ScriptLanguage::Python)
+                    .into_iter()
+                    .map(|m| (m.rule_id, m.severity))
+                    .collect::<Vec<_>>()
+            };
+            let blocks = |code: &str| {
+                findings(code)
+                    .iter()
+                    .any(|(_, severity)| severity.blocks_by_default())
+            };
+            let list = "['rm','-rf','/home/user']";
+            for code in [
+                format!("import os\nos.execvp('rm', {list})"),
+                "import os\nos.execv('/bin/rm', ('rm','-rf','/home/user'))".to_string(),
+                format!("import os\nos.execve('/bin/rm', {list}, {{'A': 'B'}})"),
+                "import os\nos.execl('/bin/rm', 'rm', '-rf', '/home/user')".to_string(),
+                "import os\nos.execlp('rm', 'rm', '-rf', '/home/user')".to_string(),
+                "import os\nos.execle('/bin/rm', 'rm', '-rf', '/home/user', os.environ)"
+                    .to_string(),
+                format!("import os\nos.spawnv(os.P_WAIT, '/bin/rm', {list})"),
+                "import os\nos.spawnlp(os.P_WAIT, 'rm', 'rm', '-rf', '/home/user')".to_string(),
+                format!("import os\nos.posix_spawnp('rm', {list}, os.environ)"),
+                format!("import os\nos.posix_spawn('/bin/rm', {list}, {{}}, setsid=True)"),
+                format!("import os as o\no.execvp('rm', {list})"),
+                format!("from os import execvp\nexecvp('rm', {list})"),
+                // argv[0] is not an argument, so git reads `reset --hard`.
+                "import os\nos.execvp('git', ['git', 'reset', '--hard'])".to_string(),
+                // The program is the path, whatever argv[0] says.
+                "import os\nos.execv('/bin/rm', ['x', '-rf', '/home/user'])".to_string(),
+            ] {
+                assert!(
+                    blocks(&code),
+                    "{code} must block; got {:?}",
+                    findings(&code)
+                );
+            }
+            for code in [
+                "import os\nos.execvp('ls', ['ls', '-la'])",
+                "import os\nos.execv('/bin/echo', ['rm', 'hello'])",
+                // The temp exception subprocess gets: argv[0] is not a target.
+                "import os\nos.spawnv(os.P_WAIT, '/bin/rm', ['rm', '-rf', '/tmp/build'])",
+                "import os\nos.execvp('rm', ['rm', '-rf', '/tmp/build'])",
+            ] {
+                assert!(
+                    !blocks(code),
+                    "{code} must not block; got {:?}",
+                    findings(code)
+                );
+            }
+            // Same verdict as subprocess for the same literal list.
+            assert!(!blocks(
+                "import subprocess\nsubprocess.run(['rm', '-rf', '/tmp/build'])"
+            ));
+            // A visible program with an argv that is not a literal sequence
+            // cannot be verified, as for Node's `spawnSync('git', flags)`; a
+            // program that is itself a runtime value keeps the warn-only
+            // posture of a wholly opaque call.
+            assert!(blocks("import os\nos.execvp('git', flags)"));
+            assert!(!blocks("import os\nos.execvp(argv[0], argv)"));
         }
 
         /// #458: every Python exec sink escalates a destructive payload.

@@ -298,6 +298,7 @@ Commands containing these keywords are checked against this pack:
 - `rm`
 - `touch`
 - `allow_once.jsonl`
+- `allow_once_consumed.jsonl`
 - `pending_exceptions.jsonl`
 - `uninstall.ps1`
 - `settings.json`

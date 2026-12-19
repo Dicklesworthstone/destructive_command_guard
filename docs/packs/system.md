@@ -143,6 +143,7 @@ These patterns match potentially destructive commands:
 | `diskutil-erase` | diskutil erase operations DESTROY all data on the target disk or volume. | critical |
 | `diskutil-partition` | diskutil partitioning operations rewrite the partition map and erase data. | critical |
 | `diskutil-apfs-delete` | diskutil apfs delete/erase operations permanently remove APFS containers, volumes, or snapshots. | critical |
+| `diskutil-unmount-force` | diskutil unmount force / unmountDisk force forcibly unmounts volumes, which may cause data loss if files are open. | high |
 | `blkdiscard` | blkdiscard discards (TRIMs) every block on the device, destroying all data instantly with no undo. | critical |
 | `cryptsetup-erase` | cryptsetup erase/luksErase/luksFormat destroys the LUKS key material; the encrypted volume becomes permanently unreadable. | critical |
 | `hdparm-security-erase` | hdparm --security-erase issues an ATA secure erase of the WHOLE drive at the firmware level. Unrecoverable. | critical |

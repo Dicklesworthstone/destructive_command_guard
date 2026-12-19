@@ -10,7 +10,7 @@
 //! - dmsetup device-mapper operations
 //! - nbd-client network block device
 //! - LVM destructive commands (pvremove, vgremove, lvremove, etc.)
-//! - macOS diskutil erase/partition/APFS-delete operations
+//! - macOS diskutil erase/partition/APFS-delete operations and forced unmounts
 
 use crate::destructive_pattern;
 use crate::packs::regex_engine::LazyCompiledRegex;
@@ -706,6 +706,22 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              diskutil apfs list",
             executables = ["diskutil"]
         ),
+        // Forced unmount (#730), the macOS counterpart of `umount -f`. The
+        // syntax is `diskutil unmount|unmountDisk [force] <device>`, with
+        // `umount`/`umountDisk` as aliases, so `force` is the next word.
+        destructive_pattern!(
+            "diskutil-unmount-force",
+            r"(?i)\bdiskutil[ \t]+(?:unmount|umount|unmountDisk|umountDisk)[ \t]+force\b",
+            "diskutil unmount force / unmountDisk force forcibly unmounts volumes, which may cause data loss if files are open.",
+            High,
+            "A forced unmount detaches the volume even when processes still hold \
+             files open on it; their unwritten data can be lost and they see I/O \
+             errors.\n\n\
+             Unmount without force first, and find what holds the volume:\n  \
+             diskutil unmountDisk <disk>\n  \
+             lsof +f -- /Volumes/<name>",
+            executables = ["diskutil"]
+        ),
         // ----- Whole-device wipe / secure-erase tools -----
         //
         // These sit in the same class as `mkfs`/`dd of=/dev/...`/`wipefs`:
@@ -899,6 +915,33 @@ mod tests {
             .check("diskutil list && diskutil eraseDisk APFS X /dev/disk999")
             .expect("chained eraseDisk must still block");
         assert_eq!(chained.name, Some("diskutil-erase"));
+    }
+
+    /// Issue #730: a forced diskutil unmount is reviewed like `umount -f`;
+    /// the same unmount without `force` stays allowed.
+    #[test]
+    fn diskutil_forced_unmount_is_blocked_issue_730() {
+        let pack = create_pack();
+        for command in [
+            "diskutil unmountDisk force /dev/disk9",
+            "diskutil unmount force /Volumes/Backup",
+            "diskutil umountDisk force disk9",
+            "diskutil umount force disk9s1",
+            "diskutil UnmountDisk Force /dev/disk9",
+            "sudo diskutil unmountDisk force /dev/disk9",
+            "diskutil list && diskutil unmountDisk force /dev/disk9",
+        ] {
+            assert_blocks_with_pattern(&pack, command, "diskutil-unmount-force");
+        }
+        for command in [
+            "diskutil unmountDisk /dev/disk9",
+            "diskutil unmount /Volumes/Backup",
+            "diskutil unmountDisk /Volumes/force",
+            "diskutil mount force-disk",
+            "diskutil eject /dev/disk9",
+        ] {
+            assert_allows(&pack, command);
+        }
     }
 
     #[test]
