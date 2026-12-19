@@ -72,6 +72,14 @@ fn python_process_calls_get_the_subprocess_verdict_issue_731() {
     }
     let heredoc = "python3 - <<'PY'\nimport os\nos.execvp('git', ['git', 'reset', '--hard'])\nPY";
     assert!(verdict(heredoc).0, "{heredoc}: {:?}", verdict(heredoc).1);
+    // An environment is not covered by the argv proof: bash runs the command
+    // substitution in BASH_ENV, so its literal is still judged on its own.
+    let env_payload = "python3 - <<'PY'\nimport os\nos.execve('/bin/bash', ['bash', '-c', 'true'], {'BASH_ENV': '$(rm -rf ~)'})\nPY";
+    assert!(
+        verdict(env_payload).0,
+        "{env_payload}: {:?}",
+        verdict(env_payload).1
+    );
     for call in [
         "os.execvp('ls', ['ls', '-la'])",
         "os.execv('/bin/echo', ['echo', 'hello'])",

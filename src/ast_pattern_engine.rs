@@ -733,9 +733,19 @@ pub(crate) fn literal_exec_sink_starts(
             return None;
         }
         calls += 1;
-        let Some((call_start, _)) = exec_sink_call(&caps) else {
+        let Some((call_start, sink)) = exec_sink_call(&caps) else {
             continue;
         };
+        // An `e` variant's environment and posix_spawn's are values the argv
+        // proof does not cover (`{'BASH_ENV': '$(...)'}` runs in bash), so
+        // such a call does not own its literals; they are judged as before
+        // these calls were sinks (#731).
+        if language == ScriptLanguage::Python
+            && python_process_call(sink)
+                .is_some_and(|call| call.trailing_env || sink.starts_with("posix_spawn"))
+        {
+            continue;
+        }
         let region = exec_sink_arg_region(code, call_start);
         let argv = exec_argv_operands(region, language);
         if !argv.unverified
@@ -4744,14 +4754,25 @@ fn exec_argv_operands(call_text: &str, language: ScriptLanguage) -> ExecArgv<'_>
         None
     };
 
+    // argv[0] of a process call, kept for a multi-call binary below.
+    let mut argv0 = None;
     for (index, argument) in arguments.into_iter().enumerate() {
         let mut skip_argv0 = false;
         if let Some((call, positional, last)) = process {
             if index >= positional || index > last {
                 break;
             }
-            if index < call.path_index || !call.sequence && index == call.path_index + 1 {
+            if index < call.path_index {
                 continue;
+            }
+            if !call.sequence && index == call.path_index + 1 {
+                // A spread in argv[0]'s place supplies any number of words,
+                // so it is read (and leaves the argv unverified), never skipped.
+                let word = skip_exec_trivia(argument, language).trim_end();
+                if !word.starts_with('*') {
+                    argv0 = Some(word);
+                    continue;
+                }
             }
             skip_argv0 = call.sequence && index == call.path_index + 1;
         } else if index > 0
@@ -4801,11 +4822,23 @@ fn exec_argv_operands(call_text: &str, language: ScriptLanguage) -> ExecArgv<'_>
             let Some(elements) = split_exec_operands(inner, b",", language) else {
                 return unverified_exec_argv(region, language);
             };
-            for element in elements
+            let elements: Vec<&str> = elements
                 .into_iter()
                 .filter(|element| !element.trim().is_empty())
-                .skip(usize::from(skip_argv0))
-            {
+                .collect();
+            // As above: a leading spread is not argv[0] and stays in the argv.
+            let skip = skip_argv0
+                && elements.first().is_some_and(|first| {
+                    !skip_exec_trivia(first, language)
+                        .trim_end()
+                        .starts_with('*')
+                });
+            if skip {
+                argv0 = elements
+                    .first()
+                    .map(|first| skip_exec_trivia(first, language).trim_end());
+            }
+            for element in elements.into_iter().skip(usize::from(skip)) {
                 push_exec_operand(&mut argv, element, language);
             }
         } else {
@@ -4829,7 +4862,25 @@ fn exec_argv_operands(call_text: &str, language: ScriptLanguage) -> ExecArgv<'_>
             push_exec_operand(&mut argv, argument, language);
         }
     }
+    // A multi-call binary runs the applet argv[0] names, so there argv[0],
+    // not the path, is the program: `os.execv('/bin/busybox', ['rm', ...])`.
+    if let Some(argv0) = argv0
+        && argv
+            .values
+            .first()
+            .is_some_and(|program| is_multicall_binary(program))
+    {
+        argv.values[0] = concatenated_operand(argv0, language, 0);
+    }
     argv
+}
+
+/// busybox, toybox and the single-binary coreutils dispatch on argv[0].
+fn is_multicall_binary(program: &str) -> bool {
+    matches!(
+        program.rsplit('/').next().unwrap_or(program),
+        "busybox" | "toybox" | "coreutils"
+    )
 }
 
 /// The called name without its receiver: `os.execvp(...)` gives `execvp`.
@@ -11746,6 +11797,11 @@ mod tests {
                 "import os\nos.execvp('git', ['git', 'reset', '--hard'])".to_string(),
                 // The program is the path, whatever argv[0] says.
                 "import os\nos.execv('/bin/rm', ['x', '-rf', '/home/user'])".to_string(),
+                // ...except for a multi-call binary, which runs argv[0].
+                "import os\nos.execv('/bin/busybox', ['rm', '-rf', '/home/user'])".to_string(),
+                // A spread where argv[0] belongs is not skipped as argv[0].
+                "import os\nos.execlp('rm', *['rm', '-rf', '/home/user'])".to_string(),
+                "import os\nos.execvp('rm', [*['rm', '-rf'], '/home/user'])".to_string(),
             ] {
                 assert!(
                     blocks(&code),

@@ -5347,7 +5347,7 @@ fn create_safe_patterns() -> Vec<SafePattern> {
         // -----------------------------------------------------------------
         safe_pattern!(
             "mv-to-trash",
-            r"^(?![^|;&]*[\\$`])mv(?:[ \t]+--?[a-zA-Z][a-zA-Z0-9-]*)*(?:[ \t]+--)?(?:[ \t]+(?:~/|/home/[^/\s{]+/|/Users/[^/\s{]+/|(?:/private)?(?:/var)?/tmp/|\./)?(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[A-Za-z0-9._][^\s;|&{]*)+[ \t]+(?:~/\.local/share/Trash|~/\.Trash)(?:/(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[^\s;|&{]*)?\s*$"
+            r"^(?![^|;&]*[\\$`])mv(?:[ \t]+(?:-(?![a-zA-Z0-9-]*[tS])[a-zA-Z][a-zA-Z0-9-]*|--(?![tT]|su)[a-zA-Z][a-zA-Z0-9-]*))*(?:[ \t]+--)?(?:[ \t]+(?:~/|/home/[^/\s{]+/|/Users/[^/\s{]+/|(?:/private)?(?:/var)?/tmp/|\./)?(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[A-Za-z0-9._][^\s;|&{]*)+[ \t]+(?:~/\.local/share/Trash|~/\.Trash)(?:/(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[^\s;|&{]*)?\s*$"
         ),
         // -----------------------------------------------------------------
         // `mv` into the platform Trash, with quoted paths and a resolved
@@ -5381,7 +5381,7 @@ fn create_safe_patterns() -> Vec<SafePattern> {
         // -----------------------------------------------------------------
         safe_pattern!(
             "mv-to-trash-quoted",
-            r#"^(?![\s\S]*[\\$`])mv(?:[ \t]+--?[a-zA-Z][a-zA-Z0-9-]*)*(?:[ \t]+--)?(?:[ \t]+(?:(?:~/|/home/[^/\s'"$`;|&{]+/|/Users/[^/\s'"$`;|&{]+/|(?:/private)?(?:/var)?/tmp/|\./)?(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[A-Za-z0-9._][^\s;|&'"{]*|"(?:~/|/home/[^/"]+/|/Users/[^/"]+/|(?:/private)?(?:/var)?/tmp/|\./)?(?!\.\.(?:/|")|[^"]*/\.\.(?:/|"))[A-Za-z0-9._][^"$`]*"|'(?:~/|/home/[^/']+/|/Users/[^/']+/|(?:/private)?(?:/var)?/tmp/|\./)?(?!\.\.(?:/|')|[^']*/\.\.(?:/|'))[A-Za-z0-9._][^'$`]*'))+[ \t]+(?:(?:~|/home/[^/\s'"$`;|&{]+|/Users/[^/\s'"$`;|&{]+)(?:/\.local/share/Trash|/\.Trash)(?:/(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[^\s;|&"'{]*)?|"(?:~|/home/[^/\s'"]+|/Users/[^/\s'"]+)(?:/\.local/share/Trash|/\.Trash)(?:/(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[^\s;|&"']*)?"|'(?:~|/home/[^/\s'"]+|/Users/[^/\s'"]+)(?:/\.local/share/Trash|/\.Trash)(?:/(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[^\s;|&"']*)?')[ \t]*$"#
+            r#"^(?![\s\S]*[\\$`])mv(?:[ \t]+(?:-(?![a-zA-Z0-9-]*[tS])[a-zA-Z][a-zA-Z0-9-]*|--(?![tT]|su)[a-zA-Z][a-zA-Z0-9-]*))*(?:[ \t]+--)?(?:[ \t]+(?:(?:~/|/home/[^/\s'"$`;|&{]+/|/Users/[^/\s'"$`;|&{]+/|(?:/private)?(?:/var)?/tmp/|\./)?(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[A-Za-z0-9._][^\s;|&'"{]*|"(?:~/|/home/[^/"]+/|/Users/[^/"]+/|(?:/private)?(?:/var)?/tmp/|\./)?(?!\.\.(?:/|")|[^"]*/\.\.(?:/|"))[A-Za-z0-9._][^"$`]*"|'(?:~/|/home/[^/']+/|/Users/[^/']+/|(?:/private)?(?:/var)?/tmp/|\./)?(?!\.\.(?:/|')|[^']*/\.\.(?:/|'))[A-Za-z0-9._][^'$`]*'))+[ \t]+(?:(?:~|/home/[^/\s'"$`;|&{]+|/Users/[^/\s'"$`;|&{]+)(?:/\.local/share/Trash|/\.Trash)(?:/(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[^\s;|&"'{]*)?|"(?:~|/home/[^/\s'"]+|/Users/[^/\s'"]+)(?:/\.local/share/Trash|/\.Trash)(?:/(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[^\s;|&"']*)?"|'(?:~|/home/[^/\s'"]+|/Users/[^/\s'"]+)(?:/\.local/share/Trash|/\.Trash)(?:/(?!\.\.(?:/|\s|$)|[^\s]*/\.\.(?:/|\s|$))[^\s;|&"']*)?')[ \t]*$"#
         ),
         // -----------------------------------------------------------------
         // Ordinary renames and moves *inside* one home subtree.
@@ -5418,7 +5418,11 @@ fn create_safe_patterns() -> Vec<SafePattern> {
         //   anywhere in the command and inside every path token, so
         //   `$HOME/...` and command substitution still fall through to the
         //   fail-closed rules. Flags may not take a value, which keeps
-        //   `mv -t /etc ...` and `--target-directory=/etc` out.
+        //   `--target-directory=/etc` out, and an option that takes its value
+        //   as the next word is refused outright: a short cluster containing
+        //   `t` or `S`, or a long option abbreviating `--target-directory` or
+        //   `--suffix`. Otherwise that value reads as a source, and
+        //   `mv -t /tmp/x ~/.ssh ~/.Trash/` moved `~/.ssh` out of home.
         // - Brace expansion is expansion too: an unquoted `{` withholds the
         //   rescue. Bash expands the token before mv sees it, past both checks
         //   above: `~/{..,a}/{..,b}/etc` becomes `~/../../etc`, and
@@ -5442,7 +5446,7 @@ fn create_safe_patterns() -> Vec<SafePattern> {
         // -----------------------------------------------------------------
         safe_pattern!(
             "mv-within-home",
-            r#"^(?![\s\S]*[\\$`])mv(?:[ \t]+--?[a-zA-Z][a-zA-Z0-9-]*)*(?:[ \t]+--)?(?:[ \t]+(?:(?:~|/home/[^/\s'"$`;|&{]+|/Users/[^/\s'"$`;|&{]+)/(?!\.)[^/\s'"$`;|&{]+(?:/(?!\.\.(?:/|\s|$))[^/\s'"$`;|&{]+)+/?|"(?:~|/home/[^/"]+|/Users/[^/"]+)/(?!\.)[^/"$`]+(?:/(?!\.\.(?:/|"))[^/"$`]+)+/?"|'(?:~|/home/[^/']+|/Users/[^/']+)/(?!\.)[^/'$`]+(?:/(?!\.\.(?:/|'))[^/'$`]+)+/?'))+[ \t]+(?:(?:~|/home/[^/\s'"$`;|&{]+|/Users/[^/\s'"$`;|&{]+)/(?!\.)[^/\s'"$`;|&{]+(?:/(?!\.\.(?:/|\s|$))[^/\s'"$`;|&{]+)*/?|"(?:~|/home/[^/"]+|/Users/[^/"]+)/(?!\.)[^/"$`]+(?:/(?!\.\.(?:/|"))[^/"$`]+)*/?"|'(?:~|/home/[^/']+|/Users/[^/']+)/(?!\.)[^/'$`]+(?:/(?!\.\.(?:/|'))[^/'$`]+)*/?')[ \t]*$"#
+            r#"^(?![\s\S]*[\\$`])mv(?:[ \t]+(?:-(?![a-zA-Z0-9-]*[tS])[a-zA-Z][a-zA-Z0-9-]*|--(?![tT]|su)[a-zA-Z][a-zA-Z0-9-]*))*(?:[ \t]+--)?(?:[ \t]+(?:(?:~|/home/[^/\s'"$`;|&{]+|/Users/[^/\s'"$`;|&{]+)/(?!\.)[^/\s'"$`;|&{]+(?:/(?!\.\.(?:/|\s|$))[^/\s'"$`;|&{]+)+/?|"(?:~|/home/[^/"]+|/Users/[^/"]+)/(?!\.)[^/"$`]+(?:/(?!\.\.(?:/|"))[^/"$`]+)+/?"|'(?:~|/home/[^/']+|/Users/[^/']+)/(?!\.)[^/'$`]+(?:/(?!\.\.(?:/|'))[^/'$`]+)+/?'))+[ \t]+(?:(?:~|/home/[^/\s'"$`;|&{]+|/Users/[^/\s'"$`;|&{]+)/(?!\.)[^/\s'"$`;|&{]+(?:/(?!\.\.(?:/|\s|$))[^/\s'"$`;|&{]+)*/?|"(?:~|/home/[^/"]+|/Users/[^/"]+)/(?!\.)[^/"$`]+(?:/(?!\.\.(?:/|"))[^/"$`]+)*/?"|'(?:~|/home/[^/']+|/Users/[^/']+)/(?!\.)[^/'$`]+(?:/(?!\.\.(?:/|'))[^/'$`]+)*/?')[ \t]*$"#
         ),
         // -----------------------------------------------------------------
         // The same ordinary rename, written with a relative source.
@@ -5487,7 +5491,7 @@ fn create_safe_patterns() -> Vec<SafePattern> {
         // -----------------------------------------------------------------
         safe_pattern!(
             "mv-relative-into-home",
-            r#"^(?![\s\S]*[\\$`])mv(?:[ \t]+--?[a-zA-Z][a-zA-Z0-9-]*)*(?:[ \t]+--)?(?:[ \t]+(?:(?:\./)?(?![-~.])[^/\s'"$`;|&{]+(?:/(?!\.\.(?:/|\s|$))[^/\s'"$`;|&{]+)*/?|"(?:\./)?(?![-~.])[^/"$`]+(?:/(?!\.\.(?:/|"))[^/"$`]+)*/?"|'(?:\./)?(?![-~.])[^/'$`]+(?:/(?!\.\.(?:/|'))[^/'$`]+)*/?'))+[ \t]+(?:(?:~|/home/[^/\s'"$`;|&{]+|/Users/[^/\s'"$`;|&{]+)/(?!\.)[^/\s'"$`;|&{]+(?:/(?!\.\.(?:/|\s|$))[^/\s'"$`;|&{]+)*/?|"(?:~|/home/[^/"]+|/Users/[^/"]+)/(?!\.)[^/"$`]+(?:/(?!\.\.(?:/|"))[^/"$`]+)*/?"|'(?:~|/home/[^/']+|/Users/[^/']+)/(?!\.)[^/'$`]+(?:/(?!\.\.(?:/|'))[^/'$`]+)*/?')[ \t]*$"#
+            r#"^(?![\s\S]*[\\$`])mv(?:[ \t]+(?:-(?![a-zA-Z0-9-]*[tS])[a-zA-Z][a-zA-Z0-9-]*|--(?![tT]|su)[a-zA-Z][a-zA-Z0-9-]*))*(?:[ \t]+--)?(?:[ \t]+(?:(?:\./)?(?![-~.])[^/\s'"$`;|&{]+(?:/(?!\.\.(?:/|\s|$))[^/\s'"$`;|&{]+)*/?|"(?:\./)?(?![-~.])[^/"$`]+(?:/(?!\.\.(?:/|"))[^/"$`]+)*/?"|'(?:\./)?(?![-~.])[^/'$`]+(?:/(?!\.\.(?:/|'))[^/'$`]+)*/?'))+[ \t]+(?:(?:~|/home/[^/\s'"$`;|&{]+|/Users/[^/\s'"$`;|&{]+)/(?!\.)[^/\s'"$`;|&{]+(?:/(?!\.\.(?:/|\s|$))[^/\s'"$`;|&{]+)*/?|"(?:~|/home/[^/"]+|/Users/[^/"]+)/(?!\.)[^/"$`]+(?:/(?!\.\.(?:/|"))[^/"$`]+)*/?"|'(?:~|/home/[^/']+|/Users/[^/']+)/(?!\.)[^/'$`]+(?:/(?!\.\.(?:/|'))[^/'$`]+)*/?')[ \t]*$"#
         ),
     ];
     // Every possible safe match still runs its complete authored regex. The
@@ -9480,6 +9484,38 @@ mod tests {
             "mv -- \"$f\" ~/.Trash/",
         ] {
             assert!(pack.check(cmd).is_some(), "must stay blocked: {cmd}");
+        }
+    }
+
+    /// An option that takes its value as the next word (`-t DIR`,
+    /// `--target-directory DIR`, `-S SUF`, `--suffix SUF`) must not let that
+    /// value read as a source: `mv -t /tmp/x ~/.ssh ~/.Trash/` moves `~/.ssh`
+    /// into `/tmp/x`, where a temp-exempt delete can follow. Found in review
+    /// of #737, whose `--` added the spelling `mv -t -- ...`.
+    #[test]
+    fn mv_rescues_refuse_options_that_take_a_separate_value() {
+        let pack = create_pack();
+        for cmd in [
+            "mv -t /tmp/x ~/.ssh ~/.Trash/",
+            "mv -vt /tmp/x ~/.ssh ~/.Trash/",
+            "mv --target-directory /tmp/x ~/Documents/a ~/.Trash/",
+            "mv --targ /tmp/x ~/Documents/a ~/.Trash/",
+            "mv -t -- ~/Documents/a ~/Projects",
+            "mv -S .bak ~/Documents/a ~/Documents/b",
+            "mv --suffix .bak ~/Documents/a ~/Documents/b",
+            "mv -t foo bar ~/Projects",
+        ] {
+            assert!(pack.check(cmd).is_some(), "must stay blocked: {cmd}");
+        }
+        // Options that take no value, and `-T`, keep the rescues.
+        for cmd in [
+            "mv -nv ~/Documents/a ~/.Trash/",
+            "mv -T ~/Documents/demo/a ~/Documents/demo/b",
+            "mv --no-target-directory ~/Documents/demo/a ~/Documents/demo/b",
+            "mv --strip-trailing-slashes ~/Documents/a ~/.Trash/",
+            "mv -f -- logs/a ~/.Trash/",
+        ] {
+            assert!(pack.check(cmd).is_none(), "must be allowed: {cmd}");
         }
     }
 
