@@ -27,52 +27,59 @@ pub fn create_pack() -> Pack {
 }
 
 fn create_safe_patterns() -> Vec<SafePattern> {
-    // Two safeguards on each safe subcommand:
-    //   1. `(?:\s+--?\S+(?:\s+\S+)?)*` only accepts flag-value pairs between
+    // Four safeguards on each safe subcommand, as in the Docker pack:
+    //   1. `^\s*podman\b` keeps the match on the top-level Podman command, so
+    //      a nested `podman ps` (`podman rm -f $(podman ps -aq)`) or a value
+    //      ending in `podman` (`--filter label=podman ps`) cannot satisfy
+    //      `podman-ps`.
+    //   2. `(?:\s+--?\S+(?:\s+\S+)?)*` only accepts flag-value pairs between
     //      `podman` and the safe subcommand — so a destructive command like
     //      `podman rm -f ps` (container literally named `ps`) can't match
     //      `podman-ps` via the positional arg.
-    //   2. `(?=\s|$)` on the trailing side so a container name starting
+    //   3. `(?=\s|$)` on the trailing side so a container name starting
     //      with the subcommand keyword (e.g. `ps-container`, `logs-archive`)
     //      can't short-circuit destructive ops either.
+    //   4. The trailing argument matcher excludes shell separators and command
+    //      substitution markers, so a safe prefix inside a compound shell form
+    //      cannot shield a destructive Podman operation.
     vec![
         // podman ps/images/logs are safe (read-only)
         safe_pattern!(
             "podman-ps",
-            r"podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+ps(?=\s|$)"
+            r"^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+ps(?=\s|$)(?:\s+[^;&|`$()]*)*$"
         ),
         safe_pattern!(
             "podman-images",
-            r"podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+images(?=\s|$)"
+            r"^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+images(?=\s|$)(?:\s+[^;&|`$()]*)*$"
         ),
         safe_pattern!(
             "podman-logs",
-            r"podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+logs(?=\s|$)"
+            r"^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+logs(?=\s|$)(?:\s+[^;&|`$()]*)*$"
         ),
         // podman inspect is safe
         safe_pattern!(
             "podman-inspect",
-            r"podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+inspect(?=\s|$)"
+            r"^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+inspect(?=\s|$)(?:\s+[^;&|`$()]*)*$"
         ),
         // podman build is generally safe
         safe_pattern!(
             "podman-build",
-            r"podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+build(?=\s|$)"
+            r"^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+build(?=\s|$)(?:\s+[^;&|`$()]*)*$"
         ),
         // podman pull is safe
         safe_pattern!(
             "podman-pull",
-            r"podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+pull(?=\s|$)"
+            r"^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+pull(?=\s|$)(?:\s+[^;&|`$()]*)*$"
         ),
         // podman run is allowed
         safe_pattern!(
             "podman-run",
-            r"podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+run(?=\s|$)"
+            r"^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+run(?=\s|$)(?:\s+[^;&|`$()]*)*$"
         ),
         // podman exec is generally safe
         safe_pattern!(
             "podman-exec",
-            r"podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+exec(?=\s|$)"
+            r"^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+exec(?=\s|$)(?:\s+[^;&|`$()]*)*$"
         ),
     ]
 }
@@ -356,6 +363,24 @@ mod tests {
         assert_safe_pattern_matches(&pack, "podman pull nginx:latest");
         assert_safe_pattern_matches(&pack, "podman run --rm hello-world");
         assert_safe_pattern_matches(&pack, "podman exec -it container bash");
+    }
+
+    /// A safe subcommand elsewhere in the command no longer shields a
+    /// destructive one: it has to be the top-level Podman command.
+    #[test]
+    fn a_nested_or_trailing_safe_subcommand_does_not_shield_a_destructive_one() {
+        let pack = create_pack();
+        assert_blocks_with_pattern(
+            &pack,
+            "podman system prune -af --filter label=podman ps",
+            "system-prune",
+        );
+        assert_blocks_with_pattern(&pack, "podman rm -f $(podman ps -aq)", "rm-force");
+        assert_blocks_with_pattern(
+            &pack,
+            "podman volume rm data --filter x=podman images",
+            "volume-rm",
+        );
     }
 
     #[test]

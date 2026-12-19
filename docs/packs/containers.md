@@ -160,14 +160,14 @@ These patterns match safe commands that are always allowed:
 
 | Pattern Name | Pattern |
 |--------------|----------|
-| `podman-ps` | `podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+ps(?=\s\|$)` |
-| `podman-images` | `podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+images(?=\s\|$)` |
-| `podman-logs` | `podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+logs(?=\s\|$)` |
-| `podman-inspect` | `podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+inspect(?=\s\|$)` |
-| `podman-build` | `podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+build(?=\s\|$)` |
-| `podman-pull` | `podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+pull(?=\s\|$)` |
-| `podman-run` | `podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+run(?=\s\|$)` |
-| `podman-exec` | `podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+exec(?=\s\|$)` |
+| `podman-ps` | `^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+ps(?=\s\|$)(?:\s+[^;&\|`$()]*)*$` |
+| `podman-images` | `^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+images(?=\s\|$)(?:\s+[^;&\|`$()]*)*$` |
+| `podman-logs` | `^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+logs(?=\s\|$)(?:\s+[^;&\|`$()]*)*$` |
+| `podman-inspect` | `^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+inspect(?=\s\|$)(?:\s+[^;&\|`$()]*)*$` |
+| `podman-build` | `^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+build(?=\s\|$)(?:\s+[^;&\|`$()]*)*$` |
+| `podman-pull` | `^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+pull(?=\s\|$)(?:\s+[^;&\|`$()]*)*$` |
+| `podman-run` | `^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+run(?=\s\|$)(?:\s+[^;&\|`$()]*)*$` |
+| `podman-exec` | `^\s*podman\b(?:\s+--?\S+(?:\s+\S+)?)*\s+exec(?=\s\|$)(?:\s+[^;&\|`$()]*)*$` |
 
 ### Destructive Patterns (Blocked)
 
