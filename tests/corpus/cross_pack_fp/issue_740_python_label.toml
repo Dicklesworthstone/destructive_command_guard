@@ -1,0 +1,26 @@
+# #740: a label that contains a deletion name does not start the deletion scan
+#
+# The Python deletion-binding scan started when the code held "remove"
+# anywhere, so the label "removed" started it. The scan then gave up on the
+# helper called inside a loop, and the command was reported as incomplete.
+
+[[case]]
+description = "the issue's command: a helper called in a loop, then a labelled print"
+command = "python3 -c 'def names(files):\n    vals = {}\n    for f in files:\n        vals[f] = len(f)\n    return vals\nfor old in [[\"a\"]]:\n    b = names(old)\n    print(\"removed\", [k for k in b])'"
+expected = "allow"
+issue = 740
+dialects = ["posix"]
+
+[[case]]
+description = "the same program as a quoted heredoc body"
+command = "python3 - <<'PY'\ndef names(files):\n    vals = {}\n    for f in files:\n        vals[f] = len(f)\n    return vals\nfor old in [[\"a\"]]:\n    b = names(old)\n    print(\"removed\", [k for k in b])\nPY"
+expected = "allow"
+issue = 740
+dialects = ["posix"]
+
+[[case]]
+description = "control: the same program with a real deletion call"
+command = "python3 -c 'import os\ndef names(files):\n    vals = {}\n    for f in files:\n        vals[f] = len(f)\n    return vals\nfor old in [[\"a\"]]:\n    b = names(old)\n    os.remove(\"/etc/hosts\")'"
+expected = "deny"
+issue = 740
+dialects = ["posix"]

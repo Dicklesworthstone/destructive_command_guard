@@ -1991,11 +1991,7 @@ fn find_matches_ast(
     // Resolve single-file deletion targets on this same parsed tree. Keep
     // explicitly configured corpora authoritative: only registered rule IDs
     // participate, and the analysis shares the worker's remaining deadline.
-    if language == ScriptLanguage::Python
-        && ["unlink", "remove", "rmdir", "getattr"]
-            .iter()
-            .any(|name| code.contains(name))
-    {
+    if language == ScriptLanguage::Python && names_python_deletion(code) {
         let rules: Vec<_> = patterns
             .patterns
             .iter()
@@ -2027,6 +2023,24 @@ fn find_matches_ast(
 
     check_ast_timeout(start_time, timeout, budget_ms, cancel)?;
     Ok(matches)
+}
+
+/// Whether `code` holds one of the names that the single-file deletion scan
+/// resolves, as a whole word anywhere, strings included. A call, an import, an
+/// alias or a `getattr` string all need the exact name, so a longer word that
+/// only contains it, like the label in `print("removed", …)`, is no reason to
+/// run the scan and report its limits (#740). A non-ASCII neighbor counts as a
+/// boundary, which keeps the scan.
+fn names_python_deletion(code: &str) -> bool {
+    let word =
+        |byte: Option<&u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+    let bytes = code.as_bytes();
+    ["unlink", "remove", "rmdir", "getattr"].iter().any(|name| {
+        code.match_indices(name).any(|(start, _)| {
+            !word(start.checked_sub(1).and_then(|before| bytes.get(before)))
+                && !word(bytes.get(start + name.len()))
+        })
+    })
 }
 
 // This is binding provenance for one destructive API, not evaluation of Python
@@ -7660,6 +7674,34 @@ mod tests {
             matches.iter().any(|m| m.severity.blocks_by_default()),
             "{matches:?}"
         );
+    }
+
+    /// #740: only a whole deletion name starts the deletion-binding scan.
+    #[test]
+    fn deletion_scan_needs_a_whole_name_issue_740() {
+        for code in [
+            "import os\nos.remove(p)",
+            "from os import remove as r\nr(p)",
+            "from os import (unlink)",
+            "getattr(os, name)(p)",
+            "vars(os)['rmdir'](p)",
+            "exec('import os\\nos.remove(p)')",
+            "Path(p).unlink()",
+            "print('remove', x)",
+            "é.remove",
+        ] {
+            assert!(names_python_deletion(code), "{code:?}");
+        }
+        for code in [
+            "print('removed', [k for k in b])",
+            "print('removes unlinked rmdirs')",
+            "unlink_all = 1",
+            "to_remove = []",
+            "def removeprefix2(x): return x",
+            "",
+        ] {
+            assert!(!names_python_deletion(code), "{code:?}");
+        }
     }
 
     #[test]
