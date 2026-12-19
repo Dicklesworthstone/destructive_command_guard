@@ -41845,6 +41845,35 @@ fn command_match_is_literal_safe_inline_script(
     })
 }
 
+/// The bytes of the command a parser-only match was decided on, as a span of
+/// the original command, when that command was cut out of a larger line: a
+/// segment, or the command a POSIX structural head leads to (`f() { … }`,
+/// `( … )`, `then …`), whether the head is still on `slice` or was peeled
+/// before. Requires a byte-for-byte map onto the original. A command that is
+/// the whole line keeps no span, as before.
+fn semantic_command_span(
+    slice: &str,
+    dialect: ShellDialect,
+    normalized_offset: Option<usize>,
+    slice_offset: usize,
+    original_len: usize,
+) -> Option<MatchSpan> {
+    if normalized_offset != Some(0) {
+        return None;
+    }
+    let (body, offset) =
+        crate::packs::core::git::command_after_posix_control_prefixes(slice, dialect);
+    let leading = offset + (body.len() - body.trim_start().len());
+    let body = body.trim();
+    let start = slice_offset + leading;
+    let end = start + body.len();
+    (!body.is_empty()
+        && leading + body.len() <= slice.len()
+        && end <= original_len
+        && (start > 0 || end < original_len))
+        .then_some(MatchSpan { start, end })
+}
+
 fn find_actionable_command_pattern_span(
     pack_id: &str,
     pattern_name: Option<&str>,
@@ -43185,26 +43214,46 @@ fn evaluate_pack_destructive_patterns(
         // deliberately carry no source span. A broad regex span can point at
         // option data such as an earlier `--format -d`, which is worse than no
         // span and would mislead explain/audit output.
-        let matched_span =
-            if semantic_branch_match || semantic_unlink_match || transformed_without_source_map {
-                None
-            } else {
-                find_actionable_command_pattern_span(
-                    pack_id,
-                    pattern.name,
-                    &pattern.regex,
-                    pattern_command,
-                    normalized_offset
-                        .map(|offset| (original_command, offset.saturating_add(slice_offset))),
-                    shell_dialect,
-                    deadline,
-                    |_| true,
-                )
-                .map(|span| MatchSpan {
-                    start: span.start + slice_offset,
-                    end: span.end + slice_offset,
+        //
+        // One exception: a branch decision made on a command cut out of a
+        // larger line (a segment, or the command a structural head such as
+        // `f() {` leads to) reports that command's own bytes. They are an
+        // exact source map, not a broad regex span, and confidence scoring
+        // needs a location to see that a function body runs only if called
+        // (#498).
+        let matched_span = if semantic_branch_match {
+            // POSIX source only: a decoded view (PowerShell or Cmd escapes,
+            // a resolved `g${PART}t`) has no raw byte span to report.
+            (shell_dialect == ShellDialect::Posix && !transformed_without_source_map)
+                .then(|| {
+                    semantic_command_span(
+                        git_semantic_command,
+                        shell_dialect,
+                        normalized_offset,
+                        slice_offset,
+                        original_len,
+                    )
                 })
-            };
+                .flatten()
+        } else if semantic_unlink_match || transformed_without_source_map {
+            None
+        } else {
+            find_actionable_command_pattern_span(
+                pack_id,
+                pattern.name,
+                &pattern.regex,
+                pattern_command,
+                normalized_offset
+                    .map(|offset| (original_command, offset.saturating_add(slice_offset))),
+                shell_dialect,
+                deadline,
+                |_| true,
+            )
+            .map(|span| MatchSpan {
+                start: span.start + slice_offset,
+                end: span.end + slice_offset,
+            })
+        };
 
         if deadline_exceeded(deadline) {
             return Some(EvaluationResult::indeterminate_due_to_budget());

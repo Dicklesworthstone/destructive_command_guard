@@ -60,6 +60,9 @@ pub enum ConfidenceSignal {
     CommandPosition,
     /// Match is clearly in argument position (lower confidence).
     ArgumentPosition,
+    /// Match is inside a shell function's body, which runs only if the
+    /// function is called (lower confidence).
+    FunctionBody,
 }
 
 impl ConfidenceSignal {
@@ -79,6 +82,7 @@ impl ConfidenceSignal {
             Self::ArgumentSpan => 0.3,
             Self::SanitizedRegion => 0.2,
             Self::ArgumentPosition => 0.6,
+            Self::FunctionBody => 0.5,
             // Moderate confidence (ambiguous)
             Self::HeredocBodySpan => 0.7, // Needs deeper analysis
             Self::UnknownSpan => 0.8,     // Conservative
@@ -100,6 +104,7 @@ impl ConfidenceSignal {
             Self::ExecutionOperatorsNearby => "execution operators (|, ;, &&) found nearby",
             Self::CommandPosition => "match is at command position",
             Self::ArgumentPosition => "match is in argument position",
+            Self::FunctionBody => "match is in a function body, which runs only if called",
         }
     }
 }
@@ -232,7 +237,39 @@ pub fn compute_match_confidence(ctx: &ConfidenceContext<'_>) -> ConfidenceScore 
         score.add_signal(ConfidenceSignal::ArgumentPosition);
     }
 
+    // Signal 5: a function body runs only if the function is called. The
+    // span classifier now reads the body's first word as the command it is,
+    // so this doubt has to be stated, not inherited from a misreading (#498).
+    if match_is_in_function_body(ctx.command, ctx.match_start, ctx.match_end) {
+        score.add_signal(ConfidenceSignal::FunctionBody);
+    }
+
     score
+}
+
+/// Whether the match lies inside the body of a shell function definition
+/// (`f() { … }`, `f() ( … )`, `function f { … }`). An unparsable command
+/// gives no such evidence.
+fn match_is_in_function_body(command: &str, match_start: usize, match_end: usize) -> bool {
+    if (!command.contains("()") && !command.contains("function"))
+        || command.len() > crate::heredoc::MAX_SUBSTITUTION_SOURCE_BYTES
+    {
+        return false;
+    }
+    let Ok(ast) = crate::heredoc::try_parse_shell_ast(command) else {
+        return false;
+    };
+    let root = ast.root();
+    if root.get_inner_node().has_error() {
+        return false;
+    }
+    root.dfs().any(|node| {
+        node.kind().as_ref() == "function_definition"
+            && node.field("body").is_some_and(|body| {
+                let range = body.range();
+                range.start < match_start && match_end < range.end
+            })
+    })
 }
 
 /// Classify the span type at a given byte range.
@@ -431,6 +468,32 @@ mod tests {
             match_end: start + needle.len(),
         })
         .value
+    }
+
+    /// #498: a function body runs only if the function is called, so a match
+    /// there is in doubt; the same command outside the body is not. The span
+    /// classifier now reads the body's first word as a command, so the doubt
+    /// comes from its own signal.
+    #[test]
+    fn a_match_in_a_function_body_is_in_doubt_and_the_same_command_outside_is_not() {
+        for (command, needle) in [
+            ("f() { rm -rf ./build; }", "-rf"),
+            ("f() ( rm -rf ./build )", "-rf"),
+            ("function f { rm -rf ./build; }", "-rf"),
+            ("f() { git branch -D main; }", "git branch -D main"),
+        ] {
+            let score = score_at(command, needle);
+            assert!(score < 0.7, "{command:?}: {score}");
+        }
+        for (command, needle) in [
+            ("rm -rf ./build", "-rf"),
+            ("f() { :; }; rm -rf ./build", "-rf"),
+            ("echo 'f() {'; rm -rf ./build", "-rf"),
+            ("git branch -D main", "git branch -D main"),
+        ] {
+            let score = score_at(command, needle);
+            assert!(score >= 0.7, "{command:?}: {score}");
+        }
     }
 
     /// Production spans start at the flags, not the command word: the `rm`
