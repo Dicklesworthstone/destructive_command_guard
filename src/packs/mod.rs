@@ -4411,6 +4411,31 @@ fn collect_command_segments<'a>(
             i += 2;
             continue;
         }
+        // `$'…'` is one word of quoted data: a `\'` inside does not end it,
+        // and nothing in it separates commands (`$'a\';b'`).
+        if !in_single
+            && !in_double
+            && b == b'$'
+            && i + 1 < end
+            && bytes[i + 1] == b'\''
+            && let Some(close) = find_ansi_c_quote_end(cmd, i + 2, end)
+        {
+            i = close + 1;
+            continue;
+        }
+        // `${…}` is one word too: a separator in its operand (`${u#;}`) is
+        // data. A substitution inside it still yields its own segments.
+        if !in_single
+            && !in_double
+            && b == b'$'
+            && i + 1 < end
+            && bytes[i + 1] == b'{'
+            && let Some(close) = find_matching_parameter_expansion(cmd, i + 2, end)
+        {
+            collect_command_segments(cmd, i + 2, close, recursion_depth + 1, false, segments);
+            i = close + 1;
+            continue;
+        }
         if b == b'\'' && !in_double {
             in_single = !in_single;
             i += 1;
@@ -4559,9 +4584,10 @@ pub(crate) fn quoted_shell_separator_offsets(cmd: &str) -> Vec<usize> {
     let bytes = cmd.as_bytes();
     let mut offsets = Vec::new();
     if bytes.iter().any(|byte| matches!(byte, b';' | b'|' | b'&'))
-        && bytes
+        && (bytes
             .iter()
             .any(|byte| matches!(byte, b'\'' | b'"' | b'\\'))
+            || cmd.contains("${"))
     {
         collect_quoted_shell_separator_offsets(cmd, 0, cmd.len(), 0, &mut offsets);
         // The scan visits bodies in place, so this is already ordered; callers
@@ -4617,6 +4643,36 @@ fn collect_quoted_shell_separator_offsets(
                 offsets.push(i + 1);
             }
             i += 2;
+            continue;
+        }
+        // The segmenter reads `$'…'` and `${…}` as single words; their
+        // separators are data (a substitution inside `${…}` keeps its own).
+        if !in_single
+            && !in_double
+            && b == b'$'
+            && i + 1 < end
+            && bytes[i + 1] == b'\''
+            && let Some(close) = find_ansi_c_quote_end(cmd, i + 2, end)
+        {
+            offsets.extend((i + 2..close).filter(|&at| matches!(bytes[at], b';' | b'|' | b'&')));
+            i = close + 1;
+            continue;
+        }
+        if !in_single
+            && !in_double
+            && b == b'$'
+            && i + 1 < end
+            && bytes[i + 1] == b'{'
+            && let Some(close) = find_matching_parameter_expansion(cmd, i + 2, end)
+        {
+            collect_parameter_expansion_separator_offsets(
+                cmd,
+                i + 2,
+                close,
+                recursion_depth + 1,
+                offsets,
+            );
+            i = close + 1;
             continue;
         }
         if b == b'\'' && !in_double {
@@ -4852,6 +4908,138 @@ fn find_matching_arithmetic_expansion(cmd: &str, start: usize, end: usize) -> Op
         i += 1;
     }
 
+    None
+}
+
+/// Separator offsets inside a `${…}` body (`start..end`). The body is one
+/// word, so every `;`, `|` and `&` in it is data, quoted or not, except in a
+/// command or arithmetic substitution or backticks inside it, which keep their
+/// own quoting context exactly as [`collect_command_segments`] reads them.
+fn collect_parameter_expansion_separator_offsets(
+    cmd: &str,
+    start: usize,
+    end: usize,
+    recursion_depth: usize,
+    offsets: &mut Vec<usize>,
+) {
+    if recursion_depth > MAX_SEGMENT_RECURSION {
+        return;
+    }
+    let bytes = cmd.as_bytes();
+    let mut i = start;
+    while i < end {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < end {
+            if matches!(bytes[i + 1], b';' | b'|' | b'&') {
+                offsets.push(i + 1);
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'$'
+            && i + 2 < end
+            && bytes[i + 1] == b'('
+            && bytes[i + 2] == b'('
+            && let Some(close) = find_matching_arithmetic_expansion(cmd, i + 3, end)
+        {
+            collect_quoted_shell_separator_offsets(cmd, i + 3, close, recursion_depth + 1, offsets);
+            i = close + 2;
+            continue;
+        }
+        if b == b'$' && i + 1 < end && bytes[i + 1] == b'(' {
+            let body = i + 2;
+            let close = find_matching_command_substitution(cmd, body, end);
+            collect_quoted_shell_separator_offsets(
+                cmd,
+                body,
+                close.unwrap_or(end),
+                recursion_depth + 1,
+                offsets,
+            );
+            i = close.map_or(end, |close| close + 1);
+            continue;
+        }
+        if b == b'`'
+            && let Some(close) = find_matching_backtick(cmd, i + 1, end)
+        {
+            collect_quoted_shell_separator_offsets(cmd, i + 1, close, recursion_depth + 1, offsets);
+            i = close + 1;
+            continue;
+        }
+        if b == b'$'
+            && i + 1 < end
+            && bytes[i + 1] == b'{'
+            && let Some(close) = find_matching_parameter_expansion(cmd, i + 2, end)
+        {
+            collect_parameter_expansion_separator_offsets(
+                cmd,
+                i + 2,
+                close,
+                recursion_depth + 1,
+                offsets,
+            );
+            i = close + 1;
+            continue;
+        }
+        if matches!(b, b';' | b'|' | b'&') {
+            offsets.push(i);
+        }
+        i += 1;
+    }
+}
+
+/// The closing quote of an ANSI-C quoted word (`$'…'`) whose body starts at
+/// `start`. A backslash escapes the next byte, so `\'` does not close it.
+fn find_ansi_c_quote_end(cmd: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = cmd.as_bytes();
+    let mut i = start;
+    while i < end {
+        match bytes[i] {
+            b'\\' if i + 1 < end => i += 2,
+            b'\'' => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// The closing `}` of a parameter expansion whose body starts at `start`.
+/// Escapes, quotes, nested `${…}`, command substitutions and backticks are
+/// skipped whole. `None` when it does not close: the caller then reads the
+/// bytes as before.
+fn find_matching_parameter_expansion(cmd: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = cmd.as_bytes();
+    let mut i = start;
+    while i < end {
+        match bytes[i] {
+            b'\\' if i + 1 < end => i += 2,
+            b'\'' => {
+                let close = (i + 1..end).find(|&at| bytes[at] == b'\'')?;
+                i = close + 1;
+            }
+            b'"' => {
+                let mut at = i + 1;
+                loop {
+                    match bytes.get(at) {
+                        _ if at >= end => return None,
+                        Some(b'\\') => at += 2,
+                        Some(b'"') => break,
+                        _ => at += 1,
+                    }
+                }
+                i = at + 1;
+            }
+            b'`' => i = find_matching_backtick(cmd, i + 1, end)? + 1,
+            b'$' if i + 1 < end && bytes[i + 1] == b'(' => {
+                i = find_matching_command_substitution(cmd, i + 2, end)? + 1;
+            }
+            b'$' if i + 1 < end && bytes[i + 1] == b'{' => {
+                i = find_matching_parameter_expansion(cmd, i + 2, end)? + 1;
+            }
+            b'}' => return Some(i),
+            _ => i += 1,
+        }
+    }
     None
 }
 
@@ -5928,6 +6116,48 @@ destructive_patterns:
         assert_eq!(split_command_segments(r"echo a\; b"), vec![r"echo a\; b"]);
         assert_eq!(split_command_segments(r"echo a\| b"), vec![r"echo a\| b"]);
         assert_eq!(split_command_segments(r"echo a\& b"), vec![r"echo a\& b"]);
+    }
+
+    /// `${…}` and `$'…'` are single shell words: a separator inside one is
+    /// data. Splitting there let a segment-scoped pack drop a real command
+    /// (`chmod ${u#;} 777 /tmp/x` was allowed).
+    #[test]
+    fn parameter_expansions_and_ansi_c_words_are_not_split() {
+        for command in [
+            "chmod ${u#;} 777 /tmp/x",
+            r"chmod $'a\';b' 777 /tmp/x",
+            "echo ${x:-a|b&c}",
+            "echo ${x:-'a;}'}",
+        ] {
+            assert_eq!(split_command_segments(command), vec![command], "{command}");
+        }
+        // A real separator after the word still splits.
+        assert_eq!(
+            split_command_segments("echo ${x}; rm -rf /tmp/y"),
+            vec!["echo ${x}", "rm -rf /tmp/y"]
+        );
+        // A command substitution inside the expansion is still its own segment.
+        let segments = split_command_segments("echo ${x:-$(rm -rf ~; true)}");
+        assert!(segments.contains(&"rm -rf ~"), "{segments:?}");
+        assert!(segments.contains(&"true"), "{segments:?}");
+        // An unterminated form keeps the old reading.
+        assert_eq!(
+            split_command_segments("echo ${x; rm -rf /tmp/y"),
+            vec!["echo ${x", "rm -rf /tmp/y"]
+        );
+        // The mask covers exactly the separators the segmenter declined.
+        for (command, masked) in [
+            ("chmod ${u#;} 777 /tmp/x", "chmod ${u#_} 777 /tmp/x"),
+            (r"chmod $'a\';b' 777 /tmp/x", r"chmod $'a\'_b' 777 /tmp/x"),
+            ("echo ${x:-$(a; b)} && c", "echo ${x:-$(a; b)} && c"),
+        ] {
+            assert_eq!(mask_quoted_shell_separators(command), masked, "{command}");
+            assert_eq!(
+                split_command_segments(command).len(),
+                split_command_segments(&mask_quoted_shell_separators(command)).len(),
+                "{command}"
+            );
+        }
     }
 
     #[test]

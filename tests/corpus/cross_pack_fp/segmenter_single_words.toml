@@ -1,0 +1,29 @@
+# Cross-pack controls: one shell word that holds a separator
+#
+# `${u#;}` expands to nothing and `$'a\';b'` is one ANSI-C quoted word, so the
+# shell runs each line below as ONE chmod. The segmenter used to split inside
+# those words, and the segment-scoped permission pack (#287) then dropped the
+# full-line match and found nothing in either half. These must deny.
+
+[[case]]
+description = "control: a parameter expansion whose pattern is a semicolon"
+command = "chmod ${u#;} 777 /tmp/x"
+expected = "deny"
+issue = 0
+rule_id = "system.permissions:chmod-777"
+dialects = ["posix", "unknown"]
+
+[[case]]
+description = "control: an ANSI-C quoted word holding an escaped quote and a semicolon"
+command = "chmod $'a\\';b' 777 /tmp/x"
+expected = "deny"
+issue = 0
+rule_id = "system.permissions:chmod-777"
+dialects = ["posix", "unknown"]
+
+[[case]]
+description = "a real separator after the expansion still ends the command"
+command = "echo ${HOME}; chmod 644 notes.txt"
+expected = "allow"
+issue = 0
+dialects = ["posix", "unknown"]
