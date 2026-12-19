@@ -115,7 +115,7 @@ pub(crate) const TRUNCATE_TABLE_PATTERN: &str = r#"(?i)(?:(?:^|[;"'`])(?:\s|/\*(
 /// Covers MySQL `LOW_PRIORITY`/`IGNORE`, SQLite `OR <conflict>`, quoted,
 /// backticked and bracketed identifiers, and a table alias.
 #[cfg(test)]
-pub(crate) const UPDATE_WITHOUT_WHERE_PATTERN: &str = r#"(?i)\bUPDATE\s+(?:(?:LOW_PRIORITY|IGNORE|ONLY|OR\s+(?:ROLLBACK|ABORT|REPLACE|FAIL|IGNORE))\s+)*(?:[A-Za-z_][\w$]*|"[^"]+"|`[^`]+`|\[[^\]]+\])(?:\s*\.\s*(?:[A-Za-z_][\w$]*|"[^"]+"|`[^`]+`|\[[^\]]+\]))?\s+(?:(?:AS\s+)?(?!SET\b)[A-Za-z_]\w*\s+)?SET\b(?:(?!\bWHERE\b)[^;])*(?:;|$)"#;
+pub(crate) const UPDATE_WITHOUT_WHERE_PATTERN: &str = r#"(?i)\bUPDATE\s+(?:(?:LOW_PRIORITY|IGNORE|ONLY|OR\s+(?:ROLLBACK|ABORT|REPLACE|FAIL|IGNORE))\s+)*(?:[A-Za-z_][\w$]*|"[^"]+"|`[^`]+`|\[[^\]]+\])(?:\s*\.\s*(?:[A-Za-z_][\w$]*|"[^"]+"|`[^`]+`|\[[^\]]+\]))?\s+(?:(?:AS\s+)?(?!SET\b)[A-Za-z_]\w*\s+)?SET\b(?:(?>[=,(]\s*(?:'(?:[^']|'')*'|"(?:[^"]|"")*")|(?!\bWHERE\b)[^;]))*(?:;|$)"#;
 
 /// `ALTER TABLE … DROP [COLUMN] <col>` deletes that column's data in every
 /// row. Metadata-only drops stay allowed: `DROP CONSTRAINT|DEFAULT|NOT NULL|
@@ -176,6 +176,16 @@ mod tests {
             "UPDATE OR REPLACE users SET x = 1",
             "UPDATE [dbo].[users] SET x = 1",
             "update app.users u set x = 1",
+            // A semicolon outside a quoted value still ends the statement.
+            "UPDATE t SET c = 'a; b'; SELECT 1 WHERE 1",
+            // A WHERE inside a quoted value is not a WHERE clause.
+            "UPDATE t SET note = 'see WHERE docs'",
+            // An unterminated quote is not read as a value.
+            "UPDATE t SET c = 'open; WHERE id = 1",
+            // Only a quote right after `=`, `,` or `(` opens a value, so a shell
+            // quote that closes the SQL cannot pair with a later shell quote.
+            "sqlite3 db 'UPDATE t SET a = 1 '; echo ' WHERE'",
+            "sqlite3 db 'UPDATE t SET a = 1'; echo 'x WHERE'",
         ] {
             assert!(matches(UPDATE_WITHOUT_WHERE_PATTERN, sql), "{sql}");
         }
@@ -184,6 +194,12 @@ mod tests {
             "UPDATE users SET a = 1 WHERE id IN (SELECT id FROM t)",
             "apt update",
             "SELECT * FROM users WHERE updated = 1",
+            // #742: a semicolon inside a quoted value does not end the statement.
+            "UPDATE t SET c = 'a; b' WHERE id = 1;",
+            "UPDATE t SET c = \"a; b\" WHERE id = 1",
+            "UPDATE t SET c = 'it''s; x' WHERE id = 1",
+            "UPDATE t SET c = concat('a', ';') WHERE id = 1",
+            "UPDATE t SET c = 1, d = 'x;y' WHERE id IN ('a;b')",
         ] {
             assert!(!matches(UPDATE_WITHOUT_WHERE_PATTERN, sql), "{sql}");
         }
@@ -202,6 +218,37 @@ mod tests {
             "ALTER TABLE users DROP CONSTRAINT users_email_key",
         ] {
             assert!(!matches(DROP_COLUMN_PATTERN, sql), "{sql}");
+        }
+    }
+
+    /// #742's rows, each pack alone: a quoted semicolon before WHERE is allowed
+    /// in every dialect, and the same statements without WHERE still deny.
+    #[test]
+    fn quoted_semicolon_before_where_is_one_statement_issue_742() {
+        use crate::packs::test_helpers::{assert_allows, assert_blocks_with_pattern};
+        for pack in [
+            super::sqlite::create_pack(),
+            super::mysql::create_pack(),
+            super::postgresql::create_pack(),
+        ] {
+            for command in [
+                "sqlite3 x.db \"UPDATE t SET c = 'a; b' WHERE id = 1;\"",
+                "sqlite3 x.db \"UPDATE t SET c = 'a, b' WHERE id = 1;\"",
+                "sqlite3 x.db \"UPDATE t SET d = 2 WHERE id = 1 AND c = 'a; b'\"",
+                "mysql -e \"UPDATE t SET c = 'a; b' WHERE id = 1;\"",
+                "mysql -e 'UPDATE t SET c = \"a; b\" WHERE id = 1'",
+                "psql -c \"UPDATE t SET c = 'a; b' WHERE id = 1\"",
+            ] {
+                assert_allows(&pack, command);
+            }
+            for command in [
+                "sqlite3 x.db \"UPDATE t SET c = 'a, b'\"",
+                "sqlite3 x.db \"UPDATE t SET c = 'a; b'\"",
+                "mysql -e \"UPDATE t SET c = 'a; b'; SELECT 1 WHERE 1\"",
+                "psql -c \"UPDATE t SET c = 'a; b'\"",
+            ] {
+                assert_blocks_with_pattern(&pack, command, "update-without-where");
+            }
         }
     }
 
