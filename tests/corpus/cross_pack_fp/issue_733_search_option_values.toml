@@ -1,0 +1,47 @@
+# #733: a search tool's option value is not its pattern
+#
+# `-C 4` takes the next word as its value. The sanitizer used to read `4` as
+# the pattern and mask it, leaving the real, single-quoted pattern visible as
+# if it were shell text, so `<<<` and `>\|` inside it read as a here-string
+# and a redirect.
+#
+# The allow rows are POSIX only. The unknown-dialect view also reads the line
+# as cmd.exe, where single quotes do not quote, so `|` and `>` are operators
+# there; it denies them with the count attached too, a path this fix does not
+# touch.
+
+[[case]]
+description = "grep with a separate context count and a quoted pattern holding <<< and >"
+command = "grep -C 4 '<<<|>\\|' f"
+expected = "allow"
+issue = 733
+dialects = ["posix"]
+
+[[case]]
+description = "rg with a separate context count and a quoted pattern holding <<< and >"
+command = "rg -C 4 '<<<|>\\|' f"
+expected = "allow"
+issue = 733
+dialects = ["posix"]
+
+[[case]]
+description = "rg with the context count attached (already allowed)"
+command = "rg -C4 '<<<|>\\|' f"
+expected = "allow"
+issue = 733
+dialects = ["posix"]
+
+[[case]]
+description = "rg with a glob value before the pattern"
+command = "rg --glob '*.md' '<<<|>\\|' docs"
+expected = "allow"
+issue = 733
+dialects = ["posix"]
+
+[[case]]
+description = "control: a separator after the search still ends it"
+command = "grep -C 4 x f; rm -rf /"
+expected = "deny"
+issue = 733
+rule_id = "core.filesystem:rm-rf-root-home"
+dialects = ["posix", "unknown"]

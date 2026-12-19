@@ -1771,6 +1771,9 @@ fn token_mask_ranges(
     let mut pending_safe_flag: Option<PendingSafeFlag<'_>> = None; // Safe flag waiting for value(s)
     let mut options_ended = false;
     let mut search_pattern_masked = false;
+    // A search tool's option whose value is the next word (`grep -C 4`):
+    // that word is the option's, not the pattern.
+    let mut search_option_value_pending = false;
     let mut wrapper: WrapperState = WrapperState::None;
     let mut command_query_mode = false;
     let mut search_cmd_override: Option<&str> = None;
@@ -1796,6 +1799,7 @@ fn token_mask_ranges(
             pending_safe_flag = None;
             options_ended = false;
             search_pattern_masked = false;
+            search_option_value_pending = false;
             wrapper = WrapperState::None;
             command_query_mode = false;
             search_cmd_override = None;
@@ -1908,6 +1912,7 @@ fn token_mask_ranges(
             pending_safe_flag = None;
             options_ended = false;
             search_pattern_masked = false;
+            search_option_value_pending = false;
             continue;
         }
 
@@ -2146,6 +2151,10 @@ fn token_mask_ranges(
             if is_git_subcommand_token {
                 continue;
             }
+            if search_option_value_pending {
+                search_option_value_pending = false;
+                continue;
+            }
             if flag_text == "--" {
                 options_ended = true;
                 continue;
@@ -2153,6 +2162,8 @@ fn token_mask_ranges(
 
             let is_option = !options_ended && flag_text.starts_with('-') && flag_text != "-";
             if is_option {
+                search_option_value_pending =
+                    search_option_value_is_next_word(search_cmd, flag_text);
                 continue;
             }
 
@@ -2703,6 +2714,124 @@ pub(crate) fn is_search_pattern_flag(cmd: &str, flag: &str) -> bool {
         "sed" => matches!(flag, "-e" | "--expression"),
         _ => false,
     }
+}
+
+/// Whether a search tool's option takes its value as the next word, as in
+/// `grep -C 4 PATTERN` or `rg --glob '*.rs' PATTERN` (#733). Without this, the
+/// value was read as the pattern and masked, and the real pattern stayed
+/// visible to every rule as if it were shell text.
+///
+/// A short-option cluster takes the next word when its last letter takes a
+/// value (`-nC 4`); a value-taking letter before the end has its value
+/// attached (`-C4`, `-nC4`). A long option takes the next word unless it has
+/// `=`. Pattern-supplying flags (`-e`, `--regexp`) are handled as data flags
+/// before this point. A wrong entry leaves the skipped word visible and moves
+/// the mask to the next positional word, the kind of word the pattern rule
+/// already masks; a word with inline code is never masked either way.
+#[must_use]
+fn search_option_value_is_next_word(cmd: &str, flag: &str) -> bool {
+    let base_name = cmd.rsplit('/').next().unwrap_or(cmd);
+    let (short, long): (&str, &[&str]) = match base_name {
+        "grep" => (
+            "ABCDdfm",
+            &[
+                "--after-context",
+                "--before-context",
+                "--context",
+                "--max-count",
+                "--devices",
+                "--directories",
+                "--binary-files",
+                "--label",
+                "--exclude",
+                "--include",
+                "--exclude-dir",
+                "--exclude-from",
+                "--file",
+                "--group-separator",
+            ],
+        ),
+        "rg" => (
+            "ABCdEfgjMmrTt",
+            &[
+                "--after-context",
+                "--before-context",
+                "--context",
+                "--max-depth",
+                "--encoding",
+                "--file",
+                "--glob",
+                "--iglob",
+                "--threads",
+                "--max-columns",
+                "--max-count",
+                "--replace",
+                "--type",
+                "--type-not",
+                "--type-add",
+                "--type-clear",
+                "--sort",
+                "--sortr",
+                "--color",
+                "--colors",
+                "--context-separator",
+                "--field-context-separator",
+                "--field-match-separator",
+                "--path-separator",
+                "--max-filesize",
+                "--dfa-size-limit",
+                "--regex-size-limit",
+                "--engine",
+                "--ignore-file",
+                "--pre",
+                "--pre-glob",
+            ],
+        ),
+        "ag" => (
+            "ABCGgm",
+            &[
+                "--after",
+                "--before",
+                "--context",
+                "--file-search-regex",
+                "--max-count",
+                "--depth",
+                "--pager",
+                "--ignore",
+                "--ignore-dir",
+                "--workers",
+            ],
+        ),
+        "ack" => (
+            "ABCm",
+            &[
+                "--after-context",
+                "--before-context",
+                "--context",
+                "--max-count",
+                "--type",
+                "--type-add",
+                "--type-set",
+                "--ignore-dir",
+                "--ignore-file",
+                "--output",
+                "--pager",
+            ],
+        ),
+        _ => return false,
+    };
+    if let Some(name) = flag.strip_prefix("--") {
+        return !name.contains('=') && long.contains(&flag);
+    }
+    let Some(letters) = flag.strip_prefix('-') else {
+        return false;
+    };
+    for (index, letter) in letters.char_indices() {
+        if short.contains(letter) {
+            return index + letter.len_utf8() == letters.len();
+        }
+    }
+    false
 }
 
 #[must_use]
@@ -5863,6 +5992,75 @@ mod tests {
         assert!(matches!(sanitized, std::borrow::Cow::Owned(_)));
         assert!(!sanitized.as_ref().contains("rm -rf"));
         assert!(sanitized.as_ref().contains("rg -n"));
+    }
+
+    /// #733: an option's separate value (`-C 4`) is the option's, so the
+    /// pattern after it is still the masked positional.
+    #[test]
+    fn sanitize_masks_the_pattern_after_a_search_option_value_issue_733() {
+        for (cmd, kept) in [
+            (r#"grep -C 4 "rm -rf /" f"#, "grep -C 4"),
+            (r#"rg -C 4 "rm -rf /" f"#, "rg -C 4"),
+            (r#"rg -nC 4 "rm -rf /" f"#, "rg -nC 4"),
+            (r#"rg -C4 "rm -rf /" f"#, "rg -C4"),
+            (r#"grep --context 4 "rm -rf /" f"#, "grep --context 4"),
+            (
+                r#"rg --glob '*.rs' -t rust "rm -rf /" src"#,
+                "rg --glob '*.rs' -t rust",
+            ),
+            (r#"git grep -C 4 "rm -rf /" src"#, "git grep -C 4"),
+            (r#"ag -A 2 "rm -rf /" src"#, "ag -A 2"),
+            (r#"ack -B 2 "rm -rf /" src"#, "ack -B 2"),
+            (r#"grep -r "rm -rf /" src"#, "grep -r"),
+        ] {
+            let sanitized = sanitize_for_pattern_matching(cmd);
+            assert!(!sanitized.contains("rm -rf"), "{cmd} -> {sanitized}");
+            assert!(sanitized.contains(kept), "{cmd} -> {sanitized}");
+            assert!(
+                sanitized.ends_with(" f") || sanitized.ends_with(" src"),
+                "{cmd} -> {sanitized}"
+            );
+        }
+        // Inline code in the pattern stays visible, as before.
+        let cmd = r#"grep -C 4 "$(rm -rf /)" f"#;
+        assert!(
+            sanitize_for_pattern_matching(cmd).contains("rm -rf /"),
+            "{cmd}"
+        );
+        // A separator ends the option's reach: the next command is not data.
+        let cmd = "grep -C 4 x f; rm -rf /";
+        assert!(
+            sanitize_for_pattern_matching(cmd).contains("rm -rf /"),
+            "{cmd}"
+        );
+    }
+
+    #[test]
+    fn search_option_values_by_tool() {
+        for (cmd, flag, next_word) in [
+            ("grep", "-C", true),
+            ("grep", "-nC", true),
+            ("grep", "-C4", false),
+            ("grep", "-Cn", false),
+            ("grep", "-r", false),
+            ("grep", "--context", true),
+            ("grep", "--context=4", false),
+            ("/usr/bin/grep", "-A", true),
+            ("rg", "-r", true),
+            ("rg", "-g", true),
+            ("rg", "--glob", true),
+            ("rg", "-n", false),
+            ("ag", "-G", true),
+            ("ack", "-m", true),
+            ("sed", "-n", false),
+            ("cat", "-C", false),
+        ] {
+            assert_eq!(
+                search_option_value_is_next_word(cmd, flag),
+                next_word,
+                "{cmd} {flag}"
+            );
+        }
     }
 
     #[test]
