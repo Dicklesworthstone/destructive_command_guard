@@ -48,6 +48,43 @@ pub(crate) enum CmdRecoveryParseIncomplete {
     Words,
 }
 
+/// Whether cmd.exe could read `vssadmin` as a word of `command`. Without `%` or
+/// `!`, no expansion can build text, so the only ways to hide the name are a
+/// caret escape (`v^ssadmin`), a caret line continuation and quotes. Remove
+/// those and look for the name in any case. Over-approximates: `^^` also
+/// disappears here though cmd keeps one caret (#743: a caret-heavy body with
+/// no such name no longer needs the bounded statement parse, whose bound made
+/// the whole evaluation incomplete).
+fn cmd_text_may_spell_vssadmin(command: &str) -> bool {
+    if command.contains(['%', '!']) {
+        return true;
+    }
+    let bytes = command.as_bytes();
+    let mut letters = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'^' => {
+                index += 1;
+                if bytes.get(index) == Some(&b'\r') {
+                    index += 1;
+                }
+                if bytes.get(index) == Some(&b'\n') {
+                    index += 1;
+                }
+            }
+            b'"' => index += 1,
+            byte => {
+                letters.push(byte);
+                index += 1;
+            }
+        }
+    }
+    letters
+        .windows(b"vssadmin".len())
+        .any(|word| word.eq_ignore_ascii_case(b"vssadmin"))
+}
+
 /// Source spans of Cmd invocations whose executable and first two verb roles
 /// can resolve to `vssadmin[.exe] delete shadows`.
 ///
@@ -76,12 +113,7 @@ pub(crate) fn cmd_vssadmin_delete_spans(
         data_view
     };
     let command = effective.as_ref();
-    if !command.contains(['%', '!', '^'])
-        && !command
-            .as_bytes()
-            .windows(b"vssadmin".len())
-            .any(|word| word.eq_ignore_ascii_case(b"vssadmin"))
-    {
+    if !cmd_text_may_spell_vssadmin(command) {
         return Ok(Vec::new());
     }
     if command.len() > MAX_CMD_RECOVERY_BYTES {
@@ -722,6 +754,42 @@ mod tests {
         let spans = cmd_vssadmin_delete_spans(command, ShellDialect::Cmd).expect("bounded source");
         assert_eq!(spans.len(), 1);
         assert_eq!(&command[spans[0].clone()], "vssad%EMPTY%min");
+    }
+
+    /// #743: past the statement bound, text that cannot spell the name is
+    /// still read as clean; text that can still reports the bound.
+    #[test]
+    fn cmd_recovery_skips_text_that_cannot_spell_the_name_issue_743() {
+        let carets = format!("'{}'", "x(^ )x(0)".repeat(MAX_CMD_RECOVERY_STATEMENTS));
+        for dialect in [ShellDialect::Cmd, ShellDialect::Unknown] {
+            assert_eq!(cmd_vssadmin_delete_spans(&carets, dialect), Ok(Vec::new()));
+            assert!(!cmd_vssadmin_scan_required(&carets, dialect));
+        }
+        for hidden in [
+            "v^s^s^a^d^m^i^n delete shadows /all",
+            "vss^\nadmin delete shadows /all",
+            "vss^\r\nadmin delete shadows /all",
+            "\"vss\"admin delete shadows /all",
+            "VSSADMIN delete shadows /all",
+        ] {
+            assert!(cmd_text_may_spell_vssadmin(hidden), "{hidden:?}");
+            let padded = format!(
+                "{}{hidden}",
+                "echo okay & ".repeat(MAX_CMD_RECOVERY_STATEMENTS)
+            );
+            assert_eq!(
+                cmd_vssadmin_delete_spans(&padded, ShellDialect::Cmd),
+                Err(CmdRecoveryParseIncomplete::Statements),
+                "{hidden:?}"
+            );
+        }
+        for text in ["echo 100%", "echo !x!", "vss admin", "x(^ )x(0)"] {
+            assert_eq!(
+                cmd_text_may_spell_vssadmin(text),
+                text.contains(['%', '!']),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

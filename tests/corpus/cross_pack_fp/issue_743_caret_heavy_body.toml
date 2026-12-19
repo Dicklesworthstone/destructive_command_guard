@@ -1,0 +1,29 @@
+# #743: a caret-heavy Python body no longer makes the evaluation incomplete
+#
+# `powershell` in a path keeps the body visible to the Cmd reading of the
+# unknown dialect. The body's carets then opened the bounded vssadmin scan,
+# whose 128-statement bound (every parenthesis is a Cmd separator) made the
+# whole evaluation incomplete. Text that cannot spell the name after carets
+# and quotes are removed, with no % or ! expansion, now skips that scan.
+
+[[case]]
+description = "the issue's command: a cd into a powershell-named directory, then a caret-heavy Python literal"
+command = "cd /tmp/powershell && python3 - <<'EOF'\n'x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)'\nEOF"
+expected = "allow"
+issue = 743
+dialects = ["unknown"]
+
+[[case]]
+description = "the same body after a cd into a pwsh-named directory"
+command = "cd /tmp/pwsh && python3 - <<'EOF'\n'x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)x(^ )x(0)'\nEOF"
+expected = "allow"
+issue = 743
+dialects = ["unknown"]
+
+[[case]]
+description = "control: a caret-spelled vssadmin delete still denies in the unknown dialect"
+command = "cd /tmp/powershell && v^s^s^a^d^m^i^n delete shadows /all"
+expected = "deny"
+issue = 743
+rule_id = "core.filesystem:vssadmin-delete-shadows"
+dialects = ["unknown"]
