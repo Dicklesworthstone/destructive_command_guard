@@ -110,3 +110,42 @@ command = "docker --context $'a\\';b' volume prune -f"
 expected = "deny"
 issue = 732
 dialects = ["posix", "unknown"]
+
+# Controls found by a later read: a skipped match must not end the search.
+# A docker-named word earlier on the line starts the leftmost match in a
+# segment that does not run docker; the real command after it is one the
+# segmenter splits, so only the full-line search can see it.
+[[case]]
+description = "control: a docker-named command, then a prune whose context is a bash 5.3 funsub"
+command = "docker-compose down; docker --context ${ cat ctx.txt; } system prune -af"
+expected = "deny"
+issue = 732
+dialects = ["posix", "unknown"]
+
+[[case]]
+description = "control: cd into a docker directory, then a funsub-split volume prune"
+command = "cd docker && docker --context ${ cat ctx.txt; } volume prune -f"
+expected = "deny"
+issue = 732
+dialects = ["posix", "unknown"]
+
+[[case]]
+description = "control: a podman-named command, then a funsub-split volume prune"
+command = "podman-compose down; podman --url ${ cat url.txt; } volume prune -f"
+expected = "deny"
+issue = 732
+dialects = ["posix", "unknown"]
+
+[[case]]
+description = "control: cmd.exe splits at an unquoted parenthesis after a docker-named file"
+command = "type docker.txt & docker --config C:\\cfg(1) system prune -af"
+expected = "deny"
+issue = 732
+dialects = ["cmd"]
+
+[[case]]
+description = "control: PowerShell splits at a subexpression after a docker-named file"
+command = "Get-Content docker.txt; docker -H (Get-Content h.txt) system prune -af"
+expected = "deny"
+issue = 732
+dialects = ["ps", "unknown"]

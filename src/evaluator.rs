@@ -33979,6 +33979,32 @@ fn evaluate_packs_with_allowlists_at_depth(
             // (#671). Only an actual safe grant can suppress such a match.
             // Keep searching after an exempt occurrence of the same rule.
             let unscoped_external = is_external_pack && pattern.executables.is_none();
+            // The container packs' open gaps can pair a `docker` that is only
+            // an argument of one command with words of the next one:
+            // `shasum docker-cleanup.service; ssh h 'grep -c "volume prune" f'`
+            // (#732). Such a match is skipped when no segment holding its
+            // first byte may run the pack's program. A match that starts
+            // where docker runs is kept, even when the segmenter splits a
+            // single command: `docker ${u#;} volume prune`, or PowerShell's
+            // `docker stop $(docker ps -q)`, which it cuts at the parentheses.
+            // The search goes on past a skipped match, so a decoy earlier on
+            // the line cannot hide a real command that the segmenter splits:
+            // `docker-compose down; docker --context ${ cat c; } system prune`.
+            let container_executables = has_compound_segments
+                .then(|| container_gap_pack_executables(pack_id))
+                .flatten();
+            let container_match_is_cross_command = |span: MatchSpan| {
+                container_executables.is_some_and(|executables| {
+                    !span_is_inside_any_segment(span, &segment_ranges)
+                        && !segment_ranges.iter().any(|&(start, end)| {
+                            start <= span.start
+                                && span.start < end
+                                && command_for_packs.get(start..end).is_some_and(|segment| {
+                                    segment_may_run_executable(segment, executables, shell_dialect)
+                                })
+                        })
+                })
+            };
             let mut matching_command = command_for_packs;
             let mut matching_offset = normalized_offset;
             let mut matched_span = find_actionable_command_pattern_span(
@@ -33990,16 +34016,17 @@ fn evaluate_packs_with_allowlists_at_depth(
                 shell_dialect,
                 deadline,
                 |span| {
-                    !unscoped_external
-                        || !has_compound_segments
-                        || !safe_inputs.match_is_exempt(
-                            pack,
-                            matching_command,
-                            span,
-                            &segment_ranges,
-                            true,
-                            deadline,
-                        )
+                    !container_match_is_cross_command(span)
+                        && (!unscoped_external
+                            || !has_compound_segments
+                            || !safe_inputs.match_is_exempt(
+                                pack,
+                                matching_command,
+                                span,
+                                &segment_ranges,
+                                true,
+                                deadline,
+                            ))
                 },
             );
             let guardrail_env_rule = pack_id == "careful_company_running_windows.guardrails"
@@ -34237,28 +34264,6 @@ fn evaluate_packs_with_allowlists_at_depth(
             if has_compound_segments
                 && SEGMENT_SCOPED_PACKS.contains(&pack_id.as_str())
                 && !span_is_inside_any_segment(span, &segment_ranges)
-            {
-                continue;
-            }
-
-            // The container packs' open gaps can pair a `docker` that is only
-            // an argument of one command with words of the next one:
-            // `shasum docker-cleanup.service; ssh h 'grep -c "volume prune" f'`
-            // (#732). Drop such a match only when no segment holding its first
-            // byte may run the pack's program. A match that starts where
-            // docker runs stays, even when the segmenter splits a single
-            // command: `docker ${u#;} volume prune`, or PowerShell's
-            // `docker stop $(docker ps -q)`, which it cuts at the parentheses.
-            if has_compound_segments
-                && let Some(executables) = container_gap_pack_executables(pack_id)
-                && !span_is_inside_any_segment(span, &segment_ranges)
-                && !segment_ranges.iter().any(|&(start, end)| {
-                    start <= span.start
-                        && span.start < end
-                        && command_for_packs.get(start..end).is_some_and(|segment| {
-                            segment_may_run_executable(segment, executables, shell_dialect)
-                        })
-                })
             {
                 continue;
             }
