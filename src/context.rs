@@ -392,6 +392,12 @@ impl ContextClassifier {
 
         // Track inline code flags (e.g. -c)
         let mut pending_inline_code = false;
+        // A bare redirection (`>`, `2>`) seen while a flag is pending: its
+        // target is the next word, not the flag's argument (#746).
+        let mut redirect_target_pending = false;
+        // Whether the pending flag's operand may still end it (#746): only a
+        // shell's or Python's, and only until a non-literal operand is seen.
+        let mut operand_may_end_flag = false;
         let mut last_word_start = 0;
         let mut flag_context = InlineFlagContext::default();
 
@@ -571,6 +577,8 @@ impl ContextClassifier {
                             span_start = i;
                             current_kind = SpanKind::Executed;
                             pending_inline_code = false;
+                            redirect_target_pending = false;
+                            operand_may_end_flag = false;
                             // After a command separator, the next word is a new command
                             in_command_position = true;
                             last_word_start = i;
@@ -628,6 +636,32 @@ impl ContextClassifier {
                                         last_word_start,
                                         word,
                                     );
+                                    redirect_target_pending = false;
+                                    operand_may_end_flag = pending_inline_code
+                                        && word != "-S"
+                                        && !flag_context.other_interpreter_seen;
+                                } else if pending_inline_code
+                                    && operand_may_end_flag
+                                    && !std::mem::take(&mut redirect_target_pending)
+                                {
+                                    // The flag takes the next argument (#746).
+                                    // An option (`-x`, `--`), a redirection
+                                    // (`2>/dev/null`) and its target are not
+                                    // arguments and leave the flag pending.
+                                    // A literal operand (`-e K=V`, `-c true`)
+                                    // cannot reach the words after it in a
+                                    // shell or Python, so a later quoted word
+                                    // is an argument, not code. Any other
+                                    // operand might (`\$1`, `$script`), so the
+                                    // flag stays pending for the segment.
+                                    if let Some(takes_target) = redirection_word(word) {
+                                        redirect_target_pending = takes_target;
+                                    } else if !word.starts_with('-') {
+                                        if is_literal_operand(word) {
+                                            pending_inline_code = false;
+                                        }
+                                        operand_may_end_flag = false;
+                                    }
                                 }
                                 // After the first word, we're no longer in command position
                                 if in_command_position && !word.is_empty() {
@@ -846,7 +880,12 @@ impl ContextClassifier {
         flag_start: usize,
         flag: &str,
     ) -> bool {
-        context.advance(command, flag_start, |token| self.names_interpreter(token));
+        context.advance(
+            command,
+            flag_start,
+            |token| self.names_interpreter(token),
+            |token| names_command_in(token, LITERAL_OPERAND_INTERPRETERS),
+        );
         if flag == "-S" {
             // env -S "script" treats the argument as a script/command line.
             // Be conservative: treat as inline code if the current segment
@@ -866,36 +905,68 @@ impl ContextClassifier {
     /// suffix removed, and a version suffix allowed (`python3.11`, `node18`).
     /// Flags (`-x`) and assignments (`VAR=VAL`) never do.
     fn names_interpreter(&self, token: &str) -> bool {
-        if (token.starts_with('-') && token.len() > 1) || token.contains('=') {
-            return false;
-        }
-        let token_unquoted = if ((token.starts_with('"') && token.ends_with('"'))
-            || (token.starts_with('\'') && token.ends_with('\'')))
-            && token.len() >= 2
-        {
-            &token[1..token.len() - 1]
-        } else {
-            token
-        };
-        // Handle both Unix (/) and Windows (\) path separators
-        let base_name = token_unquoted
-            .rsplit(&['/', '\\'][..])
-            .next()
-            .unwrap_or(token_unquoted);
-        let base_name = base_name
-            .strip_suffix(".exe")
-            .or_else(|| base_name.strip_suffix(".EXE"))
-            .unwrap_or(base_name);
-        self.inline_code_commands.iter().any(|&known| {
-            if base_name == known {
-                return true;
-            }
-            // Suffix must be non-empty and consist only of digits/dots
-            base_name.strip_prefix(known).is_some_and(|suffix| {
-                !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit() || c == '.')
-            })
-        })
+        names_command_in(token, self.inline_code_commands)
     }
+}
+
+/// The interpreters whose inline-code operand, when it is a literal word,
+/// cannot reach the words after it (#746). A shell reaches them only through
+/// `$0`, `$1`, `$@`, which a literal word does not contain, and Python only
+/// through a call such as `exec(sys.argv[1])`, which needs parentheses. Perl
+/// does not need either (`perl -e eval+shift '…'` runs the next word), and nor
+/// may the others, so they are left out.
+const LITERAL_OPERAND_INTERPRETERS: &[&str] = &[
+    "bash", "sh", "zsh", "ksh", "dash", "python", "python3", "python2",
+];
+
+/// Whether a word, taken as a command word, names one of `names`: quotes
+/// around it, directories and a `.exe` suffix removed, and a version suffix
+/// allowed (`python3.11`, `node18`). Flags (`-x`) and assignments (`VAR=VAL`)
+/// never do.
+fn names_command_in(token: &str, names: &[&str]) -> bool {
+    if (token.starts_with('-') && token.len() > 1) || token.contains('=') {
+        return false;
+    }
+    let token_unquoted = if ((token.starts_with('"') && token.ends_with('"'))
+        || (token.starts_with('\'') && token.ends_with('\'')))
+        && token.len() >= 2
+    {
+        &token[1..token.len() - 1]
+    } else {
+        token
+    };
+    // Handle both Unix (/) and Windows (\) path separators
+    let base_name = token_unquoted
+        .rsplit(&['/', '\\'][..])
+        .next()
+        .unwrap_or(token_unquoted);
+    let base_name = base_name
+        .strip_suffix(".exe")
+        .or_else(|| base_name.strip_suffix(".EXE"))
+        .unwrap_or(base_name);
+    names.iter().any(|&known| {
+        if base_name == known {
+            return true;
+        }
+        // Suffix must be non-empty and consist only of digits/dots
+        base_name.strip_prefix(known).is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+    })
+}
+
+/// Whether an inline-code flag's unquoted operand is a literal word: letters,
+/// digits and `_ = : / . , + % @ -` only, so no expansion, escape, glob or
+/// tilde can make it name a later word (#746).
+fn is_literal_operand(word: &str) -> bool {
+    !word.is_empty()
+        && word.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'_' | b'=' | b':' | b'/' | b'.' | b',' | b'+' | b'%' | b'@' | b'-'
+                )
+        })
 }
 
 /// What the words of the current segment before an inline-code flag hold,
@@ -914,6 +985,10 @@ struct InlineFlagContext {
     interpreter_seen: bool,
     /// Some word read so far in this segment is `env` or `…/env`.
     env_seen: bool,
+    /// Some word read so far in this segment names an interpreter outside
+    /// [`LITERAL_OPERAND_INTERPRETERS`], whose literal operand may still run
+    /// a later word (#746).
+    other_interpreter_seen: bool,
 }
 
 impl InlineFlagContext {
@@ -922,6 +997,7 @@ impl InlineFlagContext {
         command: &str,
         flag_start: usize,
         names_interpreter: impl Fn(&str) -> bool,
+        literal_operand_interpreter: impl Fn(&str) -> bool,
     ) {
         let flag_start = flag_start.min(command.len());
         let bytes = command.as_bytes();
@@ -938,6 +1014,7 @@ impl InlineFlagContext {
         if from != self.scanned_to || flag_start < self.scanned_to {
             self.interpreter_seen = false;
             self.env_seen = false;
+            self.other_interpreter_seen = false;
         }
         let Some(region) = command.get(from..flag_start) else {
             // Not on a char boundary: read nothing new, keep what is known.
@@ -947,7 +1024,9 @@ impl InlineFlagContext {
         for token in region.split_whitespace() {
             let trimmed = token.trim_start_matches('\\');
             self.env_seen |= trimmed == "env" || trimmed.ends_with("/env");
-            self.interpreter_seen |= names_interpreter(token);
+            let interpreter = names_interpreter(token);
+            self.interpreter_seen |= interpreter;
+            self.other_interpreter_seen |= interpreter && !literal_operand_interpreter(token);
         }
         self.scanned_to = flag_start;
     }
@@ -4377,6 +4456,20 @@ fn arithmetic_end(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
+/// Whether `word` is a redirection and, if so, whether its target is still to
+/// come as the next word (`>`, `2>`, `&>`, `2>&`) rather than carried in the
+/// word itself (`2>/dev/null`, `2>&1`, `>out`, `<<<x`).
+fn redirection_word(word: &str) -> Option<bool> {
+    let rest = word
+        .strip_prefix('&')
+        .filter(|rest| rest.starts_with('>'))
+        .unwrap_or_else(|| word.trim_start_matches(|c: char| c.is_ascii_digit()));
+    if !rest.starts_with(['<', '>']) {
+        return None;
+    }
+    Some(rest.trim_start_matches(['<', '>', '|', '&']).is_empty())
+}
+
 #[inline]
 #[must_use]
 fn is_inline_code_flag(word: &str) -> bool {
@@ -4707,6 +4800,75 @@ mod tests {
         // Both parts should be Executed
         let executable_text: Vec<_> = spans.executable_text(cmd);
         assert!(!executable_text.is_empty());
+    }
+
+    /// An inline-code flag is answered by its operand (#746): after a literal
+    /// `-e K=V` or `-c true` of a shell or Python, a later quoted word is an
+    /// argument. An option, a redirection and its target leave the flag
+    /// pending; so does a non-literal operand, which may name a later word
+    /// (`bash -c \$1 x '…'` runs it), and any operand of another interpreter
+    /// (`perl -e eval+shift '…'` runs it).
+    #[test]
+    fn an_inline_flag_operand_ends_the_pending_flag_746() {
+        let kind_at = |cmd: &str, needle: &str| {
+            let at = cmd.rfind(needle).expect("needle in command");
+            classify_command(cmd)
+                .spans()
+                .iter()
+                .find(|span| span.byte_range.start <= at && at < span.byte_range.end)
+                .map(|span| span.kind)
+        };
+        for cmd in [
+            "sh -c 'exec \"$@\"' job tool -e K=V --filter 'x > $y' t.bats 2>&1",
+            "sh -c true 'x > $y' 2>&1",
+            "python3 -c pass -e K=V 'x > $y' 2>&1",
+            "bash -c 2>/dev/null true 'x > $y'",
+        ] {
+            assert_ne!(
+                kind_at(cmd, "'x > $y'"),
+                Some(SpanKind::InlineCode),
+                "{cmd:?}"
+            );
+        }
+        for cmd in [
+            "bash -c -x 'x > $y'",
+            "bash -c -- 'x > $y'",
+            "bash -c 2>/dev/null 'x > $y'",
+            "bash -c > out 'x > $y'",
+            "bash -c 2> err 'x > $y'",
+            "bash -c 2>&1 'x > $y'",
+            "perl -E say -e 'x > $y'",
+            "sh -c $script 'x > $y'",
+            "bash -c \\$0 'x > $y'",
+            "bash -c \\$1 x 'x > $y'",
+            "bash -c ~ 'x > $y'",
+            "perl -e eval+shift 'x > $y'",
+            "ruby -e x 'x > $y'",
+            "node -e x 'x > $y'",
+            "env -S true 'x > $y'",
+        ] {
+            assert_eq!(
+                kind_at(cmd, "'x > $y'"),
+                Some(SpanKind::InlineCode),
+                "{cmd:?}"
+            );
+        }
+        assert_eq!(redirection_word(">"), Some(true));
+        assert_eq!(redirection_word("2>"), Some(true));
+        assert_eq!(redirection_word("&>"), Some(true));
+        assert_eq!(redirection_word("2>&"), Some(true));
+        assert_eq!(redirection_word("2>&1"), Some(false));
+        assert_eq!(redirection_word("2>/dev/null"), Some(false));
+        assert_eq!(redirection_word("<<<x"), Some(false));
+        for word in ["K=V", "-e", "12", "true", "a>b", "&"] {
+            assert_eq!(redirection_word(word), None, "{word:?}");
+        }
+        for word in ["K=V", "true", "pass", "a/b.c", "x,y+z@1%"] {
+            assert!(is_literal_operand(word), "{word:?}");
+        }
+        for word in ["", "$x", "\\$1", "~", "*", "a?", "`x`", "{a}", "a'b"] {
+            assert!(!is_literal_operand(word), "{word:?}");
+        }
     }
 
     #[test]
