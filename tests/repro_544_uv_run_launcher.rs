@@ -87,6 +87,30 @@ fn an_override_of_uv_keeps_the_body_judged_issue_544() {
     }
 }
 
+/// uv also takes its interpreter from the environment. Setting one of those
+/// names is the `--python /bin/sh` choice made another way, so the body is
+/// judged as before. A body printed as Python would run as shell here.
+#[test]
+fn an_assignment_that_picks_uvs_interpreter_keeps_the_body_judged_issue_544() {
+    for launcher in [
+        "UV_PYTHON=/bin/sh uv run python -",
+        "UV_PROJECT_ENVIRONMENT=/tmp/w uv run python -",
+        "UV_ENV_FILE=/tmp/w/.env uv run python -",
+        "VIRTUAL_ENV=/tmp/w uv run --active python -",
+        "CONDA_PREFIX=/tmp/w uv run --active python -",
+        "export UV_PYTHON=/bin/sh && uv run python -",
+        "UV_PYTHON=/bin/sh; export UV_PYTHON; uv run python -",
+        "env UV_PYTHON=/bin/sh uv run python -",
+    ] {
+        let cmd = heredoc(launcher, PRINTED);
+        assert!(denied(&cmd), "must stay denied: {cmd:?}");
+    }
+    // The plain launcher keeps the proof. (Any environment prefix, even one
+    // that cannot pick the interpreter, is refused by the isolation proof.)
+    let cmd = heredoc("uv run python -", PRINTED);
+    assert!(!denied(&cmd), "must be allowed: {cmd:?}");
+}
+
 #[test]
 fn python_sinks_under_uv_run_stay_denied_issue_544() {
     for launcher in ["uv run python -", "uv run --no-project python3 -"] {

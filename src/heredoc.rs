@@ -10294,13 +10294,37 @@ pub(crate) fn stdin_data_sink_may_be_overridden(
             || is_trusted_interpreter_path(&lexical_target, target));
     }
     // `uv run … python -` (#544): the shell looks up `uv`, not the
-    // interpreter, so `uv` must be free of overrides as well.
+    // interpreter, so `uv` must be free of overrides as well, and nothing
+    // earlier in the command may choose uv's interpreter for it.
     if heredoc_receiver_launched_by_uv(command, redirection_start)
-        && heredoc_receiver_name_may_be_overridden(command, redirection_start, "uv")
+        && (heredoc_receiver_name_may_be_overridden(command, redirection_start, "uv")
+            || uv_interpreter_may_be_chosen_by_assignment(command, redirection_start))
     {
         return true;
     }
     heredoc_receiver_name_may_be_overridden(command, redirection_start, target)
+}
+
+/// Whether text before the heredoc at `redirection_start` may set a variable
+/// that picks the program `uv run … python` starts.
+///
+/// uv takes its interpreter from `UV_PYTHON`, from `UV_PROJECT_ENVIRONMENT`,
+/// from an env file named by `UV_ENV_FILE`, and under `--active` from
+/// `VIRTUAL_ENV` or `CONDA_PREFIX`. [`uv_run_python_index`] refuses the
+/// `--python PATH` and `--env-file` flags; an assignment to one of these names,
+/// as a prefix or in an earlier statement (`export UV_PYTHON=/bin/sh && …`),
+/// makes the same choice another way and may start a program that is not
+/// Python. Every `UV_` name counts, and so does a mention inside quotes: that
+/// only keeps the body judged as before.
+fn uv_interpreter_may_be_chosen_by_assignment(command: &str, redirection_start: usize) -> bool {
+    let Some(prefix) = command.get(..redirection_start) else {
+        return true;
+    };
+    let bytes = prefix.as_bytes();
+    ["UV_", "VIRTUAL_ENV", "CONDA_PREFIX"].iter().any(|name| {
+        memchr::memmem::find_iter(bytes, name.as_bytes())
+            .any(|at| at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_'))
+    })
 }
 
 /// Whether a function, alias, exported function or other override visible to
