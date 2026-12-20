@@ -38821,6 +38821,268 @@ fn rm_segment_denied_after_literal_substitution(
     }
 }
 
+/// The rule an mv segment is re-read for once its paths are resolved (#747).
+const MV_SENSITIVE_SOURCE_RULE: &str = "mv-sensitive-source-root-home";
+
+/// The `mv-sensitive-source-root-home` match for an mv segment read with its
+/// relative operands joined onto the directory a literal `cd` proved and its
+/// rooted operands' `.`, `..` and repeated slashes resolved, when that segment's
+/// own spelling does not reach the rule (#747). Returned with the resolved
+/// text and whether a proven directory was applied.
+///
+/// `cd /etc && mv hosts hosts.bak` renames `/etc/hosts`, `cd ~/.ssh && mv
+/// id_rsa /srv/x/` moves the key out of the home, and `mv /srv/../home/u/.ssh
+/// /tmp/x` moves `/home/u/.ssh`, yet none of them spells a sensitive path the
+/// rule reads, while each absolute spelling denies. The resolved text is
+/// judged by the pack as that spelling is, safe patterns first
+/// (`mv-within-home`, the Trash moves), and only this rule's verdict is taken:
+/// deny-only, like the rm re-read beside it (#480).
+///
+/// A move whose operands are all plain relative paths (no `..`, nothing
+/// expanded, no target option) inside a directory below a home root is left to
+/// the segment: `cd ~/.local/share/t && mv a b` stays the rename it was,
+/// although `mv-within-home` rescues no dotfile tree.
+fn mv_segment_denied_after_path_resolution(
+    pack: &crate::packs::Pack,
+    source: &str,
+    segment_ranges: &[(usize, usize)],
+    segment_start: usize,
+    segment: &str,
+    stripped_prefix: Option<&str>,
+    dialect: ShellDialect,
+) -> Option<(crate::packs::DestructiveMatch, String, bool)> {
+    if !matches!(dialect, ShellDialect::Posix | ShellDialect::Unknown) || !segment.contains("mv") {
+        return None;
+    }
+    let directory = proven_segment_directory(
+        source,
+        segment_ranges,
+        segment_start,
+        segment,
+        stripped_prefix,
+        dialect,
+    )
+    .map(|directory| home_spelled_as_tilde(&directory));
+    let resolved = resolve_mv_operands(segment, directory.as_deref())?;
+    if resolved.stays_inside
+        && directory
+            .as_deref()
+            .is_some_and(directory_is_below_a_home_root)
+    {
+        return None;
+    }
+    let judge = |text: &str| {
+        pack.check(
+            crate::normalize::strip_wrapper_prefixes(text)
+                .normalized
+                .as_ref(),
+        )
+        .filter(|hit| hit.name == Some(MV_SENSITIVE_SOURCE_RULE))
+    };
+    if judge(segment).is_some() {
+        // The segment's own spelling reaches the rule; the ordinary passes
+        // report it with its own span and rescues.
+        return None;
+    }
+    judge(&resolved.text).map(|hit| (hit, resolved.text, directory.is_some()))
+}
+
+/// An mv segment with its operands resolved for [`mv_segment_denied_after_path_resolution`].
+struct ResolvedMove {
+    text: String,
+    /// Every operand was a plain relative path that stays inside the directory.
+    stays_inside: bool,
+}
+
+/// `segment`, when it runs `mv`, with each relative operand joined onto
+/// `directory` (if one is proven) and each rooted operand's `.`, `..` and
+/// repeated slashes resolved. `None` when it is not an mv or nothing changed.
+fn resolve_mv_operands(segment: &str, directory: Option<&str>) -> Option<ResolvedMove> {
+    let base = directory.map(|directory| directory.trim_end_matches('/'));
+    let mut out = String::with_capacity(segment.len() + 64);
+    let mut cursor = 0;
+    let mut command_seen = false;
+    let mut options_ended = false;
+    let mut pending_redirect = false;
+    let mut pending_wrapper_value = false;
+    let mut pending_suffix = false;
+    let mut changed = false;
+    let mut stays_inside = true;
+    for (start, end) in unquoted_word_ranges(segment) {
+        let word = &segment[start..end];
+        if pending_redirect {
+            pending_redirect = false;
+            continue;
+        }
+        if let Some(operator) = redirect_operator_len(word) {
+            pending_redirect = operator == word.len();
+            continue;
+        }
+        if !command_seen {
+            if std::mem::take(&mut pending_wrapper_value) {
+                continue;
+            }
+            let prefix = word_is_redirect_or_assignment_prefix(word)
+                || matches!(word, "(" | "{" | "!")
+                || ANCHOR_COMMAND_WRAPPERS.contains(&word)
+                || word.starts_with('-');
+            pending_wrapper_value = matches!(
+                word,
+                "-u" | "-g" | "-h" | "-p" | "-C" | "-D" | "-n" | "--chdir"
+            );
+            if !prefix {
+                let name = word.trim_matches(['"', '\'']);
+                if name.rsplit('/').next() != Some("mv") {
+                    return None;
+                }
+                command_seen = true;
+            }
+            continue;
+        }
+        if std::mem::take(&mut pending_suffix) {
+            // `-S .bak`: a backup suffix, not a path.
+            continue;
+        }
+        if !options_ended && word.starts_with('-') && word.len() > 1 {
+            options_ended = word == "--";
+            pending_suffix = matches!(word, "-S" | "--suffix");
+            // `-t DIR`'s directory is the next word, judged as an operand; a
+            // glued one (`-tDIR`, `--target-directory=DIR`) is not anchored.
+            if (word.starts_with("-t") && word.len() > 2) || word.starts_with("--target-directory=")
+            {
+                stays_inside = false;
+            }
+            continue;
+        }
+        let bare = word.trim_start_matches(['"', '\'']);
+        let first = bare.as_bytes().first().copied();
+        if matches!(word, "{" | "}" | "(" | ")")
+            || first.is_none_or(|byte| matches!(byte, b';' | b'&' | b'|' | b')' | b'}'))
+        {
+            continue;
+        }
+        if word.contains(['$', '`']) || bare.starts_with('-') {
+            stays_inside = false;
+            continue;
+        }
+        let rooted = matches!(first, Some(b'/' | b'~'));
+        if rooted || bare.split('/').any(|component| component == "..") {
+            stays_inside = false;
+        }
+        let replacement = if rooted {
+            resolve_dot_components(word)
+        } else if let Some(base) = base {
+            let anchored = format!("{base}/{word}");
+            Some(resolve_dot_components(&anchored).unwrap_or(anchored))
+        } else {
+            None
+        };
+        let Some(replacement) = replacement else {
+            continue;
+        };
+        out.push_str(&segment[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+        changed = true;
+    }
+    if !command_seen || !changed {
+        return None;
+    }
+    out.push_str(&segment[cursor..]);
+    Some(ResolvedMove {
+        text: out,
+        stays_inside,
+    })
+}
+
+/// `word` with `.`, `..` and repeated slashes resolved lexically, when it is a
+/// plain `/…` or `~/…` path (optionally wrapped whole in one kind of quote)
+/// that has any: `/srv/../home/u/.ssh` is `/home/u/.ssh`. `None` otherwise,
+/// and for a `~/` path whose `..` climbs above the home root.
+fn resolve_dot_components(word: &str) -> Option<String> {
+    let (quote, body) = match word.as_bytes().first() {
+        Some(&open @ (b'"' | b'\'')) => {
+            let open = char::from(open);
+            (Some(open), word.strip_prefix(open)?.strip_suffix(open)?)
+        }
+        _ => (None, word),
+    };
+    if body.contains(['"', '\'', '$', '`', '\\']) {
+        return None;
+    }
+    let (root, path) = match body.strip_prefix("~/") {
+        Some(path) => ("~/", path),
+        None => ("/", body.strip_prefix('/')?),
+    };
+    if !(path.contains("//")
+        || path
+            .split('/')
+            .any(|component| matches!(component, "." | ".."))
+        || (root == "/" && path.starts_with('/')))
+    {
+        return None;
+    }
+    let mut components: Vec<&str> = Vec::new();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if components.pop().is_none() && root == "~/" {
+                    return None;
+                }
+            }
+            other => components.push(other),
+        }
+    }
+    let trailing = if path.ends_with('/') && !components.is_empty() {
+        "/"
+    } else {
+        ""
+    };
+    let resolved = format!("{root}{}{trailing}", components.join("/"));
+    Some(match quote {
+        Some(quote) => format!("{quote}{resolved}{quote}"),
+        None => resolved,
+    })
+}
+
+/// `directory` with a leading `$HOME`/`${HOME}` spelled `~`, so the anchored
+/// text is judged as the home path it is, not as a dynamic one.
+fn home_spelled_as_tilde(directory: &str) -> String {
+    for prefix in ["${HOME}", "$HOME"] {
+        if let Some(rest) = directory.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            return format!("~{rest}");
+        }
+    }
+    directory.to_owned()
+}
+
+/// Whether `directory` lies at least one component below a home root (`~`,
+/// `/home/<user>`, `/Users/<user>`, `/root`), with no `..` in what follows.
+fn directory_is_below_a_home_root(directory: &str) -> bool {
+    let rest = if let Some(rest) = directory.strip_prefix("~/") {
+        rest
+    } else if let Some(rest) = directory.strip_prefix("/root/") {
+        rest
+    } else if let Some(rest) = directory
+        .strip_prefix("/home/")
+        .or_else(|| directory.strip_prefix("/Users/"))
+    {
+        match rest.split_once('/') {
+            Some((user, rest)) if !user.is_empty() => rest,
+            _ => return false,
+        }
+    } else {
+        return false;
+    };
+    let mut components = rest
+        .split('/')
+        .filter(|component| !matches!(*component, "" | "."));
+    components.clone().next().is_some() && components.all(|component| component != "..")
+}
+
 /// `segment` with its relative operands anchored to the directory a literal
 /// `cd` before it provably moved the shell into, or `None` when there is no
 /// such directory or no anchored word names a protected file (#480).
@@ -38828,6 +39090,28 @@ fn rm_segment_denied_after_literal_substitution(
 /// `stripped_prefix` is the text normalization removed ahead of the command
 /// (`env -C ~/.ssh ` before `rm id_rsa`); it applies to the first segment.
 fn cwd_anchored_segment(
+    source: &str,
+    segment_ranges: &[(usize, usize)],
+    segment_start: usize,
+    segment: &str,
+    stripped_prefix: Option<&str>,
+    dialect: ShellDialect,
+) -> Option<String> {
+    let directory = proven_segment_directory(
+        source,
+        segment_ranges,
+        segment_start,
+        segment,
+        stripped_prefix,
+        dialect,
+    )?;
+    anchor_relative_words(segment, &directory)
+}
+
+/// The directory a literal `cd` before `segment` (or a leading `env -C` /
+/// `sudo -D` on it) provably runs it in, spelled as a shell word, or `None`
+/// when there is none (#480).
+fn proven_segment_directory(
     source: &str,
     segment_ranges: &[(usize, usize)],
     segment_start: usize,
@@ -38856,12 +39140,11 @@ fn cwd_anchored_segment(
             .filter(|_| segment_start == 0)
             .and_then(wrapper_chdir_target)
     });
-    let directory = match wrapper_target {
-        Some(target) if target.starts_with(['/', '~', '$']) => target,
-        Some(target) => format!("{}/{target}", inherited()?.trim_end_matches('/')),
-        None => inherited()?,
-    };
-    anchor_relative_words(segment, &directory)
+    match wrapper_target {
+        Some(target) if target.starts_with(['/', '~', '$']) => Some(target),
+        Some(target) => Some(format!("{}/{target}", inherited()?.trim_end_matches('/'))),
+        None => inherited(),
+    }
 }
 
 /// The literal directory a leading `env -C DIR` / `env --chdir=DIR` or
@@ -41573,6 +41856,86 @@ fn evaluate_core_filesystem_pack(
 
         if rm_was_semantically_handled {
             continue;
+        }
+        // `cd /etc && mv hosts hosts.bak` renames what `mv /etc/hosts …` names,
+        // and `mv /srv/../home/u/.ssh /tmp/x` moves what `mv /home/u/.ssh /tmp/x`
+        // does (#747). Deny-only, and ahead of this segment's own safe
+        // patterns, which read only its spelling (`mv-relative-into-home`).
+        if let Some((hit, resolved, after_cd)) = mv_segment_denied_after_path_resolution(
+            pack,
+            redirect_source,
+            segment_ranges,
+            segment_start,
+            dialect_segment,
+            stripped_prefix,
+            shell_dialect,
+        ) {
+            let name = hit.name.unwrap_or(MV_SENSITIVE_SOURCE_RULE);
+            let shown: String = resolved.trim().chars().take(160).collect();
+            let reason = if after_cd {
+                format!(
+                    "{} Run after the earlier `cd`, this is `{shown}`.",
+                    hit.reason
+                )
+            } else {
+                format!("{} With its path resolved, this is `{shown}`.", hit.reason)
+            };
+            let (hit_explanation, hit_suggestions) = pack.rule_guidance(name);
+            let mapped_span = map_span_with_offset(
+                MatchSpan {
+                    start: segment_start,
+                    end: segment_end,
+                },
+                normalized_offset,
+                original_len,
+            );
+            if let Some(allow_hit) = allowlists.match_rule_at_path(pack_id, name, project_path) {
+                // An allowlisted rule is recorded and the ordinary passes run.
+                if first_allowlist_hit.is_none() {
+                    *first_allowlist_hit = Some((
+                        PatternMatch {
+                            pack_id: Some(pack_id.to_string()),
+                            pattern_name: Some(name.to_string()),
+                            severity: Some(hit.severity),
+                            reason,
+                            source: MatchSource::Pack,
+                            matched_span: mapped_span,
+                            matched_text_preview: mapped_span
+                                .as_ref()
+                                .map(|span| extract_match_preview(original_command, span)),
+                            explanation: hit_explanation.map(str::to_string),
+                            suggestions: hit_suggestions,
+                        },
+                        allow_hit.layer,
+                        allow_hit.entry.reason.clone(),
+                    ));
+                }
+            } else {
+                return Some(mapped_span.map_or_else(
+                    || {
+                        EvaluationResult::denied_by_pack_pattern(
+                            pack_id,
+                            name,
+                            &reason,
+                            hit_explanation,
+                            hit.severity,
+                            hit_suggestions,
+                        )
+                    },
+                    |mapped_span| {
+                        EvaluationResult::denied_by_pack_pattern_with_span(
+                            pack_id,
+                            name,
+                            &reason,
+                            hit_explanation,
+                            hit.severity,
+                            hit_suggestions,
+                            original_command,
+                            mapped_span,
+                        )
+                    },
+                ));
+            }
         }
         if safe_inputs.matches(
             pack,
@@ -48120,6 +48483,85 @@ pub fn apply_branch_strictness(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The path helpers behind the #747 mv re-read.
+    #[test]
+    fn mv_path_resolution_helpers_747() {
+        assert_eq!(
+            resolve_dot_components("/srv/../home/u/.ssh").as_deref(),
+            Some("/home/u/.ssh")
+        );
+        assert_eq!(
+            resolve_dot_components("//etc/hosts").as_deref(),
+            Some("/etc/hosts")
+        );
+        assert_eq!(resolve_dot_components("/srv/..").as_deref(), Some("/"));
+        assert_eq!(
+            resolve_dot_components("~/a/../.ssh/").as_deref(),
+            Some("~/.ssh/")
+        );
+        assert_eq!(
+            resolve_dot_components("\"/a/./b\"").as_deref(),
+            Some("\"/a/b\"")
+        );
+        for word in [
+            "/etc/hosts",
+            "~/../x",
+            "a/../b",
+            "/a/$x/../b",
+            "\"/a/'b/..\"",
+        ] {
+            assert_eq!(resolve_dot_components(word), None, "{word:?}");
+        }
+        for directory in ["~/project", "/home/u/.local", "/Users/u/p/q", "/root/x"] {
+            assert!(directory_is_below_a_home_root(directory), "{directory:?}");
+        }
+        for directory in [
+            "~",
+            "~/",
+            "/home/u",
+            "/Users/u/",
+            "/etc",
+            "/srv/a",
+            "~/a/..",
+            "~/.",
+        ] {
+            assert!(!directory_is_below_a_home_root(directory), "{directory:?}");
+        }
+        assert_eq!(home_spelled_as_tilde("$HOME/.ssh"), "~/.ssh");
+        assert_eq!(home_spelled_as_tilde("${HOME}"), "~");
+        assert_eq!(home_spelled_as_tilde("$HOMEDIR/x"), "$HOMEDIR/x");
+        for (segment, text) in [
+            ("mv a b", "mv ~/p/a ~/p/b"),
+            ("mv -t logs a b", "mv -t ~/p/logs ~/p/a ~/p/b"),
+        ] {
+            let inside = resolve_mv_operands(segment, Some("~/p")).expect("anchored");
+            assert_eq!(inside.text, text, "{segment:?}");
+            assert!(inside.stays_inside, "{segment:?}");
+        }
+        assert!(
+            !resolve_mv_operands("mv -tlogs a", Some("~/p"))
+                .expect("anchored")
+                .stays_inside
+        );
+        for (segment, text) in [
+            ("mv a /srv/x/", "mv ~/p/a /srv/x/"),
+            ("mv ../a b", "mv ~/a ~/p/b"),
+            ("mv -t /srv/x a", "mv -t /srv/x ~/p/a"),
+        ] {
+            let moved = resolve_mv_operands(segment, Some("~/p")).expect("anchored");
+            assert_eq!(moved.text, text, "{segment:?}");
+            assert!(!moved.stays_inside, "{segment:?}");
+        }
+        assert_eq!(
+            resolve_mv_operands("sudo mv -S .bak a b", Some("/etc"))
+                .map(|moved| moved.text)
+                .as_deref(),
+            Some("sudo mv -S .bak /etc/a /etc/b")
+        );
+        assert!(resolve_mv_operands("cp a b", Some("/etc")).is_none());
+        assert!(resolve_mv_operands("mv a b", None).is_none());
+    }
 
     #[test]
     fn native_powershell_pipeline_preserves_literal_records_and_escapes() {
