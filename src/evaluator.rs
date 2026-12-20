@@ -503,6 +503,27 @@ impl Drop for CommandReplayScope {
     }
 }
 
+impl SafePatternScope {
+    /// Reads the current source under its `g`-prefixed GNU tool view (see
+    /// [`crate::normalize::gnu_prefixed_program_view`]) while that view of
+    /// the command is evaluated, keeping the source's dialect and parent.
+    /// The source stays the command as written, with only the tool's name
+    /// respelled, so `gshred -u /tmp/x/scratch` keeps the temp-directory
+    /// exemption `shred` has. `None` when the source names no such tool.
+    fn rebind_to_gnu_prefixed_view() -> Option<Self> {
+        SAFE_PATTERN_SOURCE.with(|slot| {
+            let current = slot.borrow().clone()?;
+            let command = crate::normalize::gnu_prefixed_program_view(&current.command)?;
+            let previous = slot.borrow_mut().replace(Rc::new(SafePatternSource {
+                command,
+                dialect: current.dialect,
+                parent: current.parent.clone(),
+            }));
+            Some(Self { previous })
+        })
+    }
+}
+
 impl Drop for SafePatternScope {
     fn drop(&mut self) {
         SAFE_PATTERN_SOURCE.with(|slot| *slot.borrow_mut() = self.previous.take());
@@ -20172,6 +20193,22 @@ fn fanout_bytes_may_diverge(command: &str) -> bool {
         .any(|byte| DIALECT_DIVERGENT_BYTES.contains(byte))
 }
 
+/// `command` with its program names read as the programs they run, or `None`
+/// when that changes nothing: names in another case folded to lower case, in
+/// every dialect, then `g`-prefixed GNU tools read under their plain name, in
+/// POSIX and Unknown. Both rewrites are length preserving.
+fn program_name_view(
+    command: &str,
+    enabled_keywords: &[&str],
+    shell_dialect: ShellDialect,
+) -> Option<String> {
+    let folded = crate::normalize::fold_program_name_case(command, enabled_keywords);
+    if !matches!(shell_dialect, ShellDialect::Posix | ShellDialect::Unknown) {
+        return folded;
+    }
+    crate::normalize::gnu_prefixed_program_view(folded.as_deref().unwrap_or(command)).or(folded)
+}
+
 /// Whether an enabled custom pack may need `command` replayed in another
 /// dialect (#736). The keyword index cannot hold a custom pack, so this is the
 /// question the index answers for the built-in ones: do the pack's keywords
@@ -21246,14 +21283,22 @@ fn evaluate_command_with_pack_order_deadline_at_path_inner(
     // an allowlist entry all bind to its own spelling, and an allow-once grant
     // to its bytes, so the view matches and spends none. Nested payloads come
     // through here as well, so a name inside one is folded when it is read.
+    // The same view reads a `g`-prefixed GNU tool (`gshred`, `gfind`) under
+    // its plain name in POSIX and Unknown, where Homebrew and the BSDs
+    // install them (see `gnu_prefixed_program_view`).
     if result.decision == EvaluationDecision::Allow
         && result.bypass_method != Some(BypassMethod::AllowOnce)
-        && let Some(folded) = crate::normalize::fold_program_name_case(command, enabled_keywords)
+        && let Some(folded) = program_name_view(command, enabled_keywords, shell_dialect)
         && !explicitly_allowed_as_written(command, compiled_overrides, allowlists, project_path)
     {
         let alternate = if deadline_exceeded(deadline) {
             EvaluationResult::indeterminate_due_to_budget()
         } else {
+            // Exemptions read the command as written, under the same `g`
+            // mapping, so a prefixed tool keeps its plain name's exemptions.
+            let _gnu_source = matches!(shell_dialect, ShellDialect::Posix | ShellDialect::Unknown)
+                .then(SafePatternScope::rebind_to_gnu_prefixed_view)
+                .flatten();
             evaluate_command_in_dialect_union(
                 &folded,
                 enabled_keywords,

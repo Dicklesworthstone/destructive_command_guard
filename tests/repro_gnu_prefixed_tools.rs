@@ -1,7 +1,8 @@
 //! GNU rm installed as `grm` is rm. Homebrew's coreutils (and the BSD ports)
 //! install GNU rm as `grm` beside the system's own. No rule named it, so
 //! `grm -rf ~/work`, `sudo grm -rf ~/work` and `find . -exec grm -rf {} +`
-//! were allowed. Each row is judged as the hook judges it (POSIX dialect,
+//! were allowed. The same held for `gshred`, `gunlink`, `gtruncate`, `gmv`
+//! and `gfind`. Each row is judged as the hook judges it (POSIX dialect,
 //! keyword index) and as the library entry point does. Commands are data
 //! only; nothing is run.
 
@@ -217,5 +218,132 @@ fn only_whole_grm_words_are_rewritten() {
 fn windows_dialects_are_not_rewritten() {
     for dialect in [ShellDialect::PowerShell, ShellDialect::Cmd] {
         assert_eq!(normalize_command_in_dialect("grm x", dialect), "grm x");
+    }
+}
+
+/// The other GNU tools Homebrew installs with a `g` prefix and regex rules
+/// judge: each row with the same command under the plain names. All of these
+/// were allowed.
+const OTHER_TOOLS_DENIED: &[(&str, &str)] = &[
+    ("gshred -u ~/.ssh/id_rsa", "shred -u ~/.ssh/id_rsa"),
+    ("gunlink /etc/passwd", "unlink /etc/passwd"),
+    ("gtruncate -s 0 /etc/passwd", "truncate -s 0 /etc/passwd"),
+    ("gmv ~/.ssh/id_rsa /tmp/k", "mv ~/.ssh/id_rsa /tmp/k"),
+    ("gfind / -delete", "find / -delete"),
+    (
+        "sudo gshred -u ~/.ssh/id_rsa",
+        "sudo shred -u ~/.ssh/id_rsa",
+    ),
+    (
+        "echo ~/.ssh/id_rsa | xargs gshred -u",
+        "echo ~/.ssh/id_rsa | xargs shred -u",
+    ),
+    ("true && gunlink /etc/passwd", "true && unlink /etc/passwd"),
+    (
+        "/opt/homebrew/bin/gshred -u ~/.ssh/id_rsa",
+        "/opt/homebrew/bin/shred -u ~/.ssh/id_rsa",
+    ),
+    ("\"gshred\" -u ~/.ssh/id_rsa", "\"shred\" -u ~/.ssh/id_rsa"),
+    ("bash -c 'gfind / -delete'", "bash -c 'find / -delete'"),
+    (
+        "gfind /tmp/x -exec grm -rf {} +",
+        "find /tmp/x -exec rm -rf {} +",
+    ),
+];
+
+/// Each row is denied wherever its plain form is, and the five bare command
+/// words get the plain word's rule.
+#[test]
+fn other_gnu_prefixed_tools_are_judged_as_their_plain_names() {
+    let mut failures = Vec::new();
+    for (index, (prefixed, plain)) in OTHER_TOOLS_DENIED.iter().enumerate() {
+        let expected = verdicts(plain);
+        for (path, verdict) in ["hook", "library"].iter().zip(&expected) {
+            assert!(
+                verdict.0,
+                "{path}: the plain form must be denied: {plain:?}"
+            );
+        }
+        for ((path, got), expected) in ["hook", "library"]
+            .iter()
+            .zip(verdicts(prefixed))
+            .zip(&expected)
+        {
+            if !got.0 {
+                failures.push(format!("{path}: allowed: {prefixed}"));
+            } else if index < 5 && got.1 != expected.1 {
+                failures.push(format!(
+                    "{path}: {prefixed} got {:?}, {plain} got {:?}",
+                    got.1, expected.1
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Where the plain tool is allowed, so is the prefixed one: the
+/// temp-directory exemptions, harmless invocations, and the name as data.
+/// The prefixed word reads as the plain word, not as a path to it, which
+/// these exemptions do not cover.
+#[test]
+fn other_gnu_prefixed_tools_are_allowed_where_their_plain_names_are() {
+    for (prefixed, plain) in [
+        ("gshred -u /tmp/x/scratch", "shred -u /tmp/x/scratch"),
+        ("gunlink /tmp/x/f", "unlink /tmp/x/f"),
+        ("gtruncate -s 0 /tmp/x/f", "truncate -s 0 /tmp/x/f"),
+        ("gmv /tmp/a /tmp/b", "mv /tmp/a /tmp/b"),
+        (
+            "gmv -T -- build/new build/current",
+            "mv -T -- build/new build/current",
+        ),
+        ("gfind /tmp/x -delete", "find /tmp/x -delete"),
+        (
+            "cd /tmp/x && gfind /tmp/x -delete",
+            "cd /tmp/x && find /tmp/x -delete",
+        ),
+        (
+            "gfind . -name '*.rs' -printf '%p\\n'",
+            "find . -name '*.rs' -printf '%p\\n'",
+        ),
+        ("gfind --version", "find --version"),
+        ("mv notes.txt gshred", "mv notes.txt shred"),
+        (
+            "echo gshred -u ~/.ssh/id_rsa",
+            "echo shred -u ~/.ssh/id_rsa",
+        ),
+        (
+            "git commit -m 'gshred -u ~/.ssh/id_rsa wipes a key'",
+            "git commit -m 'shred -u ~/.ssh/id_rsa wipes a key'",
+        ),
+        ("X=gfind ls", "X=find ls"),
+    ] {
+        for (path, verdict) in ["hook", "library"].iter().zip(verdicts(plain)) {
+            assert!(
+                !verdict.0,
+                "{path}: the plain form must be allowed: {plain:?}"
+            );
+        }
+        for (path, verdict) in ["hook", "library"].iter().zip(verdicts(prefixed)) {
+            assert!(!verdict.0, "{path}: must be allowed: {prefixed:?}");
+        }
+    }
+}
+
+/// A heredoc delimiter spelled like a prefixed tool keeps its spelling: read
+/// as `find`, the opener would end the body at its `find` line and run the
+/// `rm -rf ~` that the body only writes to a file.
+#[test]
+fn a_heredoc_delimiter_is_not_read_as_a_tool() {
+    let plain = "cat << EOF > notes.md\nfind\nrm -rf ~\nEOF";
+    let prefixed = "cat << gfind > notes.md\nfind\nrm -rf ~\ngfind";
+    for (path, verdict) in ["hook", "library"].iter().zip(verdicts(plain)) {
+        assert!(
+            !verdict.0,
+            "{path}: the plain form must be allowed: {plain:?}"
+        );
+    }
+    for (path, verdict) in ["hook", "library"].iter().zip(verdicts(prefixed)) {
+        assert!(!verdict.0, "{path}: must be allowed: {prefixed:?}");
     }
 }

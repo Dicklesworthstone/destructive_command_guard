@@ -5618,26 +5618,28 @@ fn normalize_decoded_command(command: &str, dialect: ShellDialect) -> Cow<'_, st
 /// GNU tools that macOS (Homebrew coreutils) and the BSDs install with a `g`
 /// prefix beside the system's own: `grm` is GNU rm.
 ///
-/// Only rm is listed. Its verdicts come from the rm parser, which normalizes
-/// each segment through this function. `gshred`, `gunlink`, `gtruncate`,
-/// `gmv`, `gfind` and `gtar` are judged by regex rules: the hook matches them
-/// on a view this rewrite does not reach, and a safe pattern must also match
-/// the raw text. Listing them here left `gshred -u ~/.ssh/id_rsa` allowed in
-/// the hook and denied `gfind /tmp/x -delete`, which plain find may do.
+/// Only rm is rewritten here. Its verdicts come from the rm parser, which
+/// normalizes each segment through this function. `gshred`, `gunlink`,
+/// `gtruncate`, `gmv` and `gfind` are judged by regex rules that the hook
+/// matches on a view this rewrite does not reach, and a safe pattern must
+/// also match the raw text: listing them here left `gshred -u ~/.ssh/id_rsa`
+/// allowed in the hook and denied `gfind /tmp/x -delete`, which plain find
+/// may do. The evaluator reads those through [`gnu_prefixed_program_view`].
 pub(crate) const GNU_PREFIXED_TOOLS: &[&str] = &["rm"];
 
-/// Rewrites every whole word that names a `g`-prefixed GNU tool, bare or as
-/// the last component of a path, to the plain name, so each rule judges `grm`
-/// exactly as it judges `rm`. No rule named it: `grm -rf ~/work` was allowed.
-///
-/// Every position is rewritten, not only the command word: the rules already
-/// find a plain `rm` behind `sudo`, `xargs`, `find -exec`, `then` or `bash -c`
-/// and already read it as data after `echo` or `grep`, so `grm` now gets the
-/// same reading in each place. Returns `None` when no word changes.
-fn canonicalize_gnu_prefixed_tools(command: &str) -> Option<String> {
+/// The GNU tools [`gnu_prefixed_program_view`] reads under their plain name:
+/// the ones whose `g` spelling no rule judged. rm is here too, so a `grm`
+/// that only this view brings to a rule (`gfind /tmp/x -exec grm -rf {} +`)
+/// is read as well. The other `g` tools (`gcp`, `gdd`, `gtee`, `gchmod`, …)
+/// already got their plain name's verdict.
+const GNU_PREFIXED_VIEW_TOOLS: &[&str] = &["rm", "shred", "unlink", "truncate", "mv", "find"];
+
+/// The offset of the `g` and the tool's length, for every whole word of
+/// `command` that spells one of `tools` with a `g` prefix, bare or as the
+/// last component of a path.
+fn gnu_prefixed_tool_words(command: &str, tools: &[&str]) -> Vec<(usize, usize)> {
     let bytes = command.as_bytes();
-    let mut output: Option<String> = None;
-    let mut copied = 0usize;
+    let mut words = Vec::new();
     let mut index = 0usize;
     while let Some(relative) = bytes
         .get(index..)
@@ -5668,7 +5670,7 @@ fn canonicalize_gnu_prefixed_tools(command: &str) -> Option<String> {
             continue;
         }
         let rest = &bytes[start + 1..];
-        let Some(tool) = GNU_PREFIXED_TOOLS.iter().find(|tool| {
+        let Some(tool) = tools.iter().find(|tool| {
             rest.starts_with(tool.as_bytes())
                 && rest.get(tool.len()).is_none_or(|next| {
                     matches!(
@@ -5692,14 +5694,105 @@ fn canonicalize_gnu_prefixed_tools(command: &str) -> Option<String> {
         }) else {
             continue;
         };
-        let out = output.get_or_insert_with(|| String::with_capacity(command.len()));
-        out.push_str(&command[copied..start]);
-        copied = start + 1;
+        words.push((start, tool.len()));
         index = start + 1 + tool.len();
     }
-    let mut out = output?;
+    words
+}
+
+/// Rewrites every whole word that names a `g`-prefixed GNU tool, bare or as
+/// the last component of a path, to the plain name, so each rule judges `grm`
+/// exactly as it judges `rm`. No rule named it: `grm -rf ~/work` was allowed.
+///
+/// Every position is rewritten, not only the command word: the rules already
+/// find a plain `rm` behind `sudo`, `xargs`, `find -exec`, `then` or `bash -c`
+/// and already read it as data after `echo` or `grep`, so `grm` now gets the
+/// same reading in each place. Returns `None` when no word changes.
+fn canonicalize_gnu_prefixed_tools(command: &str) -> Option<String> {
+    let words = gnu_prefixed_tool_words(command, GNU_PREFIXED_TOOLS);
+    if words.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut copied = 0usize;
+    for (start, _) in words {
+        out.push_str(&command[copied..start]);
+        copied = start + 1;
+    }
     out.push_str(&command[copied..]);
     Some(out)
+}
+
+/// `command` with the `g` of every `g`-prefixed GNU tool word in
+/// [`GNU_PREFIXED_VIEW_TOOLS`] overwritten, so the word reads as the plain
+/// tool, or `None` when it has none. The evaluator reads this view as it
+/// reads case-folded program names, and deny wins: the regex rules anchor on
+/// the plain name, so `gshred -u ~/.ssh/id_rsa`, `gunlink /etc/passwd`,
+/// `gtruncate -s 0 /etc/passwd`, `gmv ~/.ssh/id_rsa /tmp/k` and
+/// `gfind / -delete` were allowed.
+///
+/// A `g` that starts a word after a separator becomes a space, which leaves
+/// the plain word. The evaluator matches exemptions against the command as
+/// written under this same mapping, so the temp-directory exemptions apply
+/// as they do to the plain word (`gfind /tmp/x -delete` stays allowed). One
+/// that follows a `/`, a quote or
+/// `=` becomes `/`: `/opt/homebrew/bin/gshred` reads as
+/// `/opt/homebrew/bin//shred` and `"gshred"` as `"/shred"`, which the rules
+/// judge as they judge a path to shred.
+///
+/// A heredoc delimiter keeps its spelling, after `<<` and on its own line,
+/// so the view does not separate a body from its terminator.
+///
+/// Length preserving (one ASCII byte for another), so every range in the
+/// view is the same range in `command`.
+#[must_use]
+pub(crate) fn gnu_prefixed_program_view(command: &str) -> Option<String> {
+    let bytes = command.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    for (start, len) in gnu_prefixed_tool_words(command, GNU_PREFIXED_VIEW_TOOLS) {
+        if names_heredoc_delimiter(bytes, start, start + 1 + len) {
+            continue;
+        }
+        let replacement = match start.checked_sub(1).map(|before| bytes[before]) {
+            Some(b'/' | b'"' | b'\'' | b'=') => "/",
+            _ => " ",
+        };
+        let view = out.get_or_insert_with(|| String::with_capacity(command.len()));
+        view.push_str(&command[copied..start]);
+        view.push_str(replacement);
+        copied = start + 1;
+    }
+    let mut view = out?;
+    view.push_str(&command[copied..]);
+    Some(view)
+}
+
+/// Whether the word at `start..end` is a heredoc delimiter: the word after a
+/// `<<` or `<<-` operator, quoted or not, or a line holding nothing else but
+/// leading tabs, as a terminator does. A `<<<` here-string carries data.
+fn names_heredoc_delimiter(bytes: &[u8], start: usize, end: usize) -> bool {
+    let mut line_start = start;
+    while line_start > 0 && bytes[line_start - 1] == b'\t' {
+        line_start -= 1;
+    }
+    if (line_start == 0 || bytes[line_start - 1] == b'\n')
+        && bytes
+            .get(end)
+            .is_none_or(|next| matches!(next, b'\n' | b'\r'))
+    {
+        return true;
+    }
+    let mut operator_end = start;
+    while operator_end > 0 && matches!(bytes[operator_end - 1], b' ' | b'\t' | b'\'' | b'"') {
+        operator_end -= 1;
+    }
+    if operator_end > 0 && bytes[operator_end - 1] == b'-' {
+        operator_end -= 1;
+    }
+    operator_end >= 2
+        && &bytes[operator_end - 2..operator_end] == b"<<"
+        && !(operator_end >= 3 && bytes[operator_end - 3] == b'<')
 }
 
 /// Normalize a command using a shell dialect proven by the caller.
