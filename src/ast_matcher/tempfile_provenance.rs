@@ -1041,6 +1041,63 @@ mod tests {
         }
     }
 
+    /// The corpus cases whose allow rests on this proof. The integration corpus
+    /// is built without `cfg(test)`, so there the proof gets the production AST
+    /// budget and, failing closed, turned an allow into a deny on a loaded host
+    /// that the same tree answered with allow on rerun. Here the cases get the
+    /// corpus's own configuration and checks under the in-crate test budget.
+    /// The poisoned factories keep a proof that grants everything from passing.
+    #[test]
+    fn fresh_tempfile_cleanup_passes_the_corpus_checks() {
+        use crate::packs::test_helpers::{CorpusCategory, CorpusTestCase, verify_corpus_case};
+
+        let allow = [
+            (
+                "python rmtree preserves fresh tempfile directory cleanup",
+                "python3 -c \"import shutil, tempfile; shutil.rmtree(tempfile.mkdtemp())\"",
+            ),
+            (
+                "python heredoc preserves cleanup of imported mkdtemp output",
+                "python3 - <<'PY'\nimport shutil\nfrom tempfile import mkdtemp\nshutil.rmtree(mkdtemp())\nPY",
+            ),
+            (
+                "renamed python rmtree preserves fresh directory producer cleanup",
+                "python3 -c \"from shutil import rmtree as wipe; import tempfile; wipe(tempfile.mkdtemp())\"",
+            ),
+        ];
+        let deny = [
+            (
+                "a reassigned mkdtemp is not a proven temporary directory",
+                "python3 -c \"import shutil, tempfile; tempfile.mkdtemp = lambda: '/etc'; shutil.rmtree(tempfile.mkdtemp())\"",
+            ),
+            (
+                "a replaced os.path.abspath is not a proven temporary directory",
+                "python3 -c \"import os, shutil, tempfile; os.path.abspath = lambda path: '/etc'; shutil.rmtree(tempfile.mkdtemp())\"",
+            ),
+        ];
+        let cases = allow
+            .into_iter()
+            .map(|case| (case, CorpusCategory::FalsePositives, "allow", None))
+            .chain(deny.into_iter().map(|case| {
+                (
+                    case,
+                    CorpusCategory::TruePositives,
+                    "deny",
+                    Some("heredoc.python:shutil_rmtree"),
+                )
+            }));
+        for ((description, command), category, expected, rule_id) in cases {
+            let case = CorpusTestCase {
+                description: description.to_string(),
+                command: command.to_string(),
+                expected: expected.to_string(),
+                rule_id: rule_id.map(str::to_string),
+                log: None,
+            };
+            assert_eq!(verify_corpus_case(&case, category), Ok(()), "{description}");
+        }
+    }
+
     #[test]
     fn factory_proof_exhaustion_does_not_weaken_other_matches() {
         let source = "import shutil, tempfile\nshutil.rmtree('/tmp/mkdtemp-cache')\nshutil.rmtree(tempfile.mkdtemp())\nshutil.rmtree('/tmp')";

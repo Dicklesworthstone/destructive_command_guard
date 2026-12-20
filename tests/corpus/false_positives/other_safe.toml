@@ -128,15 +128,17 @@ description = "isolated Python heredoc can clean a real temp descendant"
 command = "python3 -I - <<'PY'\nimport shutil\nshutil.rmtree('/var/tmp/./build/')\nPY"
 expected = "allow"
 
-[[case]]
-description = "python rmtree preserves fresh tempfile directory cleanup"
-command = "python3 -c \"import shutil, tempfile; shutil.rmtree(tempfile.mkdtemp())\""
-expected = "allow"
-
-[[case]]
-description = "python heredoc preserves cleanup of imported mkdtemp output"
-command = "python3 - <<'PY'\nimport shutil\nfrom tempfile import mkdtemp\nshutil.rmtree(mkdtemp())\nPY"
-expected = "allow"
+# The fresh-tempfile cleanups `shutil.rmtree(tempfile.mkdtemp())` (via -c),
+# `rmtree(mkdtemp())` from an imported factory in a heredoc, and the renamed
+# `wipe(tempfile.mkdtemp())` are allowed only by the tempfile provenance proof.
+# This harness builds dcg without `cfg(test)` and sets no DCG_AST_TIMEOUT_MS,
+# so the proof runs under the production AST budget and fails closed when a
+# loaded host deschedules it: the expected allow came back as a deny once and
+# as an allow on the rerun of the same tree. A semantic case should not double
+# as a deadline test, so these three run through the same `verify_corpus_case`
+# checks under the in-crate test budget, next to two poisoned factories that
+# must stay denied, in `fresh_tempfile_cleanup_passes_the_corpus_checks`
+# (src/ast_matcher/tempfile_provenance.rs).
 
 [[case]]
 description = "directly imported python rmtree preserves temporary child cleanup"
@@ -151,11 +153,6 @@ expected = "allow"
 [[case]]
 description = "parenthesized python import preserves child cleanup in a heredoc"
 command = "python3 - <<'PY'\nfrom shutil import (\n    rmtree as wipe,\n)\nwipe('/var/tmp/./build/')\nPY"
-expected = "allow"
-
-[[case]]
-description = "renamed python rmtree preserves fresh directory producer cleanup"
-command = "python3 -c \"from shutil import rmtree as wipe; import tempfile; wipe(tempfile.mkdtemp())\""
 expected = "allow"
 
 [[case]]
