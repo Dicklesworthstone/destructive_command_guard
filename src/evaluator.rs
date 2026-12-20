@@ -46011,7 +46011,69 @@ fn exec_sink_pack_verdict(
             return None;
         }
     };
-    reconstructed_interpreter_commands_verdict(command, content, context, recovered)
+    let mut verdict =
+        reconstructed_interpreter_commands_verdict(command, content, context, recovered);
+    if let Some(info) = verdict
+        .as_mut()
+        .filter(|result| result.is_denied())
+        .and_then(|result| result.pattern_info.as_mut())
+        && let Some(note) = unproven_heredoc_receiver_note(command, content)
+    {
+        info.reason.push_str("; ");
+        info.reason.push_str(&note);
+    }
+    verdict
+}
+
+/// Why the literals of a quoted heredoc body were read as shell commands (#544).
+///
+/// The literals of a quoted body that a proven interpreter reads
+/// (`python3 - <<'PY'`) are data unless they reach a sink. When dcg cannot
+/// prove which program reads the body, every literal is read as a command a
+/// shell may run: the receiver may be a launcher (`mise exec -- python -`),
+/// an interpreter at a path dcg does not trust (a virtualenv's `bin`), or a
+/// name the command rebinds. The denial then named only the shell finding,
+/// such as backquotes in a Markdown fence that would run a command, and not
+/// why a Python string was read as shell at all.
+fn unproven_heredoc_receiver_note(
+    command: &str,
+    content: &crate::heredoc::ExtractedContent,
+) -> Option<String> {
+    use crate::heredoc::{HeredocType, ScriptLanguage};
+    if !content.quoted || matches!(content.heredoc_type, None | Some(HeredocType::HereString)) {
+        return None;
+    }
+    let language = match content.language {
+        ScriptLanguage::Python => "Python",
+        ScriptLanguage::JavaScript => "JavaScript",
+        ScriptLanguage::TypeScript => "TypeScript",
+        _ => return None,
+    };
+    // Only a receiver whose own name and position establish no language:
+    // a literal proof can also fail for a proven `python3 -` whose output is
+    // piped or whose program does not parse, and the note would be false there.
+    if crate::heredoc::heredoc_receiver_language(command, content.byte_range.start).is_some()
+        || content.content_range.as_ref().is_some_and(|range| {
+            crate::heredoc::range_is_quoted_interpreter_source(command, range, content.language)
+        })
+    {
+        return None;
+    }
+    let receiver = content
+        .target_command
+        .as_deref()
+        .filter(|name| {
+            !name.is_empty()
+                && name.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
+                })
+        })
+        .map(|name| format!(" (its receiver is `{name}`)"))
+        .unwrap_or_default();
+    Some(format!(
+        "dcg could not prove that this heredoc is read by a {language} interpreter{receiver}, \
+         so it read the body's string literals as commands a shell may run"
+    ))
 }
 
 fn reconstructed_interpreter_commands_verdict(
@@ -51611,6 +51673,50 @@ mod tests {
             wrap_embedded_shell_denial_reason(&once, true, None, 1),
             once,
             "an already-framed reason must not be framed again"
+        );
+    }
+
+    /// #544: the receiver note is given for a receiver dcg cannot establish
+    /// and never for a proven interpreter, whatever path denied the body.
+    #[test]
+    fn unproven_heredoc_receiver_note_names_only_unestablished_receivers() {
+        // The reporter's body, which extraction types as Python.
+        let body = "def n(i):\n    t='```python\\n'+str(i)+'\\n```'\n    return t\nprint(n(1))\n";
+        let note_for = |command: &str| {
+            let crate::heredoc::ExtractionResult::Extracted(contents) =
+                crate::heredoc::extract_content(
+                    command,
+                    &crate::heredoc::ExtractionLimits::default(),
+                )
+            else {
+                panic!("{command:?} must extract");
+            };
+            assert_eq!(contents.len(), 1, "{command:?}");
+            unproven_heredoc_receiver_note(command, &contents[0])
+        };
+        for (launcher, receiver) in [
+            ("mise exec -- python -", "mise"),
+            ("/x/venv/bin/python -", "python"),
+        ] {
+            let command = format!("{launcher} <<'PY'\n{body}PY");
+            let note = note_for(&command).unwrap_or_else(|| panic!("{command:?} needs a note"));
+            assert!(
+                note.contains(&format!("(its receiver is `{receiver}`)")),
+                "{command:?}: {note}"
+            );
+        }
+        for proven in [
+            format!("python3 - <<'PY'\n{body}PY"),
+            format!("/usr/bin/python3 - <<'PY'\n{body}PY"),
+            format!("python3 - <<'PY' | tee out.log\n{body}PY"),
+        ] {
+            assert_eq!(note_for(&proven), None, "{proven:?} has a proven receiver");
+        }
+        // An unquoted body is expanded by the outer shell first: a different
+        // reason, so no note.
+        assert_eq!(
+            note_for(&format!("mise exec -- python - <<PY\n{body}PY")),
+            None
         );
     }
 

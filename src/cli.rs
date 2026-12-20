@@ -5251,9 +5251,10 @@ fn read_test_command(
 /// diagnostics-only denial (#289 C1).
 ///
 /// `dcg test` / `dcg explain` default to [`ShellDialect::Unknown`], which is a
-/// fail-closed union over every dialect. The live Bash hook resolves a single
-/// dialect — posix — from the tool name, so a denial that only the union
-/// produces is a decision no Bash hook would ever make. Users filed false
+/// fail-closed union over every dialect. The live Bash hook resolves posix from
+/// the tool name unless the command has a PowerShell or cmd shape
+/// ([`crate::hook::refine_shell_dialect`]), so for any other command a denial
+/// that only the union produces is a decision no Bash hook would make. Users filed false
 /// positives against that gap (#273) and could not reproduce real hook blocks.
 ///
 /// Returns `Some` only when there is something to report — the defaulted
@@ -5285,6 +5286,14 @@ fn cli_dialect_divergence(
     // denial the hook would not produce). Indeterminate results are budget
     // artifacts, not dialect disagreements.
     if decision != EvaluationDecision::Deny {
+        return None;
+    }
+    // The hook does not judge every Bash call under posix. A command with a
+    // PowerShell or cmd shape is judged under the all-dialect analysis, as
+    // here, so the hook denies it too and there is nothing to report (#544).
+    if crate::hook::refine_shell_dialect(command, crate::normalize::ShellDialect::Posix)
+        != crate::normalize::ShellDialect::Posix
+    {
         return None;
     }
 
@@ -39456,9 +39465,15 @@ added_at = 2026-08-01T12:00:00Z
 
     #[test]
     fn issue_289_c1_unknown_dialect_denial_that_posix_allows_reports_divergence() {
-        // `rd /s /q` is Cmd syntax: only the all-dialect union denies it.
-        let command = r"rd /s /q C:\x";
-        let divergence = divergence_for(command, DialectArg::Unknown, &["windows.filesystem"])
+        // POSIX escapes the `&`, so `docker` is an argument of `echo`; cmd.exe
+        // has no backslash escape and runs it. Only the all-dialect union
+        // denies, and the hook keeps posix for a command that opens with `echo`.
+        let command = r"echo ok \& docker system prune -af";
+        assert_eq!(
+            crate::hook::refine_shell_dialect(command, crate::normalize::ShellDialect::Posix),
+            crate::normalize::ShellDialect::Posix
+        );
+        let divergence = divergence_for(command, DialectArg::Unknown, &["containers.docker"])
             .expect("deny under the default dialect must run the posix check");
         assert!(divergence.posix_would_allow);
 
@@ -39466,9 +39481,63 @@ added_at = 2026-08-01T12:00:00Z
         assert!(note.contains("all-dialect analysis"), "note: {note}");
         assert!(note.contains("would ALLOW this command"), "note: {note}");
         assert!(
-            note.contains(r"dcg test --dialect posix 'rd /s /q C:\x'"),
+            note.contains(r"dcg test --dialect posix 'echo ok \& docker system prune -af'"),
             "note must be copy-pasteable: {note}"
         );
+    }
+
+    /// #544: the hook judges a Bash call with a cmd or PowerShell shape under
+    /// the all-dialect analysis too. `rd /s /q C:\x` is denied there, so the
+    /// note must not claim that the Bash hook would allow it.
+    #[test]
+    fn issue_544_a_command_the_hook_narrows_reports_no_divergence() {
+        let command = r"rd /s /q C:\x";
+        assert_eq!(
+            crate::hook::refine_shell_dialect(command, crate::normalize::ShellDialect::Posix),
+            crate::normalize::ShellDialect::Unknown,
+            "the hook must still narrow this command for the test to mean anything"
+        );
+        assert!(matches!(
+            evaluate_at_dialect_with_packs(command, DialectArg::Unknown, &["windows.filesystem"]),
+            EvaluationDecision::Deny
+        ));
+        assert!(
+            divergence_for(command, DialectArg::Unknown, &["windows.filesystem"]).is_none(),
+            "the hook denies this command as well; there is no divergence to report"
+        );
+    }
+
+    fn evaluate_at_dialect_with_packs(
+        command: &str,
+        dialect: DialectArg,
+        extra_packs: &[&str],
+    ) -> EvaluationDecision {
+        let mut config = Config::default();
+        config
+            .packs
+            .enabled
+            .extend(extra_packs.iter().map(|id| (*id).to_string()));
+        let compiled_overrides = config.overrides.compile();
+        let allowlists = crate::allowlist::LayeredAllowlist::default();
+        let heredoc_settings = config.heredoc_settings();
+        let enabled_packs = config.enabled_pack_ids();
+        let enabled_keywords = REGISTRY.collect_enabled_keywords(&enabled_packs);
+        let ordered_packs = REGISTRY.expand_enabled_ordered(&enabled_packs);
+        let keyword_index = REGISTRY.build_enabled_keyword_index(&ordered_packs);
+        evaluate_command_with_pack_order_deadline_at_path_in_dialect(
+            command,
+            &enabled_keywords,
+            &ordered_packs,
+            keyword_index.as_ref(),
+            &compiled_overrides,
+            &allowlists,
+            &heredoc_settings,
+            None,
+            None,
+            None,
+            dialect.into(),
+        )
+        .decision
     }
 
     #[test]

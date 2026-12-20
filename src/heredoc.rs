@@ -9196,7 +9196,10 @@ fn command_without_heredoc_body(command: &str, body_start: usize, body_end: usiz
 /// This runs inside extraction, and that override check can extract the same
 /// command again through [`quoted_heredoc_bodies_blanked`].
 /// [`StructuralExtractionScope`] allows one nested extraction (#628).
-fn heredoc_receiver_language(command: &str, heredoc_start: usize) -> Option<ScriptLanguage> {
+pub(crate) fn heredoc_receiver_language(
+    command: &str,
+    heredoc_start: usize,
+) -> Option<ScriptLanguage> {
     let (token, wrapped) = extract_heredoc_target_resolution(command, heredoc_start)?;
     if wrapped {
         return None;
