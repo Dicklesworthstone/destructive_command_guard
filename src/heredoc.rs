@@ -15782,6 +15782,18 @@ fn runs_its_input_as_code(program: &str) -> bool {
         .any(|prefix| program.starts_with(prefix))
 }
 
+/// Whether the word after a split `>&` is a descriptor rather than a file:
+/// digits (`2>&1`), digits then `-` (`3>&1-` moves a descriptor), or `-`
+/// (`>&-` closes one). Any other word is treated as a file (`>& out.log`
+/// writes one).
+fn names_a_descriptor(word: &str) -> bool {
+    if word == "-" {
+        return true;
+    }
+    let number = word.strip_suffix('-').unwrap_or(word);
+    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 /// Whether `command`, read with its heredoc `bodies` blanked, writes a file
 /// (`> f`, `>> f`, `>| f`, `tee f`) and names that file again anywhere a
 /// program may run or read it as code: `sh x.sh`, `./x.sh`, `. x.sh`,
@@ -15875,6 +15887,9 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
     let mut segment_start = 0usize;
     let mut command_word: Option<String> = None;
     let mut pending_target = false;
+    // The target follows a split `>&`: there a descriptor number or `-`
+    // duplicates, moves or closes a descriptor and names no file.
+    let mut pending_duplication = false;
     for (index, token) in tokens.iter().enumerate() {
         let Some(text) = token.text(&outside) else {
             continue;
@@ -15882,9 +15897,11 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
         if token.kind != NormalizeTokenKind::Word {
             // `>|` and `>&` arrive split at the separator byte.
             if pending_target && matches!(text, "|" | "&") {
+                pending_duplication = text == "&";
                 continue;
             }
             pending_target = false;
+            pending_duplication = false;
             segments.push((segment_start, index, command_word.take(), text == "|"));
             segment_start = index + 1;
             continue;
@@ -15895,10 +15912,16 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
             // Its nested command is checked independently as a consumer below.
             process_substitution_words[index] = true;
             pending_target = false;
+            pending_duplication = false;
             continue;
         }
         if std::mem::take(&mut pending_target) {
-            written.push((name_of(text), segment_start));
+            // `2>&1` writes no file named `1`; recording one made a later
+            // `sed -n 1,80p` look like it ran the heredoc's file (#744). A
+            // word that is not a descriptor is a file (`>& out.log`).
+            if !(std::mem::take(&mut pending_duplication) && names_a_descriptor(text)) {
+                written.push((name_of(text), segment_start));
+            }
             write_targets[index] = true;
             continue;
         }
@@ -21393,6 +21416,50 @@ mod tests {
             "tac $(choose_file)",
         ] {
             assert!(!synchronous_file_reader(command), "{command:?}");
+        }
+    }
+
+    /// `2>&1` arrives as `2>`, `&`, `1`. That `1` is a descriptor, not a file
+    /// the command writes, so a later word that names it (`sed -n 1,80p`)
+    /// does not run the heredoc's file (#744). A file actually written under
+    /// such a name, or after `>&` with a file name, still counts.
+    #[test]
+    fn a_duplicated_descriptor_is_not_a_written_file_744() {
+        assert!(names_a_descriptor("1") && names_a_descriptor("12"));
+        assert!(names_a_descriptor("1-") && names_a_descriptor("-"));
+        for word in ["", "--", "1x", "x1", "-1", "1--", "\"1\"", "$fd", "out.log"] {
+            assert!(!names_a_descriptor(word), "{word:?}");
+        }
+        for command in [
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nx 2>&1; sed -n 1,80p t.bats",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nx 2>&1; y 1",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nx 2>& 1; y 1",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nx 1>&2; y 2",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nx 3>&1-; y 1-",
+        ] {
+            assert!(
+                !mask_non_executing_heredocs(command).contains("rm -rf ~/a"),
+                "{command:?}"
+            );
+            assert!(
+                !mask_non_expanding_data_heredocs(command).contains("rm -rf ~/a"),
+                "{command:?}"
+            );
+        }
+        for command in [
+            "cat > 1 <<'EOF'\nrm -rf ~/a\nEOF\nx 2>&1; sh 1",
+            "cat > notes.sh <<'EOF'\nrm -rf ~/a\nEOF\nx 2>&1; sh notes.sh",
+            "cat <<'EOF' >& run.sh\nrm -rf ~/a\nEOF\nsh run.sh",
+            "cat <<'EOF' >&12x\nrm -rf ~/a\nEOF\nsh 12x",
+        ] {
+            assert!(
+                mask_non_executing_heredocs(command).contains("rm -rf ~/a"),
+                "{command:?}"
+            );
+            assert!(
+                mask_non_expanding_data_heredocs(command).contains("rm -rf ~/a"),
+                "{command:?}"
+            );
         }
     }
 
