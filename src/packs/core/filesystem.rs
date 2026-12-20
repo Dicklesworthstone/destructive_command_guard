@@ -3113,7 +3113,7 @@ pub(crate) fn rm_executable_certainty(
     }
 
     let executable = strip_outer_quotes(raw_executable).1;
-    if rm_frontend_basename(executable) == "rm" {
+    if RM_PROGRAM_NAMES.contains(&rm_frontend_basename(executable)) {
         RmExecutableCertainty::Exact
     } else {
         RmExecutableCertainty::Other
@@ -3122,8 +3122,17 @@ pub(crate) fn rm_executable_certainty(
 
 const RM_DYNAMIC_WILDCARD: char = '\0';
 
+/// The program names of rm: GNU rm is also installed as `grm` beside the
+/// system's own (Homebrew coreutils, the BSDs).
+const RM_PROGRAM_NAMES: &[&str] = &["rm", "grm"];
+
 fn wildcard_pattern_may_equal_rm(pattern: &str) -> bool {
-    let target = "rm";
+    RM_PROGRAM_NAMES
+        .iter()
+        .any(|target| wildcard_pattern_may_equal(pattern, target))
+}
+
+fn wildcard_pattern_may_equal(pattern: &str, target: &str) -> bool {
     let starts_dynamic = pattern.starts_with(RM_DYNAMIC_WILDCARD);
     let ends_dynamic = pattern.ends_with(RM_DYNAMIC_WILDCARD);
     let fragments: Vec<&str> = pattern
@@ -3769,7 +3778,8 @@ fn parse_find_exec_rm_actions(
 /// `/opt/x/rm ~/.ssh/id_rsa` were allowed.
 fn command_word_names_rm(word: &str) -> bool {
     let word = strip_outer_quotes(word).1;
-    word == "rm" || word.rsplit_once('/').is_some_and(|(_, name)| name == "rm")
+    let name = word.rsplit_once('/').map_or(word, |(_, name)| name);
+    RM_PROGRAM_NAMES.contains(&name)
 }
 
 fn parse_normalized_rm_command_segment(command: &str, automated_stdin: bool) -> RmParseDecision {

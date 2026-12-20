@@ -5615,6 +5615,93 @@ fn normalize_decoded_command(command: &str, dialect: ShellDialect) -> Cow<'_, st
     }
 }
 
+/// GNU tools that macOS (Homebrew coreutils) and the BSDs install with a `g`
+/// prefix beside the system's own: `grm` is GNU rm.
+///
+/// Only rm is listed. Its verdicts come from the rm parser, which normalizes
+/// each segment through this function. `gshred`, `gunlink`, `gtruncate`,
+/// `gmv`, `gfind` and `gtar` are judged by regex rules: the hook matches them
+/// on a view this rewrite does not reach, and a safe pattern must also match
+/// the raw text. Listing them here left `gshred -u ~/.ssh/id_rsa` allowed in
+/// the hook and denied `gfind /tmp/x -delete`, which plain find may do.
+pub(crate) const GNU_PREFIXED_TOOLS: &[&str] = &["rm"];
+
+/// Rewrites every whole word that names a `g`-prefixed GNU tool, bare or as
+/// the last component of a path, to the plain name, so each rule judges `grm`
+/// exactly as it judges `rm`. No rule named it: `grm -rf ~/work` was allowed.
+///
+/// Every position is rewritten, not only the command word: the rules already
+/// find a plain `rm` behind `sudo`, `xargs`, `find -exec`, `then` or `bash -c`
+/// and already read it as data after `echo` or `grep`, so `grm` now gets the
+/// same reading in each place. Returns `None` when no word changes.
+fn canonicalize_gnu_prefixed_tools(command: &str) -> Option<String> {
+    let bytes = command.as_bytes();
+    let mut output: Option<String> = None;
+    let mut copied = 0usize;
+    let mut index = 0usize;
+    while let Some(relative) = bytes
+        .get(index..)
+        .and_then(|tail| memchr::memchr(b'g', tail))
+    {
+        let start = index + relative;
+        index = start + 1;
+        let starts_word = start == 0
+            || matches!(
+                bytes[start - 1],
+                b' ' | b'\t'
+                    | b'\n'
+                    | b'\r'
+                    | b';'
+                    | b'&'
+                    | b'|'
+                    | b'('
+                    | b')'
+                    | b'{'
+                    | b'`'
+                    | b'"'
+                    | b'\''
+                    | b'/'
+                    | b'='
+                    | b'!'
+            );
+        if !starts_word {
+            continue;
+        }
+        let rest = &bytes[start + 1..];
+        let Some(tool) = GNU_PREFIXED_TOOLS.iter().find(|tool| {
+            rest.starts_with(tool.as_bytes())
+                && rest.get(tool.len()).is_none_or(|next| {
+                    matches!(
+                        next,
+                        b' ' | b'\t'
+                            | b'\n'
+                            | b'\r'
+                            | b';'
+                            | b'&'
+                            | b'|'
+                            | b'('
+                            | b')'
+                            | b'}'
+                            | b'<'
+                            | b'>'
+                            | b'`'
+                            | b'"'
+                            | b'\''
+                    )
+                })
+        }) else {
+            continue;
+        };
+        let out = output.get_or_insert_with(|| String::with_capacity(command.len()));
+        out.push_str(&command[copied..start]);
+        copied = start + 1;
+        index = start + 1 + tool.len();
+    }
+    let mut out = output?;
+    out.push_str(&command[copied..]);
+    Some(out)
+}
+
 /// Normalize a command using a shell dialect proven by the caller.
 ///
 /// POSIX command names expressed with Bash ANSI-C quoting are decoded only at
@@ -5632,11 +5719,17 @@ pub fn normalize_command_in_dialect(cmd: &str, dialect: ShellDialect) -> Cow<'_,
     match dialect {
         ShellDialect::Posix | ShellDialect::Unknown => {
             let stripped = strip_wrapper_prefixes(cmd);
-            match stripped.normalized {
+            let normalized = match stripped.normalized {
                 Cow::Borrowed(command) => normalize_decoded_command(command, dialect),
                 Cow::Owned(command) => {
                     Cow::Owned(normalize_decoded_command(&command, dialect).into_owned())
                 }
+            };
+            match canonicalize_gnu_prefixed_tools(&normalized) {
+                Some(rewritten) => {
+                    Cow::Owned(apply_path_normalizers(&rewritten).unwrap_or(rewritten))
+                }
+                None => normalized,
             }
         }
         // `NAME=value command` and the wrapper vocabulary recognized by
