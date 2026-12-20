@@ -15701,6 +15701,47 @@ fn quoted_body_for_operator<'a>(
         .and_then(|(_, body)| command.get(body.clone()))
 }
 
+/// `command` with every inert heredoc body blanked, newlines kept, for a
+/// word-level scan of the statements of the shell reading `command`. A body
+/// is input to its command, not such a statement, and its quote characters
+/// are literal: an apostrophe in `it's` would otherwise open a quote that
+/// hides the reserved words after the body from the tokenizer (#634).
+///
+/// Inert means the shell does not expand it: a quoted delimiter, or a body
+/// with no `$` or backquote. `None` when an expanding body holds a quote
+/// character, since its expansions must stay visible and its quotes would
+/// still mislead the scan.
+pub(crate) fn blank_inert_heredoc_bodies(command: &str) -> Option<Cow<'_, str>> {
+    if !command.contains("<<") {
+        return Some(Cow::Borrowed(command));
+    }
+    let Some(heredocs) = active_heredocs(command) else {
+        return Some(Cow::Borrowed(command));
+    };
+    let mut inert = Vec::new();
+    for heredoc in &heredocs {
+        let ActiveHeredocBody::Heredoc {
+            body_start,
+            body_end,
+            delimiter_quoted,
+        } = heredoc.body
+        else {
+            continue;
+        };
+        let text = command.get(body_start..body_end)?;
+        if delimiter_quoted || !text.contains(['$', '`']) {
+            inert.push(body_start..body_end);
+        } else if text.contains(['\'', '"']) {
+            return None;
+        }
+    }
+    Some(if inert.is_empty() {
+        Cow::Borrowed(command)
+    } else {
+        Cow::Owned(blank_ranges(command, &inert))
+    })
+}
+
 /// `command` with every byte inside `ranges` (other than newlines) blanked.
 fn blank_ranges(command: &str, ranges: &[Range<usize>]) -> String {
     let mut outside = command.as_bytes().to_vec();

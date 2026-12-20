@@ -792,3 +792,149 @@ fn baseline_scope_and_effect_holes_stay_denied_issue_634() {
         assert_denied(&command);
     }
 }
+
+#[test]
+fn keyword_text_outside_command_position_keeps_the_binding_issue_634() {
+    for command in [
+        "echo done; L=/tmp/x/run.log; echo ok > $L",
+        "echo 'if'; L=/tmp/x/run.log; echo ok > $L",
+        r#"echo "fi" then; L=/tmp/x/run.log; echo ok > $L"#,
+        "printf %s case esac; S=/tmp/x; foo > $S/o 2> $S/e",
+    ] {
+        let (decision, rule) = hook(command);
+        assert_eq!(
+            decision, "allow",
+            "an argument that spells a reserved word is data: {command:?}: {rule}"
+        );
+    }
+    for command in [
+        // A real compound command can skip the assignment.
+        "if false; then L=/tmp/x/run.log; fi; echo ok > $L",
+        "true && if false; then L=/tmp/x; fi; echo ok > $L/log",
+        "time if false; then L=/tmp/x; fi; echo ok > $L/log",
+        "! if false; then L=/tmp/x; fi; echo ok > $L/log",
+        "sleep 1 & if false; then L=/tmp/x; fi; echo ok > $L/log",
+        "while false; do L=/tmp/x; done; echo ok > $L/log",
+        // bash's coproc and zsh's repeat open compound commands too.
+        "coproc for x do :; L=/tmp/x; done; echo ok > $L/log",
+        "repeat 0 do :; L=/tmp/x; done; echo ok > $L/log",
+        // An apostrophe in a body must not hide the loop after it.
+        ": <<'EOF'\nit's\nEOF\nfor x do echo \\'; L=/tmp/x; done; echo ok > $L/log",
+        ": <<EOF\nit's $HOME\nEOF\nfor x do echo \\'; L=/tmp/x; done; echo ok > $L/log",
+        // A quoted printf format is not read as data: `printf '-v' L` binds L.
+        "printf '%s\\n' case esac; L=/tmp/x; foo > $L/o",
+        // A trap can rebind the name before any later command.
+        "echo x; trap 'L=/etc/passwd' DEBUG; L=/tmp/x/run.log; echo ok > $L",
+        "'trap' 'L=/etc/passwd' DEBUG; L=/tmp/x/run.log; echo ok > $L",
+        "builtin trap 'L=/etc/passwd' DEBUG; L=/tmp/x/run.log; echo ok > $L",
+        // The argument rule does not reach a sensitive literal.
+        "echo done; L=/etc/passwd; echo ok > $L",
+    ] {
+        assert_denied(command);
+    }
+}
+
+#[test]
+fn bare_declarations_of_another_name_keep_the_binding_issue_634() {
+    for command in [
+        r#"S=/tmp/x; export files; echo ok > "$S/log""#,
+        r#"S=/tmp/x; unset files; echo ok > "$S/log""#,
+        r#"S=/tmp/x; readonly files; echo ok > "$S/log""#,
+        r#"S=/tmp/x; export files FOO=1; echo ok > "$S/log""#,
+        "export files; S=/tmp/x; foo > $S/o 2> $S/e",
+    ] {
+        let (decision, rule) = hook(command);
+        assert_eq!(
+            decision, "allow",
+            "a plain operand naming another variable leaves S alone: {command:?}: {rule}"
+        );
+    }
+    for command in [
+        r#"S=/tmp/x; unset S; echo ok > "$S/log""#,
+        r#"S=/tmp/x; unset files S; echo ok > "$S/log""#,
+        r#"S=/tmp/x; export -n S; echo ok > "$S/log""#,
+        r#"S=/tmp/x; unset -v files; echo ok > "$S/log""#,
+        r#"S=/tmp/x; unset files=1; echo ok > "$S/log""#,
+        "S=/tmp/x; unset IFS; echo ok > $S/log",
+        "S=/tmp/x; unset PATH; echo ok > $S/log",
+        r#"S=/tmp/x; declare -n files=S; files=/etc; echo ok > "$S/log""#,
+        r#"S=/tmp/x; export S=/etc; echo ok > "$S/passwd""#,
+        r#"S=/tmp/x; unset "$name"; echo ok > "$S/log""#,
+        r#"D=/etc; unset files; rm -rf "$D""#,
+        // zsh ties `manpath` to `MANPATH`: unsetting one empties the other.
+        r#"MANPATH=/tmp/x/man; unset manpath; rm -rf "$MANPATH/opt""#,
+        r#"MANPATH=/tmp/x/man; export manpath=/; rm -rf "$MANPATH/opt""#,
+    ] {
+        assert_denied(command);
+    }
+}
+
+#[test]
+fn quoted_heredoc_body_text_is_data_for_the_binding_issue_634() {
+    for command in [
+        "cat <<'EOF'\nprintf a >/tmp/x/y\nEOF\nD=/tmp/x; echo ok > $D/out.log",
+        "cat <<'EOF'\nprintf a\nEOF\nD=/tmp/x; echo ok > $D/out.log",
+        "D=/tmp/x; cat <<'EOF'\nD=/etc\nexport D\nEOF\necho ok > $D/out.log",
+        "cat <<\"EOF\" > /tmp/x/notes\nunset D; printf -v D /etc\nEOF\nD=/tmp/x; echo ok > $D/out.log",
+    ] {
+        let (decision, rule) = hook(command);
+        assert_eq!(
+            decision, "allow",
+            "a quoted heredoc body is data, not shell: {command:?}: {rule}"
+        );
+    }
+    for command in [
+        // The receiver runs or reads the body in this shell.
+        "D=/tmp/x; . /dev/stdin <<'EOF'\nD=/etc\nEOF\necho ok > $D/passwd",
+        "D=/tmp/x; source /dev/stdin <<'EOF'\nprintf -v D /etc\nEOF\necho ok > $D/passwd",
+        "D=/tmp/x; mapfile D <<'EOF'\n/etc\nEOF\necho ok > $D/passwd",
+        "D=/tmp/x; read -r D <<'EOF'\n/etc\nEOF\necho ok > $D/passwd",
+        "D=/tmp/x; while read -r D; do :; done <<'EOF'\n/etc\nEOF\necho ok > $D/passwd",
+        "D=/tmp/x; eval \"$(cat <<'EOF'\nD=/etc\nEOF\n)\"; echo ok > $D/passwd",
+        // The receiver is still found behind a case arm, a spaced redirect
+        // or a zsh precommand modifier.
+        "D=/tmp/x; case x in x) . /dev/stdin;; esac <<'EOF'\nD=/etc\nEOF\necho ok > $D/passwd",
+        "D=/tmp/x; case x in x) . /dev/stdin;; esac <<'EOF'\nD=$HOME\nEOF\nrm -rf \"$D\"",
+        "D=/tmp/x\n< /dev/null . /dev/stdin <<'EOF'\nD=/etc\nEOF\necho ok > $D/passwd",
+        "D=/tmp/x\n2> /dev/null source /dev/stdin <<'EOF'\nD=/etc\nEOF\necho ok > $D/passwd",
+        "D=/tmp/x\nnoglob source /dev/stdin <<'EOF'\nD=/etc\nEOF\necho ok > $D/passwd",
+        "D=/tmp/x\nemulate sh -c '. /dev/stdin' <<'EOF'\nD=/etc\nEOF\necho ok > $D/passwd",
+        "D=/tmp/x; case x in x) read -r D;; esac <<'EOF'\n/etc\nEOF\necho ok > $D/passwd",
+        "D=/tmp/x; case \"a b\" in x) read -r D;; esac <<'EOF'\n/etc\nEOF\necho ok > $D/passwd",
+        // zsh's `print -v` assigns like `printf -v`.
+        "D=/tmp/x; print -v D /etc; echo ok > $D/passwd",
+        // An unquoted body is expanded by this shell.
+        "D=/tmp/x; cat <<EOF\n$((D=0))\nEOF\necho ok > $D/passwd",
+    ] {
+        assert_denied(command);
+    }
+}
+
+#[test]
+fn descriptor_duplication_does_not_break_an_and_list_issue_634() {
+    for command in [
+        "echo a && L=/tmp/x && echo b 2>&1 && echo c > $L/log",
+        "echo a && L=/tmp/x && echo b >&2 && echo c > $L/log",
+        "echo a && L=/tmp/x && echo b 2>&1 >&2 && echo c > $L/log",
+        "echo a && L=/tmp/x && echo b <&0 && echo c > $L/log",
+    ] {
+        let (decision, rule) = hook(command);
+        assert_eq!(
+            decision, "allow",
+            "`&` after `>` or `<` duplicates a descriptor: {command:?}: {rule}"
+        );
+    }
+    for command in [
+        // A background job or another list operator can still skip the binding.
+        "echo a && L=/tmp/x && echo b & echo c > $L/log",
+        "echo a && L=/tmp/x && echo b 2>&1 & echo c > $L/log",
+        "echo a && L=/tmp/x && echo b 2>&1; echo c > $L/log",
+        "echo a && L=/tmp/x || echo b 2>&1 && echo c > $L/log",
+        "false && L=/tmp/x && echo b 2>&1 & echo c > $L/log",
+        "echo a && L=/etc && echo b 2>&1 && echo c > $L/passwd",
+        // An escaped `\>` is a literal, so the `&` after it backgrounds.
+        "false && L=/tmp/x && echo \\>& true && echo ok > $L/log",
+    ] {
+        assert_denied(command);
+    }
+}

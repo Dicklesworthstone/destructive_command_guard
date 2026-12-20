@@ -18236,6 +18236,9 @@ fn modeled_posix_invocation_may_mutate_bindings(command: &str) -> bool {
                     | "select"
                     | "trap"
                     | "alias"
+                    | "case"
+                    | "emulate"
+                    | "print"
             ),
         }
         // Arithmetic and parameter expansions can also assign in the parent
@@ -35736,35 +35739,79 @@ fn literal_pid_redirect_value(token: &str) -> Option<String> {
 /// The scalar redirect proof models simple lists, not branches, functions,
 /// loops, or execution-scope changes. Check both the binding site and any
 /// additional derived use; literal loop scope has its own bounded AST proof.
+///
+/// A reserved word (`if`, `done`, `case`, …) opens or closes a compound
+/// command only where the shell reads a command: unquoted, first in a
+/// command, or after another reserved word or `!` (#634). As an argument
+/// (`echo done`) or quoted (`echo 'if'`) it is data. Grouping punctuation,
+/// `trap` and `alias` are refused wherever they appear, quoted or not: a
+/// quoted command word still names the builtin, and `builtin trap` puts it
+/// after another word.
+///
+/// The text is scanned twice: as written, and with the heredoc bodies the
+/// shell does not expand blanked, since a quote character in a body (`it's`)
+/// would hide the reserved words after it from the tokenizer. Either scan
+/// refusing refuses, so the blanked view never hides a word the raw scan
+/// sees. An expanding body with a quote character refuses.
 fn redirect_proof_has_simple_scope(source: &str) -> bool {
+    let Some(blanked) = crate::heredoc::blank_inert_heredoc_bodies(source) else {
+        return false;
+    };
+    tokens_have_simple_scope(source)
+        && (matches!(blanked, Cow::Borrowed(_)) || tokens_have_simple_scope(&blanked))
+}
+
+/// The token scan behind [`redirect_proof_has_simple_scope`].
+fn tokens_have_simple_scope(source: &str) -> bool {
+    let mut command_position = true;
     tokenize_for_shell_dialect(source, ShellDialect::Posix)
         .iter()
         .all(|token| {
             let Some(word) = token.text(source) else {
                 return false;
             };
-            !matches!(
-                dequoted_command_word(word).as_ref(),
-                "(" | ")"
-                    | "{"
-                    | "}"
-                    | "if"
-                    | "then"
-                    | "elif"
-                    | "else"
-                    | "fi"
-                    | "for"
-                    | "select"
-                    | "while"
-                    | "until"
-                    | "do"
-                    | "done"
-                    | "case"
-                    | "esac"
-                    | "function"
-                    | "trap"
-                    | "alias"
-            )
+            if token.kind == NormalizeTokenKind::Separator {
+                command_position = !redirect_operator_ampersand(source, token.byte_range.start);
+                return !matches!(word, "(" | ")");
+            }
+            let dequoted = dequoted_command_word(word);
+            if matches!(dequoted.as_ref(), "{" | "}" | "trap" | "alias") {
+                return false;
+            }
+            let unquoted = dequoted.as_ref() == word;
+            let reserved = unquoted
+                && matches!(
+                    word,
+                    "if" | "then"
+                        | "elif"
+                        | "else"
+                        | "fi"
+                        | "for"
+                        | "select"
+                        | "while"
+                        | "until"
+                        | "do"
+                        | "done"
+                        | "case"
+                        | "esac"
+                        | "function"
+                        // bash's `coproc` and zsh's loops open compound
+                        // commands too.
+                        | "coproc"
+                        | "repeat"
+                        | "foreach"
+                );
+            if reserved && command_position {
+                return false;
+            }
+            // An assignment prefix, `!` and `time` leave the next word in
+            // command position; any other word is a command or an argument.
+            command_position = command_position
+                && (unquoted
+                    && (word == "!"
+                        || word == "time"
+                        || crate::normalize::is_env_assignment(word)));
+            true
         })
 }
 
@@ -35785,8 +35832,34 @@ fn conditional_binding_dominates_redirect(source: &str, end: usize, use_start: u
         && tokens.last().and_then(|token| token.text(tail)) == Some("&&")
         && tokens
             .iter()
-            .filter(|token| token.kind == NormalizeTokenKind::Separator)
+            .filter(|token| {
+                token.kind == NormalizeTokenKind::Separator
+                    && !redirect_operator_ampersand(tail, token.byte_range.start)
+            })
             .all(|token| token.text(tail) == Some("&&"))
+}
+
+/// Whether the `&` at `at` belongs to a descriptor duplication (`2>&1`,
+/// `>&2`, `<&0`, `>&-`) rather than ending a command. The tokenizer splits it
+/// off as a separator; directly after `>` or `<` it never starts a background
+/// job (#634). An escaped `\>` is a literal character, so the `&` after it
+/// does.
+fn redirect_operator_ampersand(source: &str, at: usize) -> bool {
+    let bytes = source.as_bytes();
+    let Some(operator) = at.checked_sub(1) else {
+        return false;
+    };
+    let escapes = bytes[..operator.min(bytes.len())]
+        .iter()
+        .rev()
+        .take_while(|byte| **byte == b'\\')
+        .count();
+    bytes.get(at) == Some(&b'&')
+        && bytes.get(at + 1) != Some(&b'&')
+        && bytes
+            .get(operator)
+            .is_some_and(|byte| matches!(byte, b'>' | b'<'))
+        && escapes % 2 == 0
 }
 
 #[derive(Clone, Copy)]
@@ -36432,9 +36505,25 @@ fn resolve_variable_bindings(
     // backgrounded, parse once for every candidate in this proof, including
     // the conditional-binding extensions below.
     let binding_scopes = parent_shell_binding_scopes(source);
+    // A quoted heredoc body (`<<'EOF'`) is data: the shell expands nothing in
+    // it, so its lines can neither bind the name nor run a builtin here. A
+    // command that runs the body in this shell (`. /dev/stdin`, `source`,
+    // `eval "$(cat …)"`, `read`, `mapfile`) is a segment of its own and is
+    // judged there. An unquoted body stays in the checks: its expansions can
+    // assign (#634).
+    let quoted_heredoc_bodies: Vec<Range<usize>> = heredoc_bodies
+        .iter()
+        .filter_map(|(_, operator)| crate::heredoc::quoted_heredoc_body_at(source, *operator))
+        .collect();
     let mut values: Option<Vec<String>> = None;
     for &(start, end) in segment_ranges {
         if end > segment_start {
+            continue;
+        }
+        if quoted_heredoc_bodies
+            .iter()
+            .any(|body| body.start <= start && end <= body.end)
+        {
             continue;
         }
         let segment = source.get(start..end).map(str::trim)?;
@@ -36844,6 +36933,12 @@ fn segment_may_rebind_variable(
                 | "unset"
                 | "getopts"
                 | "select"
+                // A `case` whose arm `hazard_first_word` could not read,
+                // zsh's `emulate -c` (evaluates its string like `eval`)
+                // and zsh's `print -v NAME` (#634 review).
+                | "case"
+                | "emulate"
+                | "print"
         ),
     };
     // A changed IFS alters how an unquoted use word-splits, which the
@@ -36862,25 +36957,37 @@ fn segment_may_rebind_variable(
 /// binding effect. Never infer this from stripped argv: the caller supplies
 /// the complete original statement. Options, dynamic names/values, array or
 /// append assignments, and shell configuration changes remain hazards.
+///
+/// A plain name operand of another variable has a known effect too (#634):
+/// `export files`, `readonly files`, `declare files` and `unset files` change
+/// the attributes or the value of `files` only, never the value of `name`.
+/// `unset` takes no assignments. Like the rest of the binding model this
+/// assumes no inherited name references. A name that differs from `name` only
+/// in case is refused, for zsh's tied parameters.
 fn literal_declaration_preserves_variable(segment: &str, name: &str) -> bool {
     let Some(words) = split_assignment_words(segment) else {
         return false;
     };
     let [
-        "export" | "readonly" | "declare" | "typeset",
-        assignments @ ..,
+        keyword @ ("export" | "readonly" | "declare" | "typeset" | "unset"),
+        operands @ ..,
     ] = words.as_slice()
     else {
         return false;
     };
-    !assignments.is_empty()
-        && assignments.iter().all(|word| {
-            let Some((assigned, raw)) = posix_scalar_assignment(word) else {
-                return false;
-            };
-            assigned != name
-                && !shell_configuration_variable(assigned)
-                && literal_assignment_value(raw).is_some()
+    !operands.is_empty()
+        && operands.iter().all(|word| {
+            if let Some((assigned, raw)) = posix_scalar_assignment(word) {
+                return *keyword != "unset"
+                    && !assigned.eq_ignore_ascii_case(name)
+                    && !shell_configuration_variable(assigned)
+                    && literal_assignment_value(raw).is_some();
+            }
+            // zsh ties a lowercase array to its uppercase scalar (`manpath`
+            // and `MANPATH`), so another spelling of the name is the name.
+            is_valid_posix_identifier(word)
+                && !word.eq_ignore_ascii_case(name)
+                && !shell_configuration_variable(word)
         })
 }
 
@@ -36939,7 +37046,8 @@ fn shell_maintained_posix_variable(name: &str) -> bool {
 /// the parent shell (v0.9.1 review false negative — `while read f; …` was
 /// invisible to the first-word hazard scan).
 fn hazard_first_word(segment: &str) -> Cow<'_, str> {
-    for word in segment.split_ascii_whitespace() {
+    let mut words = segment.split_ascii_whitespace();
+    while let Some(word) = words.next() {
         // A subshell opens like a brace group: `( read f` and `(read f` still
         // run `read` on the variable the rest of that subshell uses (#702).
         let word = word.trim_start_matches('(');
@@ -36957,6 +37065,11 @@ fn hazard_first_word(segment: &str) -> Cow<'_, str> {
                     | "command"
                     | "builtin"
                     | "time"
+                    // zsh precommand modifiers and bash's `coproc` also come
+                    // before the command they run (#634).
+                    | "noglob"
+                    | "nocorrect"
+                    | "coproc"
             )
             // A redirection and an environment assignment may both precede the
             // command word, and neither changes which command runs:
@@ -36965,11 +37078,52 @@ fn hazard_first_word(segment: &str) -> Cow<'_, str> {
             // nothing, because neither shape can itself be a mutator name.
             || word_is_redirect_or_assignment_prefix(word)
         {
+            // An operator written apart from its target (`< /dev/null . f`)
+            // is followed by the target, which is not the command either.
+            if word_is_bare_redirect_operator(word) {
+                words.next();
+            }
             continue;
+        }
+        // `case WORD in PATTERN) cmd` runs `cmd`: skip to the pattern's `)`.
+        if word == "case" {
+            words.next();
+            if words.next() != Some("in") {
+                return Cow::Borrowed(word);
+            }
+            for pattern in words.by_ref() {
+                if let Some(close) = pattern.find(')') {
+                    let rest = &pattern[close + 1..];
+                    if !rest.is_empty() {
+                        return dequoted_command_word(rest);
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        // A later arm starts with its pattern: `y) cmd`, `(y) cmd`, `y)cmd`.
+        if !word.contains(['$', '`'])
+            && let Some(close) = word.find(')')
+        {
+            let rest = &word[close + 1..];
+            if rest.is_empty() {
+                continue;
+            }
+            return dequoted_command_word(rest);
         }
         return dequoted_command_word(word);
     }
     Cow::Borrowed("")
+}
+
+/// A redirection operator with no target attached: `<`, `>`, `2>`, `>>`,
+/// `&>`, `>&`, `<<<`.
+fn word_is_bare_redirect_operator(word: &str) -> bool {
+    let operator = word.trim_start_matches(|c: char| c.is_ascii_digit());
+    !operator.is_empty()
+        && operator.contains(['<', '>'])
+        && operator.chars().all(|c| matches!(c, '<' | '>' | '&' | '|'))
 }
 
 /// Whether a word sits before the command word without being it: a redirection
