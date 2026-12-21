@@ -546,7 +546,7 @@ risk_acknowledged = true
 
 **Pack ID:** `careful_company_running_windows.tunnel`
 
-Blocks channels that expose the workstation or bypass network inspection: ngrok, cloudflared, devtunnel/`code tunnel`, localtunnel, `tailscale funnel`, `ssh -R`/`-D` reverse and SOCKS forwards, chisel/frp/gost/zrok/bore, ncat/netcat/socat, PowerShell raw sockets, `netsh interface portproxy`, DNS tunnels (dnscat2/iodine), out-of-band callback domains, and DNS labels long enough to be carrying encoded data.
+Blocks channels that expose the workstation or bypass network inspection: ngrok, cloudflared, devtunnel/`code tunnel`, localtunnel, `tailscale funnel`, `ssh -R`/`-D` reverse and SOCKS forwards, chisel/frp/gost/zrok/bore, ncat/netcat/socat, an interactive shell on `/dev/tcp`, PowerShell raw sockets, `netsh interface portproxy`, DNS tunnels (dnscat2/iodine), out-of-band callback domains, and DNS labels long enough to be carrying encoded data.
 
 ### Keywords
 
@@ -600,6 +600,8 @@ Commands containing these keywords are checked against this pack:
 - `udpclient`
 - `ClientWebSocket`
 - `clientwebsocket`
+- `/dev/tcp/`
+- `/dev/udp/`
 - `portproxy`
 - `PORTPROXY`
 - `ssh`
@@ -659,6 +661,7 @@ These patterns match potentially destructive commands:
 | `netcat-exec-backdoor` | netcat with an exec option hands a network connection to a local program. | high |
 | `netcat-raw-socket` | netcat sends arbitrary bytes to an arbitrary host and port. | high |
 | `socat-relay` | socat relays data between a local file or process and a remote socket. | high |
+| `shell-dev-tcp-socket` | An interactive shell redirected to /dev/tcp or /dev/udp hands this machine to a remote host. | high |
 | `powershell-raw-socket` | PowerShell raw sockets send arbitrary bytes outside any inspectable protocol. | high |
 | `dns-tunnel-tool` | dnscat2/iodine and similar tools tunnel data over DNS queries. | high |
 | `out-of-band-callback-domain` | Out-of-band callback domains record data encoded into a DNS lookup or HTTP request. | high |
