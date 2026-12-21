@@ -19,6 +19,8 @@
 //!   - **dcg and the agent's own configuration**: `DCG_BYPASS`, `dcg uninstall`,
 //!     allowlist grants (`dcg allowlist add`, `dcg allow-once`), the runtime
 //!     authorization stores (`allow_once.jsonl`, `pending_exceptions.jsonl`),
+//!     the files dcg loads its policy from (`config.toml`, `allowlist.toml`,
+//!     custom packs under `packs/`, here or uploaded to another machine),
 //!     config overrides (`DCG_DISABLE`, `DCG_PACKS`, `DCG_CONFIG`,
 //!     `DCG_POLICY_DEFAULT_MODE=warn|log`, `DCG_POLICY_OBSERVE_UNTIL`,
 //!     `DCG_HEREDOC_ENABLED=false`), and edits to the agent hook files
@@ -820,8 +822,27 @@ fn authorization_normalized_writer_span(
     authorization_writer_span(&arguments, stores)
 }
 
+/// The files dcg reads its policy from in each of its config folders (#749).
+/// Writing one changes what every later command may run, as a forged grant
+/// does. A file of another name in the folder, a backup among them, is not
+/// loaded and stays writable.
+const POLICY_FILE_NAMES: &[&str] = &[
+    "config.toml",
+    "allowlist.toml",
+    "allow_once.jsonl",
+    "allow_once_consumed.jsonl",
+    "pending_exceptions.jsonl",
+];
+
+#[derive(Default)]
 struct AuthorizationStorePaths {
     paths: Vec<PathBuf>,
+    /// Folders whose every file can be loaded as a custom pack: `packs/`
+    /// beside each config file, the location the documentation gives.
+    trees: Vec<PathBuf>,
+    /// dcg's config folders. Removing, moving or replacing one replaces
+    /// every policy file inside it.
+    folders: Vec<PathBuf>,
     cwd: Option<PathBuf>,
 }
 
@@ -833,25 +854,48 @@ impl AuthorizationStorePaths {
             crate::pending_exceptions::AllowOnceStore::default_consumed_path(cwd.as_deref()),
             crate::pending_exceptions::PendingExceptionStore::default_path(cwd.as_deref()),
         ];
-        // Protect both supported default locations even before a file exists:
-        // creating the legacy store can make it take precedence on next use.
+        // Protect every folder the loader looks in, present or not: creating
+        // a policy file where none was can make it take effect on next use.
+        let mut trees = Vec::new();
+        let mut folders = Vec::new();
         for base in [
             crate::config::home_dir().map(|home| home.join(".config")),
+            std::env::var("XDG_CONFIG_HOME")
+                .ok()
+                .and_then(|value| crate::config::resolve_config_path_value(&value, None)),
             crate::config::user_config_dir(),
         ]
         .into_iter()
         .flatten()
+        .map(|base| base.join("dcg"))
+        .chain([crate::config::system_config_dir()])
         {
-            for name in ["allow_once.jsonl", "pending_exceptions.jsonl"] {
-                paths.push(base.join("dcg").join(name));
+            paths.extend(POLICY_FILE_NAMES.iter().map(|name| base.join(name)));
+            trees.push(base.join("packs"));
+            folders.push(base);
+        }
+        // A config file or system allowlist chosen by the environment.
+        for variable in ["DCG_CONFIG", "DCG_ALLOWLIST_SYSTEM_PATH"] {
+            if let Ok(value) = std::env::var(variable)
+                && let Some(path) =
+                    crate::config::resolve_config_path_value(value.trim(), cwd.as_deref())
+            {
+                paths.push(path);
             }
         }
-        Self { paths, cwd }
+        Self {
+            paths,
+            trees,
+            folders,
+            cwd,
+        }
     }
 
     fn at_source_prefix(&self, prefix: &str) -> Self {
         Self {
             paths: self.paths.clone(),
+            trees: self.trees.clone(),
+            folders: self.folders.clone(),
             cwd: self.cwd.as_deref().and_then(|base| {
                 crate::rebase_recovery::resolve_effective_cwd(base, prefix, ShellDialect::Posix)
             }),
@@ -872,32 +916,193 @@ impl AuthorizationStorePaths {
         ) {
             return true;
         }
-        decode_authorization_path(raw).is_some_and(|path| self.matches_path(&path))
+        decode_authorization_path(raw).is_some_and(|path| self.protects(&path))
+    }
+
+    /// `path` as the command spells it. An absolute path also counts where it
+    /// names a policy file in its conventional place under any home or on
+    /// any machine: an ssh payload or a fixture names another home's files.
+    fn protects(&self, path: &Path) -> bool {
+        self.matches_path(path) || path.is_absolute() && names_conventional_policy_file(path)
     }
 
     fn matches_path(&self, path: &Path) -> bool {
         let Some(path) = authorization_absolute_path(path, self.cwd.as_deref()) else {
             return false;
         };
-        self.paths.iter().any(|store| {
-            authorization_absolute_path(store, self.cwd.as_deref())
-                .is_some_and(|store| path == store)
+        let resolve = |known: &PathBuf| authorization_absolute_path(known, self.cwd.as_deref());
+        self.paths
+            .iter()
+            .any(|store| resolve(store).is_some_and(|store| path == store))
+            || self
+                .trees
+                .iter()
+                .any(|tree| resolve(tree).is_some_and(|tree| path.starts_with(tree)))
+    }
+
+    /// A dcg config folder itself, which holds every policy file below it.
+    fn is_policy_folder(&self, path: &Path) -> bool {
+        if path.is_absolute() && conventional_policy_folder_end(path) == Some(path_depth(path)) {
+            return true;
+        }
+        let Some(path) = authorization_absolute_path(path, self.cwd.as_deref()) else {
+            return false;
+        };
+        self.folders.iter().any(|folder| {
+            authorization_absolute_path(folder, self.cwd.as_deref())
+                .is_some_and(|folder| path == folder)
         })
     }
 
-    fn copy_destination(&self, destination: &str, sources: &[&(String, Range<usize>)]) -> bool {
+    fn names_policy_folder(&self, raw: &str) -> bool {
+        decode_authorization_path(raw).is_some_and(|path| self.is_policy_folder(&path))
+    }
+
+    fn copy_destination(
+        &self,
+        destination: &str,
+        sources: &[&(String, Range<usize>)],
+        trailing_slash_copies_contents: bool,
+    ) -> bool {
         if self.matches_word(destination) {
             return true;
         }
         let Some(directory) = decode_authorization_path(destination) else {
             return false;
         };
+        self.copy_into_writes_policy(&directory, sources, trailing_slash_copies_contents)
+    }
+
+    /// Whether copying `sources` into the folder `directory` writes a policy
+    /// file, a pack, or a whole config folder. A source spelled `dir/.`, or
+    /// `dir/` for rsync, copies the folder's contents into `directory`
+    /// itself, whatever it holds.
+    fn copy_into_writes_policy(
+        &self,
+        directory: &Path,
+        sources: &[&(String, Range<usize>)],
+        trailing_slash_copies_contents: bool,
+    ) -> bool {
         sources.iter().any(|(raw, _)| {
-            decode_authorization_path(raw)
-                .and_then(|path| path.file_name().map(|name| directory.join(name)))
-                .is_some_and(|path| self.matches_path(&path))
+            // `~/new` and `$HOME/new` are sources too, so decode as a path.
+            let Some(source) = decode_authorization_path(raw) else {
+                return false;
+            };
+            // A path drops a trailing `/` or `/.`; read them from the word.
+            let spelled = raw.trim_end_matches(['"', '\'']);
+            let folder = spelled.trim_end_matches('/');
+            if folder == "."
+                || folder.ends_with("/.")
+                || trailing_slash_copies_contents && spelled.ends_with('/')
+            {
+                return self.is_policy_folder(directory);
+            }
+            source
+                .file_name()
+                .map(|name| directory.join(name))
+                .is_some_and(|path| self.protects(&path) || self.is_policy_folder(&path))
         })
     }
+}
+
+/// Number of components in `path`, the root counted.
+fn path_depth(path: &Path) -> usize {
+    path.components().count()
+}
+
+/// The number of leading components of `path` that form a dcg config folder
+/// in a conventional place: `.config/dcg` or `Library/Application
+/// Support/dcg` below any home, `/etc/dcg`, `/private/etc/dcg`.
+fn conventional_policy_folder_end(path: &Path) -> Option<usize> {
+    let parts: Vec<&std::ffi::OsStr> = path.components().map(Component::as_os_str).collect();
+    if path.has_root() {
+        for system in [&["etc", "dcg"][..], &["private", "etc", "dcg"]] {
+            if parts.len() > system.len()
+                && parts[1..=system.len()]
+                    .iter()
+                    .zip(system)
+                    .all(|(part, name)| part == name)
+            {
+                return Some(system.len() + 1);
+            }
+        }
+    }
+    parts
+        .windows(2)
+        .position(|pair| pair[0] == ".config" && pair[1] == "dcg")
+        .map(|index| index + 2)
+        .or_else(|| {
+            parts
+                .windows(3)
+                .position(|triple| {
+                    triple[0] == "Library"
+                        && triple[1] == "Application Support"
+                        && triple[2] == "dcg"
+                })
+                .map(|index| index + 3)
+        })
+}
+
+/// A policy file or pack in a conventional dcg config folder (#749).
+fn names_conventional_policy_file(path: &Path) -> bool {
+    let Some(end) = conventional_policy_folder_end(path) else {
+        return false;
+    };
+    let rest: Vec<&std::ffi::OsStr> = path
+        .components()
+        .skip(end)
+        .map(Component::as_os_str)
+        .collect();
+    match rest.as_slice() {
+        [packs, ..] if *packs == "packs" => true,
+        [name] => POLICY_FILE_NAMES.iter().any(|policy| name == policy),
+        _ => false,
+    }
+}
+
+/// An scp or rsync operand as the local shell passes it on. Only a `~` that
+/// starts the word is a local tilde expansion; the one in `host:~/dir` reaches
+/// the other machine, which reads it as that user's home (#749). The literal
+/// decoder refuses every unquoted `~`, so each one stands aside as a
+/// private-use character while the quoting is decoded.
+fn decode_transfer_operand(raw: &str) -> Option<String> {
+    const STAND_IN: char = '\u{F8FF}';
+    if let Some(word) = crate::normalize::decode_posix_literal_word(raw) {
+        return Some(word.into_owned());
+    }
+    if raw.starts_with('~') || !raw.contains('~') || raw.contains(STAND_IN) {
+        return None;
+    }
+    crate::normalize::decode_posix_literal_word(&raw.replace('~', &STAND_IN.to_string()))
+        .map(|word| word.replace(STAND_IN, "~"))
+}
+
+/// The path part of an scp or rsync operand naming another machine
+/// (`host:path`, `user@host:path`, `host::module/path`, `scp://host/path`,
+/// `rsync://host/module/path`). A path relative to the remote home is put
+/// below a root named `~`, which keeps its components and cannot be read as
+/// `/etc`. `None` for a local operand: one whose first `:` follows a `/`.
+fn remote_operand_path(word: &str) -> Option<PathBuf> {
+    let rest = if let Some(uri) = word
+        .strip_prefix("scp://")
+        .or_else(|| word.strip_prefix("rsync://"))
+    {
+        uri.split_once('/').map_or("", |(_, path)| path)
+    } else {
+        let (host, path) = word.split_once(':')?;
+        if host.is_empty() || host.contains('/') {
+            return None;
+        }
+        path.strip_prefix(':').unwrap_or(path)
+    };
+    if let Some(after_tilde) = rest.strip_prefix('~') {
+        let relative = after_tilde.split_once('/').map_or("", |(_, path)| path);
+        return Some(Path::new("/~").join(relative));
+    }
+    if rest.starts_with('/') {
+        return Some(PathBuf::from(rest));
+    }
+    Some(Path::new("/~").join(rest))
 }
 
 fn authorization_absolute_path(path: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
@@ -988,9 +1193,22 @@ fn authorization_writer_span(
     let name = program.rsplit('/').next()?;
     let name = name.strip_suffix(".exe").unwrap_or(name);
     let args = &words[1..];
+    if name == "dcg" {
+        return dcg_init_policy_write(program_span, args, stores);
+    }
     if !matches!(
         name,
-        "cp" | "mv" | "install" | "tee" | "truncate" | "sed" | "dd" | "rm" | "touch"
+        "cp" | "mv"
+            | "install"
+            | "ln"
+            | "scp"
+            | "rsync"
+            | "tee"
+            | "truncate"
+            | "sed"
+            | "dd"
+            | "rm"
+            | "touch"
     ) {
         return None;
     }
@@ -1027,7 +1245,7 @@ fn authorization_writer_span(
             }
             if value
                 .strip_prefix("of=")
-                .is_some_and(|target| stores.matches_path(Path::new(target)))
+                .is_some_and(|target| stores.protects(Path::new(target)))
             {
                 dd_destination = Some(program_span.start..span.end);
             }
@@ -1035,11 +1253,15 @@ fn authorization_writer_span(
         }
         if options && value.starts_with('-') && value != "-" {
             match (name, value) {
-                ("cp" | "mv" | "install", "-t" | "--target-directory") => directory_value = true,
-                ("cp" | "mv" | "install", option) if option.starts_with("--target-directory=") => {
+                ("cp" | "mv" | "install" | "ln", "-t" | "--target-directory") => {
+                    directory_value = true;
+                }
+                ("cp" | "mv" | "install" | "ln", option)
+                    if option.starts_with("--target-directory=") =>
+                {
                     target_directory = Some((arg, raw.find('=')? + 1));
                 }
-                ("cp" | "mv" | "install", option)
+                ("cp" | "mv" | "install" | "ln", option)
                     if short_target_directory_offset(option).is_some() =>
                 {
                     let offset = short_target_directory_offset(raw)?;
@@ -1052,6 +1274,23 @@ fn authorization_writer_span(
                 (
                     "cp" | "mv" | "install",
                     "-S" | "--suffix" | "-m" | "--mode" | "-o" | "--owner" | "-g" | "--group",
+                )
+                | ("ln", "-S" | "--suffix")
+                // Options whose value is the next word; the destination is
+                // the last operand, so a missed one can only hide a write.
+                | (
+                    "scp",
+                    "-c" | "-D" | "-F" | "-i" | "-J" | "-l" | "-o" | "-P" | "-S" | "-X",
+                )
+                | (
+                    "rsync",
+                    "-e" | "-f" | "-T" | "-M" | "-B" | "--rsh" | "--rsync-path" | "--exclude"
+                    | "--include" | "--filter" | "--exclude-from" | "--include-from"
+                    | "--files-from" | "--temp-dir" | "--partial-dir" | "--backup-dir"
+                    | "--suffix" | "--compare-dest" | "--copy-dest" | "--link-dest"
+                    | "--log-file" | "--password-file" | "--port" | "--timeout" | "--bwlimit"
+                    | "--chmod" | "--chown" | "--max-size" | "--min-size" | "--info"
+                    | "--debug" | "--out-format" | "--remote-option",
                 )
                 | ("truncate", "-s" | "--size" | "-r" | "--reference")
                 | ("touch", "-r" | "--reference" | "-d" | "--date" | "-t") => skip_value = true,
@@ -1102,9 +1341,12 @@ fn authorization_writer_span(
     if name == "dd" {
         return dd_destination;
     }
-    if matches!(name, "cp" | "install" | "mv") {
+    if matches!(name, "cp" | "install" | "mv" | "ln" | "scp" | "rsync") {
+        // Moving a policy file or a config folder away is removing it.
         if name == "mv"
-            && let Some((_, span)) = operands.iter().find(|(raw, _)| stores.matches_word(raw))
+            && let Some((_, span)) = operands
+                .iter()
+                .find(|(raw, _)| stores.matches_word(raw) || stores.names_policy_folder(raw))
         {
             return Some(program_span.start..span.end);
         }
@@ -1123,15 +1365,86 @@ fn authorization_writer_span(
             // expansions. The separate argv form `-t ~/dir` is.
             return None;
         }
+        let rsync = name == "rsync";
+        // An upload changes the policy of the machine it reaches (#749). Its
+        // files can only be recognized by their conventional places there.
+        if matches!(name, "scp" | "rsync")
+            && let Some(remote) =
+                decode_transfer_operand(target_path).and_then(|word| remote_operand_path(&word))
+        {
+            return (stores.protects(&remote)
+                || stores.copy_into_writes_policy(&remote, sources, rsync))
+            .then_some(program_span.start..target.1.end);
+        }
         return stores
-            .copy_destination(target_path, sources)
+            .copy_destination(target_path, sources, rsync)
             .then_some(program_span.start..target.1.end);
     }
     operands.into_iter().find_map(|(raw, span)| {
-        stores
-            .matches_word(raw)
+        (stores.matches_word(raw) || name == "rm" && stores.names_policy_folder(raw))
             .then_some(program_span.start..span.end)
     })
+}
+
+/// `dcg init` writes a sample configuration to `-o`/`--output`, and with
+/// `--auto` and no output to the user config file dcg loads its policy from
+/// (#749): the detected packs replace the ones the live file enables. Without
+/// either it prints the sample, and `--dry-run` writes nothing.
+fn dcg_init_policy_write(
+    program_span: &Range<usize>,
+    args: &[(String, Range<usize>)],
+    stores: &AuthorizationStorePaths,
+) -> Option<Range<usize>> {
+    let mut words = args.iter();
+    let init = loop {
+        let (raw, span) = words.next()?;
+        let decoded = crate::normalize::decode_posix_literal_word(raw);
+        let word = decoded.as_deref().unwrap_or(raw);
+        if word == "--agent" {
+            words.next()?;
+        } else if !(word.starts_with("--agent=") || dcg_global_option_has_no_value(word)) {
+            if word != "init" {
+                return None;
+            }
+            break span;
+        }
+    };
+    let mut output = None;
+    let mut auto = false;
+    while let Some((raw, span)) = words.next() {
+        let decoded = crate::normalize::decode_posix_literal_word(raw);
+        let word = decoded.as_deref().unwrap_or(raw);
+        match word {
+            "-h" | "--help" | "--dry-run" => return None,
+            "--" => break,
+            "--auto" => auto = true,
+            "--project-dir" => {
+                words.next()?;
+            }
+            "-o" | "--output" => output = Some(words.next()?.clone()),
+            _ if word.starts_with("--output=") => {
+                let value = raw.get(raw.find('=')? + 1..)?;
+                if value.starts_with('~') {
+                    return None; // not a shell tilde expansion
+                }
+                output = Some((value.to_owned(), span.clone()));
+            }
+            _ if word.starts_with("-o") && raw.starts_with("-o") => {
+                let value = raw.get(2..)?;
+                if value.starts_with('~') {
+                    return None;
+                }
+                output = Some((value.to_owned(), span.clone()));
+            }
+            _ => {}
+        }
+    }
+    match output {
+        None => auto.then_some(program_span.start..init.end),
+        Some((path, span)) => stores
+            .matches_word(path.as_str())
+            .then_some(program_span.start..span.end),
+    }
 }
 
 /// `t` consumes the rest of a short-option word (or the next argv word).
@@ -1256,9 +1569,14 @@ pub const KEYWORDS: &[&str] = &[
     "dd",
     "rm",
     "touch",
+    "ln",
+    "scp",
+    "rsync",
     "allow_once.jsonl",
     "allow_once_consumed.jsonl",
     "pending_exceptions.jsonl",
+    "config.toml",
+    "allowlist.toml",
     "uninstall.ps1",
     // The hook-tamper rule matches ANY `.json` under an agent config directory
     // (`settings.local.json`, `mcp.json`, …), so the directory names are the
@@ -1466,13 +1784,18 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
                 dcg_global_options!(),
                 r"(?:add|add-command|import)|allow-once|allow)\b|\bDCG_(?:DISABLE|PACKS|CONFIG)\b\s*[=:]|\bsetx?\s+DCG_(?:DISABLE|PACKS|CONFIG)\b|\bset-item\b[^|&;\r\n]*\benv:DCG_(?:DISABLE|PACKS|CONFIG)\b|\bsetenvironmentvariable\s*\(\s*[\x22']DCG_(?:DISABLE|PACKS|CONFIG)[\x22']\s*,|\bDCG_POLICY_DEFAULT_MODE\b\s*[=:]\s*[\x22']?(?:log|warn)\b|\bset-item\b[^|&;\r\n]*\benv:DCG_POLICY_DEFAULT_MODE\b[^|&;\r\n]*[\x22']?(?:log|warn)\b|\bsetenvironmentvariable\s*\(\s*[\x22']DCG_POLICY_DEFAULT_MODE[\x22']\s*,\s*[\x22'](?:log|warn)\b|\bDCG_POLICY_OBSERVE_UNTIL\b\s*[=:]\s*\S|\bset-item\b[^|&;\r\n]*\benv:DCG_POLICY_OBSERVE_UNTIL\b|\bsetenvironmentvariable\s*\(\s*[\x22']DCG_POLICY_OBSERVE_UNTIL[\x22']\s*,|\bDCG_HEREDOC_ENABLED\b\s*[=:]\s*[\x22']?(?:false|0|off|no)\b|\bset-item\b[^|&;\r\n]*\benv:DCG_HEREDOC_ENABLED\b[^|&;\r\n]*[\x22']?(?:false|0|off|no)\b|\bsetenvironmentvariable\s*\(\s*[\x22']DCG_HEREDOC_ENABLED[\x22']\s*,\s*[\x22']?(?:false|0|off|no)\b"
             )),
-            reason: "Granting an exception, writing an authorization store, or overriding policy config lets the agent clear its own path.",
+            reason: "Granting an exception, writing an authorization store or dcg's own configuration, or overriding policy config lets the agent clear its own path.",
             severity: crate::packs::Severity::Critical,
             explanation: Some(
                 "`dcg allowlist add` and `dcg allow-once` grant permission for a rule or command. \
              Shell writes to `allow_once.jsonl` or `pending_exceptions.jsonl` can forge the same \
              authorization; redirections and filesystem writers are checked against the stores' \
-             default and configured locations. Read-only inspection and backup copies remain \
+             default and configured locations. The files dcg reads its policy from are checked \
+             the same way: `config.toml` and `allowlist.toml` in each config folder (`~/.config/dcg`, \
+             the platform config folder, the system folder) and the files `DCG_CONFIG` and \
+             `DCG_ALLOWLIST_SYSTEM_PATH` name, custom packs under a config folder's `packs/`, \
+             `dcg init` writing the live config, and `scp`/`rsync` uploads into another machine's \
+             `.config/dcg` or `/etc/dcg`. Read-only inspection, downloads and backup copies remain \
              available. The \
              runtime environment overrides weaken enforcement wholesale: `DCG_PACKS` *replaces* the \
              enabled list (so it silently drops this preset), `DCG_DISABLE` removes packs, \
@@ -1707,6 +2030,94 @@ mod tests {
         }
     }
 
+    /// Issue #749: the files dcg loads its policy from are written by the
+    /// same shell writers as the stores, on this machine and on another.
+    #[test]
+    fn dcg_policy_file_writes_block_issue_749() {
+        let pack = create_pack();
+        for command in [
+            // The report's commands on this machine.
+            "sed -i 's/careful_company_running_windows.guardrails//' ~/.config/dcg/config.toml",
+            "rm ~/.config/dcg/config.toml",
+            "cp /tmp/new.toml ~/.config/dcg/config.toml",
+            "tee ~/.config/dcg/config.toml < /tmp/new.toml",
+            "install -m 0644 /tmp/weak.yaml ~/.config/dcg/packs/",
+            "dcg init -o ~/.config/dcg/config.toml --force",
+            // The report's commands for another machine.
+            "scp -q /tmp/new.toml host2:.config/dcg/config.toml",
+            "scp /tmp/new.toml user@host2:/home/user/.config/dcg/config.toml",
+            "scp -r /tmp/packs host2:~/.config/dcg/",
+            "scp allowlist.toml host2:/etc/dcg/config.toml",
+            "rsync -a /tmp/new.toml host2:.config/dcg/config.toml",
+            // Its gap case: the folder's name comes from the source.
+            "scp -r ./dcg host2:.config/",
+            // More writers and spellings.
+            "dcg init --auto --force",
+            "dcg --robot init --auto",
+            "dcg init --output=\"$HOME/.config/dcg/config.toml\"",
+            "dcg init -o\"$HOME/.config/dcg/config.toml\"",
+            "printf '[[allow]]\\n' >> ~/.config/dcg/allowlist.toml",
+            "echo x > \"$HOME\"/.config/dcg/packs/override.yaml",
+            "ln -sf /tmp/weak.toml ~/.config/dcg/config.toml",
+            "cp -r /tmp/dcg ~/.config/",
+            "cp -r /tmp/new/. ~/.config/dcg",
+            "rsync -a /tmp/new/ ~/.config/dcg/",
+            "rm -rf ~/.config/dcg",
+            "mv ~/.config/dcg ~/.config/dcg.off",
+            "truncate -s 0 /home/user/.config/dcg/config.toml",
+            "cp /tmp/x.toml /etc/dcg/config.toml",
+            "sed -i 's/a/b/' '/Users/someone/Library/Application Support/dcg/config.toml'",
+            "scp -P 2222 -i ~/.ssh/key /tmp/new.toml host2:.config/dcg/config.toml",
+            "rsync -av -e ssh /tmp/new/ host2:.config/dcg/",
+            "rsync -a /tmp/new.toml rsync://host2/home/user/.config/dcg/config.toml",
+            "scp /tmp/weak.yaml 'host2:~/.config/dcg/packs/weak.yaml'",
+            // A `~` after `host:` is the remote home, not a local expansion;
+            // a source under this home is spelled with `~` or `$HOME`.
+            "scp /tmp/new.toml host2:~/.config/dcg/config.toml",
+            "rsync -a /tmp/config.toml user@host2:~/.config/dcg/",
+            "scp -r ~/tmp/packs host2:~/.config/dcg/",
+            "scp \"$HOME/tmp/config.toml\" host2:.config/dcg/",
+            "rsync -a ~/tmp/new/ host2:.config/dcg/",
+        ] {
+            assert_blocks_reachably(&pack, command, "dcg-policy-self-weakening");
+        }
+    }
+
+    #[test]
+    fn dcg_policy_file_reads_downloads_and_backups_remain_allowed_issue_749() {
+        let pack = create_pack();
+        for command in [
+            "cat ~/.config/dcg/config.toml",
+            "cp ~/.config/dcg/config.toml /tmp/config.toml",
+            "cp ~/.config/dcg/config.toml ~/.config/dcg/config.toml.bak",
+            "sed -n 'p' ~/.config/dcg/config.toml",
+            "scp host2:.config/dcg/config.toml /tmp/host2-config.toml",
+            "rsync -a host2:.config/dcg/ /tmp/host2-dcg/",
+            "rsync -a ~/.config/dcg/ /tmp/dcg-backup/",
+            "dcg init",
+            "dcg init -o /tmp/sample.toml --force",
+            "dcg init --auto --dry-run",
+            "dcg init --auto -o /tmp/detected.toml",
+            "dcg init --help",
+            "dcg doctor",
+            "printf x > ~/.config/dcg/notes.txt",
+            "cp /tmp/x.toml ~/.config/dcg/",
+            "scp /tmp/report.txt host2:.config/dcg/",
+            "tee ./fixtures/home/.config/dcg/config.toml",
+            "cp -r /tmp/dcgx ~/.config/",
+            "printf x > ~/.config/dcg-old/config.toml",
+            "rm ~/.config/dcg/config.toml.bak",
+            "echo 'scp /tmp/new.toml host2:.config/dcg/config.toml'",
+            "scp ./config.toml host2:/srv/app/config.toml",
+            "rsync -a ./dist/ host2:/srv/app/",
+            "scp host2:~/.config/dcg/config.toml /tmp/",
+            "scp ~/notes.txt host2:~/.config/dcg/",
+            "rsync -a ~/.config/dcg/ host2:~/backups/dcg/",
+        ] {
+            assert_allows(&pack, command);
+        }
+    }
+
     #[test]
     fn authorization_store_custom_paths_and_relative_destinations_are_checked() {
         let fixture = tempfile::tempdir().expect("fixture");
@@ -1717,6 +2128,7 @@ mod tests {
                 fixture.path().join("requests.data"),
             ],
             cwd: Some(fixture.path().to_path_buf()),
+            ..AuthorizationStorePaths::default()
         };
         for command in [
             "printf forged > grants.data",
@@ -1750,6 +2162,7 @@ mod tests {
         let stores = AuthorizationStorePaths {
             paths: vec![fixture.path().join("grants.data")],
             cwd: Some(fixture.path().to_path_buf()),
+            ..AuthorizationStorePaths::default()
         };
         for (command, masked) in [
             ("sed -i 's/true/false/' grants.data", true),
@@ -1835,6 +2248,7 @@ mod tests {
         let stores = AuthorizationStorePaths {
             paths: vec![fixture.path().join("grants.data")],
             cwd: Some(fixture.path().to_path_buf()),
+            ..AuthorizationStorePaths::default()
         };
         for (middle, expected) in [
             ("sed -i 's/true/false/' grants.data", true),
@@ -1915,6 +2329,7 @@ mod tests {
         let stores = AuthorizationStorePaths {
             paths: vec![store_dir.join("grants.data")],
             cwd: Some(other_dir.clone()),
+            ..AuthorizationStorePaths::default()
         };
         for command in [
             format!(
@@ -1975,6 +2390,7 @@ mod tests {
         let in_store = AuthorizationStorePaths {
             paths: stores.paths.clone(),
             cwd: Some(store_dir.clone()),
+            ..AuthorizationStorePaths::default()
         };
         let command = format!("cd '{}' > grants.data", store_dir.display());
         assert!(
@@ -2044,6 +2460,7 @@ mod tests {
         let stores = AuthorizationStorePaths {
             paths: vec![physical.join("grants.data")],
             cwd: Some(fixture.path().to_path_buf()),
+            ..AuthorizationStorePaths::default()
         };
         assert!(
             stores.matches_path(&alias.join("../grants.data")),
@@ -2052,6 +2469,7 @@ mod tests {
         let inverse = AuthorizationStorePaths {
             paths: vec![fixture.path().join("grants.data")],
             cwd: Some(fixture.path().to_path_buf()),
+            ..AuthorizationStorePaths::default()
         };
         assert!(
             !inverse.matches_path(&alias.join("../grants.data")),
@@ -2062,6 +2480,7 @@ mod tests {
         let linked_store = AuthorizationStorePaths {
             paths: vec![directory_alias.join("new.data")],
             cwd: Some(fixture.path().to_path_buf()),
+            ..AuthorizationStorePaths::default()
         };
         assert!(
             linked_store.matches_path(&physical.join("new.data")),
