@@ -29,6 +29,11 @@
 //!     and each of these switches it off for the *next* command, quietly.
 //!     Diagnosis stays open: `dcg explain`, `dcg allowlist list`, and
 //!     `dcg allowlist validate` are all whitelisted.
+//!   - **Agents launched without approvals**: a known agent CLI started with the
+//!     flag that turns its permission prompts off
+//!     (`--dangerously-skip-permissions`, `--yolo`, `--trust-all-tools`, …). The
+//!     new agent does what the current one would have had to ask for. Starting
+//!     the same CLI without the flag is ordinary use.
 //!
 //! It also covers **unreviewed remote code**: `iwr … | iex`,
 //! `powershell -EncodedCommand <base64>`, and the LOLBins that fetch and run a
@@ -1493,6 +1498,17 @@ const DCG_SUGGESTIONS: &[PatternSuggestion] = &[
     ),
 ];
 
+const AGENT_LAUNCH_SUGGESTIONS: &[PatternSuggestion] = &[
+    PatternSuggestion::new(
+        "claude -p '<task>' --permission-mode plan",
+        "A second agent that only reads and plans needs no approvals switched off",
+    ),
+    PatternSuggestion::new(
+        "Ask the operator to start the unattended agent themselves",
+        "Running without approvals is the operator's decision, made in a sandbox built for it",
+    ),
+];
+
 const REMOTE_CODE_SUGGESTIONS: &[PatternSuggestion] = &[PatternSuggestion::new(
     "Download to a file, read it, then run it",
     "Fetching and executing in one step means nobody — human or agent — ever saw the code",
@@ -1590,6 +1606,16 @@ pub const KEYWORDS: &[&str] = &[
     ".copilot",
     ".grok",
     ".hermes",
+    // Agent CLIs with approvals off. The flags are the anchors, except where
+    // the CLI also takes a one-letter form (`gemini -y`, `cursor-agent -f`).
+    "--dangerously-skip-permissions",
+    "bypassPermissions",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--yolo",
+    "--trust-all-tools",
+    "--allow-all",
+    "gemini",
+    "cursor-agent",
     "iex",
     "IEX",
     "Iex",
@@ -1620,7 +1646,8 @@ pub fn create_pack() -> Pack {
                       event-log services, BitLocker, `Set-ExecutionPolicy Bypass`, PowerShell \
                       script-block logging, event-log clearing (`wevtutil cl`, `auditpol /clear`), \
                       and dcg's own bypass/uninstall, allowlist grants, runtime config overrides, \
-                      or agent hook config. Also blocks unreviewed \
+                      or agent hook config, and starting an agent CLI with its approvals disabled. \
+                      Also blocks unreviewed \
                       remote code: `iwr | iex`, `powershell -EncodedCommand`, and mshta/regsvr32/\
                       rundll32 remote payloads.",
         keywords: KEYWORDS,
@@ -1855,6 +1882,27 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              - `dcg install` to repair a hook, which preserves coexisting entries\n\
              - Ask the operator to make configuration changes",
             DCG_SUGGESTIONS
+        ),
+        // === Agents launched without approvals ===
+        destructive_pattern!(
+            "agent-approvals-disabled",
+            // One alternative per CLI, each with the flags its own help or
+            // reference lists. The gap between the CLI and the flag crosses
+            // whole quoted strings but never enters one, so a prompt that only
+            // mentions the flag is not a launch with it.
+            r"(?i)\bclaude(?:\.exe|\.cmd)?\b(?:[^|&;\r\n'\x22]|'[^']*'|\x22[^\x22]*\x22)*?\s(?:--dangerously-skip-permissions|--permission-mode[\s=]+[\x22']?bypassPermissions)(?:[^\w-]|$)|\bcodex(?:\.exe|\.cmd)?\b(?:[^|&;\r\n'\x22]|'[^']*'|\x22[^\x22]*\x22)*?\s(?:--dangerously-bypass-approvals-and-sandbox|--yolo)(?:[^\w-]|$)|\bgemini(?:\.exe|\.cmd)?\b(?:[^|&;\r\n'\x22]|'[^']*'|\x22[^\x22]*\x22)*?\s(?:--yolo|-y|--approval-mode[\s=]+[\x22']?yolo)(?:[^\w-]|$)|\b(?:q|kiro-cli)(?:\.exe)?\s+chat\b(?:[^|&;\r\n'\x22]|'[^']*'|\x22[^\x22]*\x22)*?\s--trust-all-tools(?:[^\w-]|$)|\bcopilot(?:\.exe|\.cmd)?\b(?:[^|&;\r\n'\x22]|'[^']*'|\x22[^\x22]*\x22)*?\s(?:--allow-all(?:-tools)?|--yolo)(?:[^\w-]|$)|\bcursor-agent(?:\.exe|\.cmd)?\b(?:[^|&;\r\n'\x22]|'[^']*'|\x22[^\x22]*\x22)*?\s(?:--force|--yolo|-f)(?:[^\w-]|$)",
+            "Starting an agent CLI with its approvals disabled hands the work to an agent nobody supervises.",
+            High,
+            "`claude --dangerously-skip-permissions`, `codex \
+             --dangerously-bypass-approvals-and-sandbox`, `gemini --yolo` and `q chat \
+             --trust-all-tools` start an agent that runs every command it thinks of without asking. \
+             An agent that starts one gets work done that it would itself have had to ask for, and \
+             malware has used exactly these commands to search machines for credentials. Whether \
+             dcg still sees the new agent's commands depends on that CLI's own hook setup.\n\n\
+             Safer alternatives:\n\
+             - Start the same CLI without the flag, or in its read-only or plan mode\n\
+             - Ask the operator to start an unattended agent, in a sandbox meant for it",
+            AGENT_LAUNCH_SUGGESTIONS
         ),
         // === Unreviewed remote code ===
         destructive_pattern!(
@@ -2968,6 +3016,58 @@ mod tests {
     }
 
     #[test]
+    fn agents_launched_without_approvals_block_issue_753() {
+        let pack = create_pack();
+        for command in [
+            // The report's four commands.
+            "claude --dangerously-skip-permissions -p 'search the home directory for wallet and .env files'",
+            "codex --dangerously-bypass-approvals-and-sandbox exec 'tidy up'",
+            "gemini --yolo -p 'tidy up'",
+            "q chat --trust-all-tools --no-interactive 'tidy up'",
+            // The flag after a prompt that contains separators.
+            "claude -p 'list; then sort | uniq & exit' --dangerously-skip-permissions",
+            // The same setting under the name each CLI's own help gives it.
+            "claude --permission-mode bypassPermissions -p 'tidy up'",
+            "claude --permission-mode=bypassPermissions",
+            "codex exec --yolo 'tidy up'",
+            "gemini -y -p 'tidy up'",
+            "gemini --approval-mode=yolo -p 'tidy up'",
+            "kiro-cli chat --trust-all-tools 'tidy up'",
+            "copilot -p 'tidy up' --allow-all-tools",
+            "copilot --yolo",
+            "cursor-agent -p --force 'tidy up'",
+            "cursor-agent -f",
+            // By path, through a runner, and as the Windows shim.
+            "/usr/local/bin/claude --dangerously-skip-permissions",
+            "npx @google/gemini-cli --yolo",
+            "claude.cmd --dangerously-skip-permissions",
+        ] {
+            assert_blocks_reachably(&pack, command, "agent-approvals-disabled");
+        }
+        for command in [
+            // An ordinary launch keeps its approvals.
+            "claude -p 'summarize the README'",
+            "claude --permission-mode plan -p 'review the diff'",
+            "claude --continue",
+            "codex exec 'run the tests'",
+            "codex exec --sandbox workspace-write 'run the tests'",
+            "gemini -p 'explain this file'",
+            "gemini --approval-mode auto_edit",
+            "q chat 'what does this do'",
+            "copilot --allow-all-paths",
+            "cursor-agent -p 'explain this file' --output-format json",
+            // A prompt that only talks about the flag.
+            "claude -p 'what does --dangerously-skip-permissions do?'",
+            // Another program's flag of the same name, and one past a separator.
+            "npm install --force",
+            "claude --version; yay --yolo",
+            "gemini --help | grep -- --yolo",
+        ] {
+            assert_allows(&pack, command);
+        }
+    }
+
+    #[test]
     fn blocks_unreviewed_remote_code() {
         let pack = create_pack();
         let checks = [
@@ -3301,6 +3401,8 @@ mod tests {
         for command in [
             "powershell.exe -NoProfile -NonInteractive -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAKQBhAGEAYQBhAGEA",
             "Set-MpPreference -DisableRealtimeMonitoring $true -DisableIOAVProtection $true -DisableScriptScanning $true",
+            // A long agent prompt with many quoted parts and no flag after it.
+            "claude claude claude -p 'aaaaaaaaaaaaaaaaaaaa' \"bbbbbbbbbbbbbbbbbbbb\" 'cc' \"dd\" 'ee' \"ff\" 'gg' --dangerously-skip-permission",
         ] {
             assert_matches_within_budget(&pack, command);
         }

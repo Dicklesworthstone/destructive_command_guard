@@ -227,7 +227,7 @@ risk_acknowledged = true
 
 **Pack ID:** `careful_company_running_windows.guardrails`
 
-Blocks disabling the controls that supervise the agent: Microsoft Defender (`Set-MpPreference -Disable*`/`-ExclusionPath`), the Windows firewall, EDR and event-log services, BitLocker, `Set-ExecutionPolicy Bypass`, PowerShell script-block logging, event-log clearing (`wevtutil cl`, `auditpol /clear`), and dcg's own bypass/uninstall, allowlist grants, runtime config overrides, or agent hook config. Also blocks unreviewed remote code: `iwr | iex`, `powershell -EncodedCommand`, and mshta/regsvr32/rundll32 remote payloads.
+Blocks disabling the controls that supervise the agent: Microsoft Defender (`Set-MpPreference -Disable*`/`-ExclusionPath`), the Windows firewall, EDR and event-log services, BitLocker, `Set-ExecutionPolicy Bypass`, PowerShell script-block logging, event-log clearing (`wevtutil cl`, `auditpol /clear`), and dcg's own bypass/uninstall, allowlist grants, runtime config overrides, or agent hook config, and starting an agent CLI with its approvals disabled. Also blocks unreviewed remote code: `iwr | iex`, `powershell -EncodedCommand`, and mshta/regsvr32/rundll32 remote payloads.
 
 ### Keywords
 
@@ -315,6 +315,14 @@ Commands containing these keywords are checked against this pack:
 - `.copilot`
 - `.grok`
 - `.hermes`
+- `--dangerously-skip-permissions`
+- `bypassPermissions`
+- `--dangerously-bypass-approvals-and-sandbox`
+- `--yolo`
+- `--trust-all-tools`
+- `--allow-all`
+- `gemini`
+- `cursor-agent`
 - `iex`
 - `IEX`
 - `Iex`
@@ -361,6 +369,7 @@ These patterns match potentially destructive commands:
 | `dcg-policy-self-weakening` | Granting an exception, writing an authorization store or dcg's own configuration, or overriding policy config lets the agent clear its own path. | critical |
 | `agent-hook-config-tamper` | Editing or deleting the agent's hook configuration can silently remove dcg's protection. | high |
 | `agent-hook-config-overwrite` | Copying a file ONTO the agent's hook configuration replaces it and can silently remove dcg's protection. | high |
+| `agent-approvals-disabled` | Starting an agent CLI with its approvals disabled hands the work to an agent nobody supervises. | high |
 | `download-and-execute` | Fetching code and piping it straight into Invoke-Expression runs unreviewed remote code. | critical |
 | `powershell-encoded-command` | powershell -EncodedCommand hides the command being run behind base64. | critical |
 | `lolbin-remote-execution` | mshta/regsvr32/rundll32 pointed at a remote payload execute code from the internet. | critical |
