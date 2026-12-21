@@ -275,7 +275,7 @@ it to `[packs] enabled` — see [Enable More Protection](#enable-more-protection
 - `remote.ssh` - Protects against destructive SSH operations like remote command execution and key management.
 
 ### Database Packs
-- `database.postgresql` - Protects against destructive PostgreSQL operations like DROP DATABASE, TRUNCATE, and dropdb.
+- `database.postgresql` - Protects against destructive PostgreSQL operations like DROP DATABASE, TRUNCATE, and dropdb, and against privilege escalation: superuser attributes, role grants, COPY ... PROGRAM and ALTER SYSTEM.
 - `database.mysql` - MySQL/MariaDB guard.
 - `database.mongodb` - Protects against destructive MongoDB operations like dropDatabase, dropCollection, and remove without criteria.
 - `database.redis` - Protects against destructive Redis operations like FLUSHALL, FLUSHDB, and mass key deletion.

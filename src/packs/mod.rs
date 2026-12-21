@@ -8114,6 +8114,20 @@ destructive_patterns:
             ("database.mysql", "drop"),
             ("database.mysql", "truncate"),
             ("database.mysql", "GRANT"),
+            // The privilege statements (#748) reach the server through `psql`,
+            // which the row carries, or as a payload rebuilt from `psql -f`, a
+            // pipe or a heredoc, which skips this gate. Every spelling in
+            // tests/repro_748_postgres_privilege_escalation.rs denies with
+            // these absent from the row.
+            ("database.postgresql", "GRANT"),
+            ("database.postgresql", "SUPERUSER"),
+            ("database.postgresql", "CREATEROLE"),
+            ("database.postgresql", "REPLICATION"),
+            ("database.postgresql", "BYPASSRLS"),
+            ("database.postgresql", "PROGRAM"),
+            ("database.postgresql", "ALTER SYSTEM"),
+            ("database.postgresql", "ALTER GROUP"),
+            ("database.postgresql", "REASSIGN"),
             ("database.redis", "redis"),
             ("database.databricks", "bundle"),
             ("database.supabase", "vanity-subdomains delete"),

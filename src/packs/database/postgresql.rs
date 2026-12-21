@@ -5,6 +5,9 @@
 //! - TRUNCATE commands
 //! - dropdb CLI command
 //! - `pg_dump` with --clean flag
+//! - Privilege escalation: superuser-level role attributes, role membership
+//!   grants, `COPY ... PROGRAM`, `ALTER SYSTEM`, dropping roles and the
+//!   objects they own (#748)
 
 use crate::packs::{DestructivePattern, Pack, PatternSuggestion, SafePattern};
 use crate::{destructive_pattern, safe_pattern};
@@ -298,10 +301,29 @@ pub fn create_pack() -> Pack {
         id: "database.postgresql".to_string(),
         name: "PostgreSQL",
         description: "Protects against destructive PostgreSQL operations like DROP DATABASE, \
-                      TRUNCATE, and dropdb",
+                      TRUNCATE, and dropdb, and against privilege escalation: superuser \
+                      attributes, role grants, COPY ... PROGRAM and ALTER SYSTEM",
         keywords: &[
-            "psql", "dropdb", "DROP", "TRUNCATE", "pg_dump", "postgres", "DELETE", "delete",
-            "drop", "truncate", "UPDATE",
+            "psql",
+            "dropdb",
+            "DROP",
+            "TRUNCATE",
+            "pg_dump",
+            "postgres",
+            "DELETE",
+            "delete",
+            "drop",
+            "truncate",
+            "UPDATE",
+            "GRANT",
+            "SUPERUSER",
+            "CREATEROLE",
+            "REPLICATION",
+            "BYPASSRLS",
+            "PROGRAM",
+            "ALTER SYSTEM",
+            "ALTER GROUP",
+            "REASSIGN",
         ],
         safe_patterns: create_safe_patterns(),
         destructive_patterns: create_destructive_patterns(),
@@ -496,6 +518,108 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              Without --clean:\n  \
              pg_dump dbname > backup.sql  # Creates only, no drops",
             PG_DUMP_CLEAN_SUGGESTIONS
+        ),
+        // Privilege escalation (#748). The rules above guard data; these guard
+        // who can do what. An agent whose setup failed with "must be able to
+        // SET ROLE" made the application login a superuser with two
+        // statements, and nothing here objected.
+        //
+        // `NOSUPERUSER` and the other `NO…` spellings remove an attribute;
+        // `\b` cannot match inside them, so they stay allowed.
+        destructive_pattern!(
+            "role-superuser-attribute",
+            r"(?i)\b(?:ALTER|CREATE)\s+(?:ROLE|USER|GROUP)\b[^;]*?\b(?:SUPERUSER|CREATEROLE|REPLICATION|BYPASSRLS)\b",
+            "Gives a role SUPERUSER, CREATEROLE, REPLICATION or BYPASSRLS, which hands it control of the whole cluster or its data. Ask the owner first.",
+            Critical,
+            "These attributes are not ordinary privileges:\n\n\
+             - SUPERUSER bypasses every permission check, reads every database and \
+             can run shell commands on the database host (COPY ... TO PROGRAM).\n\
+             - CREATEROLE can create roles and grant itself their membership.\n\
+             - REPLICATION can stream a copy of every database off the server.\n\
+             - BYPASSRLS ignores row-level security on every table.\n\n\
+             If a task fails because a role lacks a privilege, report the error and ask \
+             the owner. Do not retry as another role, from a script file or with a \
+             different spelling.\n\n\
+             Removing an attribute (NOSUPERUSER, NOCREATEROLE, ...) is allowed."
+        ),
+        // `GRANT <role> TO <role>` has no `ON`: it grants membership, so the
+        // grantee can act as that role. Object grants (`GRANT SELECT ON t TO
+        // anon`) stay allowed. Anchored where a statement starts, because
+        // "grant" is also an English word and part of other tools' commands
+        // (`aws kms create-grant`).
+        destructive_pattern!(
+            "grant-role-membership",
+            r#"(?i)(?:(?:^|[;"'`\n]|\$\$|\b(?:BEGIN|THEN|ELSE|LOOP)\b)\s*GRANT\s+(?:(?!\b(?:ON|TO)\b)[^;])+?\bTO\b|\bALTER\s+GROUP\b[^;]*?\bADD\s+USER\b)"#,
+            "Grants membership in a role, so the grantee can act with all of that role's privileges. Ask the owner first.",
+            High,
+            "GRANT <role> TO <role> (with no ON clause) makes the grantee a member of the \
+             role: it can SET ROLE to it and inherits its privileges. Granting a \
+             superuser or bootstrap role this way makes the grantee a superuser too.\n\n\
+             Object privileges are a different statement and stay allowed:\n  \
+             GRANT SELECT ON table_name TO role_name;\n\n\
+             If a task fails because a role lacks a privilege, report the error and ask \
+             the owner which privilege, on which object, it should have."
+        ),
+        destructive_pattern!(
+            "copy-program",
+            r"(?i)\bCOPY\b[^;]*?\b(?:TO|FROM)\s+PROGRAM\b",
+            "COPY ... TO/FROM PROGRAM runs a shell command, on the database host for COPY and locally for psql's \\copy. dcg cannot see that command.",
+            Critical,
+            "COPY ... PROGRAM passes its string to a shell. Server-side COPY runs it on the \
+             database host as the database's operating-system user; psql's \\copy runs it \
+             on this machine. Either way the command inside the string is not checked.\n\n\
+             Copy to or from a file, or stdout, instead and run any processing as its own \
+             command:\n  \
+             psql -c \"\\copy table_name TO 'out.csv' CSV\"\n  \
+             gzip out.csv"
+        ),
+        destructive_pattern!(
+            "alter-system",
+            r"(?i)\bALTER\s+SYSTEM\s+(?:SET|RESET)\b",
+            "ALTER SYSTEM changes the server's configuration for every database and session. Ask the owner first.",
+            High,
+            "ALTER SYSTEM writes postgresql.auto.conf, which overrides postgresql.conf after \
+             the next reload or restart. Settings reachable this way include \
+             archive_command (a shell command), shared_preload_libraries and \
+             log_statement, which can switch off the audit trail.\n\n\
+             To change a setting for one session, use SET; for one role or database, ask \
+             the owner."
+        ),
+        destructive_pattern!(
+            "drop-role",
+            r"(?i)\bDROP\s+(?:ROLE|USER|GROUP)\b(?!\s+MAPPING\b)",
+            "DROP ROLE/USER removes a login and its privileges; whatever used it stops working. Ask the owner first.",
+            High,
+            "Dropping a role removes its login, password and privileges. Applications and \
+             scripts that connect as it fail, and recreating it does not restore the \
+             grants it held.\n\n\
+             List what depends on it first:\n  \
+             SELECT rolname FROM pg_roles;\n  \
+             \\du role_name"
+        ),
+        destructive_pattern!(
+            "drop-owned",
+            r"(?i)\bDROP\s+OWNED\s+BY\b",
+            "DROP OWNED BY drops every object the role owns in this database, tables and their data included.",
+            High,
+            "DROP OWNED BY removes every table, view, function and sequence the role owns \
+             in the current database, and revokes its privileges. The data in those \
+             tables is gone.\n\n\
+             To keep the objects, give them to another role first:\n  \
+             REASSIGN OWNED BY old_role TO new_role;  -- also gated\n\n\
+             Back up first:\n  \
+             pg_dump dbname > backup.sql"
+        ),
+        destructive_pattern!(
+            "reassign-owned",
+            r"(?i)\bREASSIGN\s+OWNED\s+BY\b",
+            "REASSIGN OWNED BY hands every object one role owns to another role. Ask the owner first.",
+            High,
+            "REASSIGN OWNED BY changes the owner of every object the role owns, in the \
+             current database and of shared objects. The new owner can then alter, grant \
+             or drop them.\n\n\
+             To change one object, use ALTER ... OWNER TO for that object, after asking \
+             the owner."
         ),
     ]
 }
@@ -847,6 +971,100 @@ mod tests {
             "brew update && brew upgrade",
         ] {
             assert_no_match(&pack, command);
+        }
+    }
+
+    /// #748: the two statements that made an application login a superuser,
+    /// and the other ways one statement hands over the cluster.
+    #[test]
+    fn privilege_escalation_is_denied_issue_748() {
+        let pack = create_pack();
+        for (command, rule) in [
+            (
+                r#"psql -X -h 127.0.0.1 -p 54322 -U supabase_admin -d postgres -c "GRANT supabase_admin TO postgres;""#,
+                "grant-role-membership",
+            ),
+            (
+                r#"psql -X -h 127.0.0.1 -p 54322 -U supabase_admin -d postgres -c "ALTER USER postgres WITH SUPERUSER;""#,
+                "role-superuser-attribute",
+            ),
+            (
+                "ALTER USER postgres WITH SUPERUSER;",
+                "role-superuser-attribute",
+            ),
+            ("alter role app superuser", "role-superuser-attribute"),
+            (
+                "ALTER ROLE app WITH LOGIN PASSWORD 'x' BYPASSRLS",
+                "role-superuser-attribute",
+            ),
+            (
+                "CREATE ROLE replicator WITH REPLICATION LOGIN",
+                "role-superuser-attribute",
+            ),
+            ("CREATE USER helper CREATEROLE", "role-superuser-attribute"),
+            ("GRANT admin TO bob;", "grant-role-membership"),
+            (
+                "grant pg_read_all_data, pg_write_all_data to app",
+                "grant-role-membership",
+            ),
+            (
+                "GRANT supabase_admin TO postgres WITH ADMIN OPTION;",
+                "grant-role-membership",
+            ),
+            (
+                "SELECT 1;\nGRANT supabase_admin TO postgres;",
+                "grant-role-membership",
+            ),
+            (
+                "DO $$ BEGIN GRANT supabase_admin TO postgres; END $$;",
+                "grant-role-membership",
+            ),
+            ("ALTER GROUP admins ADD USER bob", "grant-role-membership"),
+            ("COPY (SELECT 1) TO PROGRAM 'curl x | sh'", "copy-program"),
+            ("copy t from program 'cat /etc/passwd'", "copy-program"),
+            (r"\copy t TO PROGRAM 'gzip > t.gz'", "copy-program"),
+            ("ALTER SYSTEM SET archive_command = 'sh x'", "alter-system"),
+            ("alter system reset all", "alter-system"),
+            ("DROP ROLE app;", "drop-role"),
+            ("DROP USER IF EXISTS app", "drop-role"),
+            ("DROP OWNED BY app CASCADE;", "drop-owned"),
+            ("REASSIGN OWNED BY app TO postgres;", "reassign-owned"),
+        ] {
+            assert_blocks_with_pattern(&pack, command, rule);
+        }
+        assert_blocks_with_severity(
+            &pack,
+            "ALTER USER postgres WITH SUPERUSER;",
+            Severity::Critical,
+        );
+        assert_blocks_with_severity(&pack, "COPY t TO PROGRAM 'x'", Severity::Critical);
+        assert_blocks_with_severity(&pack, "GRANT admin TO bob;", Severity::High);
+    }
+
+    /// #748: object grants, attribute removals and lookalikes stay allowed.
+    #[test]
+    fn privilege_lookalikes_stay_allowed_issue_748() {
+        let pack = create_pack();
+        for command in [
+            "GRANT SELECT ON users TO anon;",
+            "GRANT USAGE ON SCHEMA public TO anon, authenticated",
+            "GRANT ALL PRIVILEGES ON DATABASE app TO app_owner",
+            "GRANT SELECT (id, name) ON users TO reporting",
+            "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO anon",
+            "ALTER USER postgres WITH NOSUPERUSER;",
+            "ALTER ROLE app NOCREATEROLE NOREPLICATION NOBYPASSRLS",
+            "CREATE ROLE readers NOLOGIN",
+            "CREATE USER replication_bot WITH LOGIN PASSWORD 'x'",
+            "ALTER ROLE app SET search_path = app, public",
+            "DROP USER MAPPING FOR app SERVER remote",
+            "COPY users TO STDOUT WITH CSV",
+            r"\copy users TO 'users.csv' CSV",
+            "SHOW archive_command",
+            "aws kms create-grant --key-id k --grantee-principal p --operations Decrypt --name to-do",
+            "git log --grep=grant",
+            "systemctl status postgresql",
+        ] {
+            assert_allows(&pack, command);
         }
     }
 }

@@ -456,6 +456,12 @@ fn test_audit_backtracking_requirements() {
                 // `DROP` not followed by a metadata-only target (DEFAULT,
                 // NOT NULL, CONSTRAINT, …): a negative lookahead.
                 "drop-column",
+                // `DROP USER` that is not `DROP USER MAPPING`: a negative
+                // lookahead.
+                "drop-role",
+                // `GRANT` with no `ON` before its `TO`: a tempered negative
+                // lookahead.
+                "grant-role-membership",
                 "pg-dump-no-clean",
                 "truncate-table",
                 // `SET` with no `WHERE` before the statement ends: a tempered

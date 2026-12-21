@@ -20,7 +20,7 @@ This document describes packs in the `database` category.
 
 **Pack ID:** `database.postgresql`
 
-Protects against destructive PostgreSQL operations like DROP DATABASE, TRUNCATE, and dropdb
+Protects against destructive PostgreSQL operations like DROP DATABASE, TRUNCATE, and dropdb, and against privilege escalation: superuser attributes, role grants, COPY ... PROGRAM and ALTER SYSTEM
 
 ### Keywords
 
@@ -37,6 +37,15 @@ Commands containing these keywords are checked against this pack:
 - `drop`
 - `truncate`
 - `UPDATE`
+- `GRANT`
+- `SUPERUSER`
+- `CREATEROLE`
+- `REPLICATION`
+- `BYPASSRLS`
+- `PROGRAM`
+- `ALTER SYSTEM`
+- `ALTER GROUP`
+- `REASSIGN`
 
 ### Safe Patterns (Allowed)
 
@@ -63,6 +72,13 @@ These patterns match potentially destructive commands:
 | `drop-column` | ALTER TABLE ... DROP COLUMN permanently deletes that column's data in every row. | high |
 | `dropdb-cli` | dropdb permanently deletes the entire database. Verify the database name carefully. | critical |
 | `pg-dump-clean` | pg_dump --clean drops objects before creating them. This can be destructive on restore. | high |
+| `role-superuser-attribute` | Gives a role SUPERUSER, CREATEROLE, REPLICATION or BYPASSRLS, which hands it control of the whole cluster or its data. Ask the owner first. | critical |
+| `grant-role-membership` | Grants membership in a role, so the grantee can act with all of that role's privileges. Ask the owner first. | high |
+| `copy-program` | COPY ... TO/FROM PROGRAM runs a shell command, on the database host for COPY and locally for psql's \copy. dcg cannot see that command. | critical |
+| `alter-system` | ALTER SYSTEM changes the server's configuration for every database and session. Ask the owner first. | high |
+| `drop-role` | DROP ROLE/USER removes a login and its privileges; whatever used it stops working. Ask the owner first. | high |
+| `drop-owned` | DROP OWNED BY drops every object the role owns in this database, tables and their data included. | high |
+| `reassign-owned` | REASSIGN OWNED BY hands every object one role owns to another role. Ask the owner first. | high |
 
 ### Allowlist Guidance
 
