@@ -46,11 +46,10 @@ fn hook_verdict(cmd: &str) -> (bool, Option<String>) {
 fn a_quoted_argument_after_an_answered_flag_is_data_issue_746() {
     for cmd in [
         "sh -c 'exec \"$@\"' job tool -e K=V --filter 'x > $y' t.bats 2>&1",
-        "sh -c true 'a > $y' 2>&1",
         "python3 -c pass -e K=V 'a > $y' 2>&1",
         // The quoted word is `$0` / `sys.argv[1]`, which these literal
         // scripts never run.
-        "sh -c true 'rm -rf ~'",
+        "bash -c /bin/true 'rm -rf ~'",
         "python3 -c pass 'rm -rf ~'",
     ] {
         let (denied, rule) = hook_verdict(cmd);
@@ -58,16 +57,36 @@ fn a_quoted_argument_after_an_answered_flag_is_data_issue_746() {
     }
 }
 
-/// An operand that may name a later word, and any operand of an interpreter
-/// that can run its argv without one, leave the flag pending.
+/// An operand that may name a later word, a shell operand that may name a
+/// function (an exported one can read `$0`), and any operand of an
+/// interpreter that can run its argv without one, leave the flag pending.
 #[test]
 fn an_operand_that_may_run_a_later_word_keeps_it_code_issue_746() {
     for cmd in [
         "bash -c \\$0 'rm -rf ~'",
         "bash -c \\$1 x 'rm -rf ~'",
         "sh -c $script 'rm -rf ~'",
+        "env 'BASH_FUNC_f%%=() { eval \"$0\"; }' bash -c f 'rm -rf ~/a'",
         "perl -e eval+shift 'system(\"rm -rf ~\")'",
         "env -S true 'rm -rf ~'",
+    ] {
+        let (denied, rule) = hook_verdict(cmd);
+        assert!(denied, "must stay denied: {cmd:?} ({rule:?})");
+    }
+}
+
+/// A shell option may take the next word as its name (`-o pipefail`), so the
+/// literal word after it is not the script; the quoted word after that is.
+#[test]
+fn a_shell_option_name_is_not_the_script_issue_746() {
+    for cmd in [
+        "bash -Eco pipefail 'rm -rf ~/a'",
+        "bash -Bco pipefail \"rm -rf ~/a\"",
+        "bash -c -E -o interactive-comments 'rm -rf ~/a'",
+        "bash -c -E -O compat44 'rm -rf ~/a'",
+        "bash -c -o errexit 'rm -rf ~/a'",
+        "bash -co pipefail 'rm -rf ~/a'",
+        "bash -c +x 'rm -rf ~/a'",
     ] {
         let (denied, rule) = hook_verdict(cmd);
         assert!(denied, "must stay denied: {cmd:?} ({rule:?})");
