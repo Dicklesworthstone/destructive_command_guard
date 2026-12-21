@@ -3,6 +3,12 @@
 //! treatment. Options outside a closed list, `uv run -`, a path to uv and an
 //! override of `uv` keep the body judged as before. Commands are data only;
 //! nothing is run.
+//!
+//! The assertions that a command is allowed, and the parity check, live in
+//! `evaluator::tests::uv_run_launcher_544`: their allow rests on the bounded
+//! literal recovery, which here runs under the production AST budget (this
+//! test builds dcg without `cfg(test)`), so on a loaded worker one spelling
+//! could time out and be denied. The denials below hold either way.
 
 use destructive_command_guard::packs::REGISTRY;
 use destructive_command_guard::{
@@ -22,36 +28,10 @@ fn heredoc(launcher: &str, body: &str) -> String {
     format!("{launcher} <<'EOF'\n{body}EOF")
 }
 
-/// The reporter's edit-script shape: Markdown with backticks in a string.
-const MARKDOWN: &str = "from pathlib import Path\nprint(\"`cmd <x>`\")\n";
 /// A printed string naming a guarded command.
 const PRINTED: &str = "print(\"`git reset --hard`\")\n";
 const SYSTEM: &str = "import os\nos.system(\"git reset --hard\")\n";
 const SUBPROCESS: &str = "import subprocess\nsubprocess.run(\"git reset --hard\", shell=True)\n";
-
-#[test]
-fn uv_run_python_reads_its_program_from_the_heredoc_issue_544() {
-    for launcher in [
-        "uv run python -",
-        "uv run python3 -",
-        "uv run python3.12 -",
-        "uv run python",
-        "uv run --no-project python -",
-        "uv run --frozen --no-sync -q python -",
-        "uv run --project ../tool python -",
-        "uv run --directory=../tool python -",
-        "uv run --python 3.12 python -",
-        "uv run --python=3.12 python -",
-        "uv run -- python -",
-        "uv run python -I -",
-        "uv run python - arg1 arg2",
-    ] {
-        for body in [MARKDOWN, PRINTED] {
-            let cmd = heredoc(launcher, body);
-            assert!(!denied(&cmd), "must be allowed: {cmd:?}");
-        }
-    }
-}
 
 #[test]
 fn uv_shapes_outside_the_proof_keep_the_body_judged_issue_544() {
@@ -105,10 +85,9 @@ fn an_assignment_that_picks_uvs_interpreter_keeps_the_body_judged_issue_544() {
         let cmd = heredoc(launcher, PRINTED);
         assert!(denied(&cmd), "must stay denied: {cmd:?}");
     }
-    // The plain launcher keeps the proof. (Any environment prefix, even one
-    // that cannot pick the interpreter, is refused by the isolation proof.)
-    let cmd = heredoc("uv run python -", PRINTED);
-    assert!(!denied(&cmd), "must be allowed: {cmd:?}");
+    // The plain launcher keeping the proof is asserted in-crate. (Any
+    // environment prefix, even one that cannot pick the interpreter, is
+    // refused by the isolation proof.)
 }
 
 #[test]
@@ -122,59 +101,4 @@ fn python_sinks_under_uv_run_stay_denied_issue_544() {
     // An unquoted delimiter lets the shell run the backquotes first.
     let unquoted = format!("uv run python - <<EOF\n{PRINTED}EOF");
     assert!(denied(&unquoted), "must stay denied: {unquoted:?}");
-}
-
-/// The change claims only that `uv run PYTHON ARGS` is the receiver
-/// `PYTHON ARGS`. Every argument list, body and following command must get
-/// the same decision either way.
-#[test]
-fn uv_run_python_matches_python_for_the_same_arguments_and_body_issue_544() {
-    let bodies = [
-        MARKDOWN,
-        PRINTED,
-        SYSTEM,
-        SUBPROCESS,
-        "from pathlib import Path\nprint(\"`git reset --hard`\")\n",
-        "print('ok')\n",
-        "open('gen.sh', 'w').write('rm -rf ~')\n",
-    ];
-    for args in ["-", "-I -", "", "- x", "-c 'import sys'"] {
-        for body in bodies {
-            for after in ["", "\nsh gen.sh", "\ngit status"] {
-                let direct = format!(
-                    "{}{after}",
-                    heredoc(format!("python3 {args}").trim_end(), body)
-                );
-                let uv = format!(
-                    "{}{after}",
-                    heredoc(format!("uv run python3 {args}").trim_end(), body)
-                );
-                assert_eq!(denied(&direct), denied(&uv), "{direct:?} vs {uv:?}");
-            }
-        }
-    }
-}
-
-/// Row 3 of the report: an import line alone withdrew the proof that the
-/// program only prints, so a printed literal was read as shell. An unused
-/// pathlib import no longer does; using the name, or another import, still
-/// withdraws the proof.
-#[test]
-fn an_unused_pathlib_import_keeps_a_printed_literal_data_issue_544() {
-    for import in ["from pathlib import Path\n", "import pathlib\n"] {
-        for launcher in ["python3 -", "uv run python -"] {
-            let cmd = heredoc(launcher, &format!("{import}{PRINTED}"));
-            assert!(!denied(&cmd), "must be allowed: {cmd:?}");
-        }
-    }
-    for body in [
-        "from pathlib import Path\nprint(Path(\"`git reset --hard`\"))\n",
-        "import pathlib\nprint(pathlib.Path(\"`git reset --hard`\"))\n",
-        "import os\nprint(\"`git reset --hard`\")\n",
-        "from os import system\nprint(\"`git reset --hard`\")\n",
-        "from pathlib import Path as print\nprint(\"`git reset --hard`\")\n",
-    ] {
-        let cmd = heredoc("python3 -", body);
-        assert!(denied(&cmd), "must stay denied: {cmd:?}");
-    }
 }

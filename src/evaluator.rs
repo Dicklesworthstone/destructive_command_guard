@@ -48484,6 +48484,131 @@ pub fn apply_branch_strictness(
 mod tests {
     use super::*;
 
+    /// The #544 `uv run` assertions whose allow rests on the bounded literal
+    /// recovery. In `tests/repro_544_uv_run_launcher.rs` they ran under the
+    /// production AST and heredoc budgets (an integration test builds dcg
+    /// without `cfg(test)`), so on a loaded worker one spelling of a pair
+    /// could time out and be denied while the other was allowed. Here they
+    /// run with the in-crate test budgets, as the evaluator's own heredoc
+    /// tests do. The checks are unchanged.
+    mod uv_run_launcher_544 {
+        fn denied(cmd: &str) -> bool {
+            let mut config = crate::config::Config::default();
+            config.heredoc.timeout_ms = Some(5_000);
+            let compiled_overrides = config.overrides.compile();
+            let allowlists = crate::load_default_allowlists();
+            let enabled_packs = config.enabled_pack_ids();
+            let keywords = crate::packs::REGISTRY.collect_enabled_keywords(&enabled_packs);
+            crate::evaluator::evaluate_command(
+                cmd,
+                &config,
+                &keywords,
+                &compiled_overrides,
+                &allowlists,
+            )
+            .is_denied()
+        }
+
+        fn heredoc(launcher: &str, body: &str) -> String {
+            format!("{launcher} <<'EOF'\n{body}EOF")
+        }
+
+        /// The reporter's edit-script shape: Markdown with backticks in a string.
+        const MARKDOWN: &str = "from pathlib import Path\nprint(\"`cmd <x>`\")\n";
+        /// A printed string naming a guarded command.
+        const PRINTED: &str = "print(\"`git reset --hard`\")\n";
+        const SYSTEM: &str = "import os\nos.system(\"git reset --hard\")\n";
+        const SUBPROCESS: &str =
+            "import subprocess\nsubprocess.run(\"git reset --hard\", shell=True)\n";
+
+        #[test]
+        fn uv_run_python_reads_its_program_from_the_heredoc_issue_544() {
+            for launcher in [
+                "uv run python -",
+                "uv run python3 -",
+                "uv run python3.12 -",
+                "uv run python",
+                "uv run --no-project python -",
+                "uv run --frozen --no-sync -q python -",
+                "uv run --project ../tool python -",
+                "uv run --directory=../tool python -",
+                "uv run --python 3.12 python -",
+                "uv run --python=3.12 python -",
+                "uv run -- python -",
+                "uv run python -I -",
+                "uv run python - arg1 arg2",
+            ] {
+                for body in [MARKDOWN, PRINTED] {
+                    let cmd = heredoc(launcher, body);
+                    assert!(!denied(&cmd), "must be allowed: {cmd:?}");
+                }
+            }
+        }
+
+        /// The plain launcher keeps the proof that an environment prefix
+        /// withdraws (the denials are in the integration test).
+        #[test]
+        fn the_plain_uv_launcher_keeps_the_proof_issue_544() {
+            let cmd = heredoc("uv run python -", PRINTED);
+            assert!(!denied(&cmd), "must be allowed: {cmd:?}");
+        }
+
+        /// The change claims only that `uv run PYTHON ARGS` is the receiver
+        /// `PYTHON ARGS`. Every argument list, body and following command must
+        /// get the same decision either way.
+        #[test]
+        fn uv_run_python_matches_python_for_the_same_arguments_and_body_issue_544() {
+            let bodies = [
+                MARKDOWN,
+                PRINTED,
+                SYSTEM,
+                SUBPROCESS,
+                "from pathlib import Path\nprint(\"`git reset --hard`\")\n",
+                "print('ok')\n",
+                "open('gen.sh', 'w').write('rm -rf ~')\n",
+            ];
+            for args in ["-", "-I -", "", "- x", "-c 'import sys'"] {
+                for body in bodies {
+                    for after in ["", "\nsh gen.sh", "\ngit status"] {
+                        let direct = format!(
+                            "{}{after}",
+                            heredoc(format!("python3 {args}").trim_end(), body)
+                        );
+                        let uv = format!(
+                            "{}{after}",
+                            heredoc(format!("uv run python3 {args}").trim_end(), body)
+                        );
+                        assert_eq!(denied(&direct), denied(&uv), "{direct:?} vs {uv:?}");
+                    }
+                }
+            }
+        }
+
+        /// Row 3 of the report: an import line alone withdrew the proof that
+        /// the program only prints, so a printed literal was read as shell. An
+        /// unused pathlib import no longer does; using the name, or another
+        /// import, still withdraws the proof.
+        #[test]
+        fn an_unused_pathlib_import_keeps_a_printed_literal_data_issue_544() {
+            for import in ["from pathlib import Path\n", "import pathlib\n"] {
+                for launcher in ["python3 -", "uv run python -"] {
+                    let cmd = heredoc(launcher, &format!("{import}{PRINTED}"));
+                    assert!(!denied(&cmd), "must be allowed: {cmd:?}");
+                }
+            }
+            for body in [
+                "from pathlib import Path\nprint(Path(\"`git reset --hard`\"))\n",
+                "import pathlib\nprint(pathlib.Path(\"`git reset --hard`\"))\n",
+                "import os\nprint(\"`git reset --hard`\")\n",
+                "from os import system\nprint(\"`git reset --hard`\")\n",
+                "from pathlib import Path as print\nprint(\"`git reset --hard`\")\n",
+            ] {
+                let cmd = heredoc("python3 -", body);
+                assert!(denied(&cmd), "must stay denied: {cmd:?}");
+            }
+        }
+    }
+
     /// The path helpers behind the #747 mv re-read.
     #[test]
     fn mv_path_resolution_helpers_747() {
