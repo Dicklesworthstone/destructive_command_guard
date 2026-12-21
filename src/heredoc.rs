@@ -15782,6 +15782,153 @@ fn runs_its_input_as_code(program: &str) -> bool {
         .any(|prefix| program.starts_with(prefix))
 }
 
+/// The output redirections in one word outside quotes and escapes, as the
+/// operator's position and its target, empty when the target is the next
+/// word (`2>`). `2>/dev/null>run.sh` has two. Input redirections are passed
+/// over with their targets (`<in>out` writes only `out`), except `<>`, which
+/// also opens its file for writing.
+fn unquoted_output_redirects(word: &str) -> Vec<(usize, &str)> {
+    let bytes = word.as_bytes();
+    let mut operators: Vec<(usize, usize, bool)> = Vec::new();
+    let mut quote = None;
+    let mut at = 0usize;
+    while let Some(&byte) = bytes.get(at) {
+        match quote {
+            Some(open) => {
+                if byte == b'\\' && open == b'"' {
+                    at += 1;
+                } else if byte == open {
+                    quote = None;
+                }
+            }
+            None => match byte {
+                b'\\' => at += 1,
+                b'\'' | b'"' => quote = Some(byte),
+                b'<' | b'>' => {
+                    let start = at;
+                    let mut writes = false;
+                    while let Some(&operator) = bytes.get(at) {
+                        if !matches!(operator, b'<' | b'>' | b'|' | b'&') {
+                            break;
+                        }
+                        writes |= operator == b'>';
+                        at += 1;
+                    }
+                    operators.push((start, at, writes));
+                    continue;
+                }
+                _ => {}
+            },
+        }
+        at += 1;
+    }
+    let mut redirects = Vec::new();
+    for (index, &(start, target_start, writes)) in operators.iter().enumerate() {
+        let target_end = operators
+            .get(index + 1)
+            .map_or(word.len(), |&(next, _, _)| next);
+        if writes && let Some(target) = word.get(target_start..target_end) {
+            redirects.push((start, target));
+        }
+    }
+    redirects
+}
+
+/// The files that programs otherwise treated as readers write: `sort -o FILE`,
+/// the second operand of `uniq IN OUT`, and both names of `git mv`. Reading an
+/// option value or the input as an output only adds a name, which can only
+/// keep a body judged.
+#[derive(Default)]
+struct OutputOperands {
+    next_is_output: bool,
+    operands: usize,
+    git_mv: bool,
+}
+
+impl OutputOperands {
+    fn output_name<'a>(&mut self, program: Option<&str>, word: &'a str) -> Option<&'a str> {
+        if std::mem::take(&mut self.next_is_output) {
+            return Some(word);
+        }
+        match program? {
+            "sort" => {
+                if let Some(file) = word.strip_prefix("--output=") {
+                    return Some(file);
+                }
+                if word == "--output" {
+                    self.next_is_output = true;
+                } else if word.starts_with('-')
+                    && !word.starts_with("--")
+                    && let Some((_, file)) = word.split_once('o')
+                {
+                    if file.is_empty() {
+                        self.next_is_output = true;
+                    } else {
+                        return Some(file);
+                    }
+                }
+                None
+            }
+            "uniq" if !word.starts_with('-') => {
+                self.operands += 1;
+                (self.operands > 1).then_some(word)
+            }
+            "git" => {
+                if self.git_mv {
+                    return (!word.starts_with('-')).then_some(word);
+                }
+                self.git_mv = word == "mv";
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+/// A `NAME=value` word whose value is literal text, quotes removed.
+fn literal_assignment(word: &str) -> Option<(String, String)> {
+    let name = shell_assignment_name(word)?;
+    let (_, value) = word.split_once('=')?;
+    if value.contains(['$', '`']) {
+        return None;
+    }
+    let value = dequoted_executable_word(value).into_owned();
+    (!value.is_empty()).then(|| (name.to_string(), value))
+}
+
+/// The names a redirect target that starts with a variable (`$f`, `"${f}.sh"`)
+/// may have, from the literal values the command assigns to it. Single quotes
+/// make the text literal, so nothing is resolved there.
+fn variable_target_values(target: &str, assignments: &[(String, String)]) -> Vec<String> {
+    let body = target
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(target);
+    let Some(rest) = body.strip_prefix('$') else {
+        return Vec::new();
+    };
+    let (name, suffix) = if let Some(braced) = rest.strip_prefix('{') {
+        let Some((name, suffix)) = braced.split_once('}') else {
+            return Vec::new();
+        };
+        (name, suffix)
+    } else {
+        let end = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+            .count();
+        rest.split_at(end)
+    };
+    if name.is_empty() || suffix.contains(['$', '`', '"', '\'']) {
+        return Vec::new();
+    }
+    assignments
+        .iter()
+        .filter(|(assigned, _)| assigned == name)
+        .map(|(_, value)| format!("{value}{suffix}"))
+        .collect()
+}
+
 /// Whether the word after a split `>&` is a descriptor rather than a file:
 /// digits (`2>&1`), digits then `-` (`3>&1-` moves a descriptor), or `-`
 /// (`>&-` closes one). Any other word is treated as a file (`>& out.log`
@@ -15890,6 +16037,14 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
     // The target follows a split `>&`: there a descriptor number or `-`
     // duplicates, moves or closes a descriptor and names no file.
     let mut pending_duplication = false;
+    // A quoted or escaped `>` ended the last word: the next word is recorded
+    // as written, as it always was, but it is still read as an argument or a
+    // command (`x\>&./run.sh` runs `./run.sh` in the background).
+    let mut pending_name_only = false;
+    // Raw `$name` redirect targets, resolved after the loop.
+    let mut variable_targets: Vec<(String, usize)> = Vec::new();
+    let mut assignments: Vec<(String, String)> = Vec::new();
+    let mut output_operands = OutputOperands::default();
     for (index, token) in tokens.iter().enumerate() {
         let Some(text) = token.text(&outside) else {
             continue;
@@ -15902,6 +16057,8 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
             }
             pending_target = false;
             pending_duplication = false;
+            pending_name_only &= matches!(text, "|" | "&");
+            output_operands = OutputOperands::default();
             segments.push((segment_start, index, command_word.take(), text == "|"));
             segment_start = index + 1;
             continue;
@@ -15919,21 +16076,59 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
             // `2>&1` writes no file named `1`; recording one made a later
             // `sed -n 1,80p` look like it ran the heredoc's file (#744). A
             // word that is not a descriptor is a file (`>& out.log`).
-            if !(std::mem::take(&mut pending_duplication) && names_a_descriptor(text)) {
-                written.push((name_of(text), segment_start));
+            // Another operator may be glued on (`2>&1>run.sh`): the operand
+            // ends there and the rest is its own redirection.
+            let redirects = unquoted_output_redirects(text);
+            let operand = redirects.first().map_or(text, |&(at, _)| &text[..at]);
+            if !(std::mem::take(&mut pending_duplication) && names_a_descriptor(operand)) {
+                written.push((name_of(operand), segment_start));
+                variable_targets.push((operand.to_string(), segment_start));
+            }
+            for &(_, target) in &redirects {
+                pending_target = target.is_empty();
+                if !target.is_empty() {
+                    written.push((name_of(target), segment_start));
+                    variable_targets.push((target.to_string(), segment_start));
+                }
             }
             write_targets[index] = true;
             continue;
         }
-        if let Some(at) = text.find('>') {
-            let target = text[at..].trim_start_matches(['>', '|', '&']);
-            if target.is_empty() {
-                pending_target = true;
-            } else {
-                written.push((name_of(target), segment_start));
-                write_targets[index] = true;
+        let redirects = unquoted_output_redirects(text);
+        if !redirects.is_empty() {
+            for &(_, target) in &redirects {
+                pending_target = target.is_empty();
+                if !target.is_empty() {
+                    written.push((name_of(target), segment_start));
+                    variable_targets.push((target.to_string(), segment_start));
+                    write_targets[index] = true;
+                }
             }
             continue;
+        }
+        if std::mem::take(&mut pending_name_only) {
+            written.push((name_of(text), segment_start));
+        }
+        if let Some(at) = text.find('>') {
+            // Quoted or escaped: no redirection. A target inside the word is
+            // recorded and the word read no further, as it always was
+            // (`ssh host 'cat > f'`).
+            let target = text[at..].trim_start_matches(['>', '|', '&']);
+            if !target.is_empty() {
+                written.push((name_of(target), segment_start));
+                write_targets[index] = true;
+                continue;
+            }
+            // `x\>` ends in it: the next word is still recorded as its file,
+            // but is also read as an argument or, after `&`, as a command.
+            pending_name_only = true;
+            // It never named a segment's command, and still does not.
+            if command_word.is_none() {
+                continue;
+            }
+        }
+        if let Some(target) = output_operands.output_name(command_word.as_deref(), text) {
+            written.push((name_of(target), segment_start));
         }
         if command_word.as_deref() == Some("dd")
             && let Some(target) = text.strip_prefix("of=")
@@ -15944,6 +16139,9 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
         }
         match command_word.as_deref() {
             None => {
+                if let Some((name, value)) = literal_assignment(text) {
+                    assignments.push((name, value));
+                }
                 if !is_shell_env_assignment(text)
                     && !matches!(
                         text,
@@ -15958,10 +16156,28 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
                 written.push((name_of(text), segment_start));
                 write_targets[index] = true;
             }
+            Some("export" | "declare" | "typeset" | "readonly" | "local") => {
+                if let Some((name, value)) = literal_assignment(text) {
+                    assignments.push((name, value));
+                }
+            }
             Some(_) => {}
         }
     }
     segments.push((segment_start, tokens.len(), command_word, false));
+    // `f=out.sh; cat > $f`: the redirect writes the literal value. Every value
+    // the command gives the variable counts, whatever their order. Kept apart
+    // from `written`, since the assignment itself spells the name without
+    // using the file.
+    let mut variable_written: Vec<(String, usize)> = Vec::new();
+    for (target, first_write) in &variable_targets {
+        for value in variable_target_values(target, &assignments) {
+            variable_written.push((name_of(&value), *first_write));
+        }
+    }
+    variable_written.retain(|(name, _)| !name.is_empty() && name != "-");
+    variable_written.sort_unstable();
+    variable_written.dedup_by(|later, earlier| later.0 == earlier.0);
     let mut downstream_runs = false;
     for (start, end, program, pipes_on) in segments.iter().rev() {
         // A reader can hand a file through several filters before the shell
@@ -15981,12 +16197,12 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
     written.sort_unstable();
     // Sorting also orders each file's writes, so retain its earliest command.
     written.dedup_by(|later, earlier| later.0 == earlier.0);
-    if written.is_empty() {
+    if written.is_empty() && variable_written.is_empty() {
         return false;
     }
     // Each name is searched in every word; past a handful of distinct files
     // that would grow with the square of the command, so stay visible.
-    if written.len() > 32 {
+    if written.len() + variable_written.len() > 32 {
         return true;
     }
     let data_consumers = literal_file_data_consumers(command, &outside);
@@ -16003,6 +16219,7 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
             };
             let Some(first_write) = written
                 .iter()
+                .chain(&variable_written)
                 .filter(|(name, _)| transfer.sources.contains(name))
                 .map(|(_, first_write)| *first_write)
                 .min()
@@ -16078,19 +16295,28 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
         let synchronous_reader = ordered_readers.iter().any(|range| {
             range.start <= token.byte_range.start && token.byte_range.end <= range.end
         });
-        let mentions = written.iter().any(|(name, first_write)| {
-            if synchronous_reader && index < *first_write {
-                return false;
-            }
-            if data_consumers.iter().any(|consumer| {
-                consumer.range.start <= token.byte_range.start
-                    && token.byte_range.end <= consumer.range.end
-                    && !consumer.command_names.contains(&name.as_str())
-            }) {
-                return false;
-            }
-            mentions_name(text, name)
-        });
+        // `f=out.sh` names the value of `$f` but does not use the file.
+        let by_variable: &[(String, usize)] = if literal_assignment(text).is_some() {
+            &[]
+        } else {
+            &variable_written
+        };
+        let mentions = written
+            .iter()
+            .chain(by_variable)
+            .any(|(name, first_write)| {
+                if synchronous_reader && index < *first_write {
+                    return false;
+                }
+                if data_consumers.iter().any(|consumer| {
+                    consumer.range.start <= token.byte_range.start
+                        && token.byte_range.end <= consumer.range.end
+                        && !consumer.command_names.contains(&name.as_str())
+                }) {
+                    return false;
+                }
+                mentions_name(text, name)
+            });
         mentions
             && ((!data_consumers.is_empty() && executable_tokens[index])
                 || has_process_substitution
@@ -21416,6 +21642,76 @@ mod tests {
             "tac $(choose_file)",
         ] {
             assert!(!synchronous_file_reader(command), "{command:?}");
+        }
+    }
+
+    /// Files the command writes in ways the plain `> file` reading misses:
+    /// a redirection glued after another, the output operands of programs
+    /// that otherwise only read, and a variable with a literal value. A
+    /// quoted or escaped `>` is no redirection and does not hide the command
+    /// after `&`.
+    #[test]
+    fn written_file_check_sees_glued_and_operand_writes() {
+        assert_eq!(
+            unquoted_output_redirects("2>/dev/null>run.sh"),
+            [(1, "/dev/null"), (11, "run.sh")]
+        );
+        assert_eq!(unquoted_output_redirects("1>run.sh"), [(1, "run.sh")]);
+        assert_eq!(unquoted_output_redirects("<in>out"), [(3, "out")]);
+        assert_eq!(unquoted_output_redirects("2>"), [(1, "")]);
+        assert_eq!(unquoted_output_redirects("a<>b"), [(1, "b")]);
+        for word in ["x\\>", "\">\"", "'a>b'", "plain", "<in"] {
+            assert!(unquoted_output_redirects(word).is_empty(), "{word:?}");
+        }
+        let assigned = [("f".to_string(), "out.sh".to_string())];
+        assert_eq!(variable_target_values("$f", &assigned), ["out.sh"]);
+        assert_eq!(
+            variable_target_values("\"${f}.bak\"", &assigned),
+            ["out.sh.bak"]
+        );
+        assert!(variable_target_values("'$f'", &assigned).is_empty());
+        assert!(variable_target_values("$g", &assigned).is_empty());
+        assert_eq!(
+            literal_assignment("f=\"out.sh\""),
+            Some(("f".to_string(), "out.sh".to_string()))
+        );
+        assert_eq!(literal_assignment("f=$x"), None);
+
+        let body = "rm -rf ~/a";
+        for command in [
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nuniq notes.md out.sh; sh out.sh",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nsort notes.md -o out.sh; sh out.sh",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nsort -ro out.sh notes.md; sh out.sh",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nsort --output=out.sh notes.md; sh out.sh",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\ngit mv notes.md out.sh && sh out.sh",
+            "f=out.sh; cat > $f <<'EOF'\nrm -rf ~/a\nEOF\nsh out.sh",
+            "export f=out.sh; cat > \"$f\" <<'EOF'\nrm -rf ~/a\nEOF\nsh out.sh",
+            "cat <<'EOF' 2>&1>run.sh\nrm -rf ~/a\nEOF\nsh run.sh",
+            "cat <<'EOF' 2>/dev/null>run.sh\nrm -rf ~/a\nEOF\nsh run.sh",
+            "cat > run.sh <<'EOF'\nrm -rf ~/a\nEOF\nx\\>&./run.sh",
+        ] {
+            assert!(
+                mask_non_executing_heredocs(command).contains(body),
+                "{command:?}"
+            );
+            assert!(
+                mask_non_expanding_data_heredocs(command).contains(body),
+                "{command:?}"
+            );
+        }
+        for command in [
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nsort notes.md | uniq -c",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nuniq notes.md; wc -l notes.md",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\ngit mv notes.md docs/notes.md && git commit -m x",
+            "cat > notes.md 2>/dev/null <<'EOF'\nrm -rf ~/a\nEOF\ncat notes.md",
+            "f=notes.md; cat > \"$f\" <<'EOF'\nrm -rf ~/a\nEOF\nsh other.sh",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\ngrep \">\" notes.md; sh other.sh",
+            "cat > notes.md <<'EOF'\nrm -rf ~/a\nEOF\nsort -k2 -t, data.csv > sorted.csv; sh other.sh",
+        ] {
+            assert!(
+                !mask_non_executing_heredocs(command).contains(body),
+                "{command:?}"
+            );
         }
     }
 
