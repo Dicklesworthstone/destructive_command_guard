@@ -48,6 +48,17 @@ pub(crate) enum CmdRecoveryParseIncomplete {
     Words,
 }
 
+impl CmdRecoveryParseIncomplete {
+    /// The bound that was reached, for the reason shown to the user (#755).
+    pub(crate) const fn stage(self) -> &'static str {
+        match self {
+            Self::Bytes => "cmd_command_byte_limit",
+            Self::Statements => "cmd_statement_limit",
+            Self::Words => "cmd_statement_word_limit",
+        }
+    }
+}
+
 /// Whether cmd.exe could read `vssadmin` as a word of `command`. Without `%` or
 /// `!`, no expansion can build text, so the only ways to hide the name are a
 /// caret escape (`v^ssadmin`), a caret line continuation and quotes. Remove
@@ -108,7 +119,7 @@ pub(crate) fn cmd_vssadmin_delete_spans(
         && !cfg!(windows)
         && !crate::hook::names_windows_shell_route(command)
     {
-        crate::heredoc::mask_inert_interpreter_stdin(data_view.as_ref())
+        crate::heredoc::mask_inert_interpreter_source(data_view.as_ref())
     } else {
         data_view
     };
@@ -133,7 +144,16 @@ pub(crate) fn cmd_vssadmin_delete_spans(
             }
             let statement = &tokens[start..end];
             start = end + 1;
-            if statement.is_empty() {
+            let (Some(first), Some(last)) = (statement.first(), statement.last()) else {
+                continue;
+            };
+            // A statement that cannot spell the name cannot be a finding, so
+            // it does not use up the bound either. Python's `!=` anywhere in a
+            // long heredoc used to make every one of its lines count (#755).
+            if command
+                .get(first.byte_range.start..last.byte_range.end)
+                .is_some_and(|text| !cmd_text_may_spell_vssadmin(text))
+            {
                 continue;
             }
             statements += 1;
@@ -775,13 +795,19 @@ mod tests {
             assert!(cmd_text_may_spell_vssadmin(hidden), "{hidden:?}");
             let padded = format!(
                 "{}{hidden}",
-                "echo okay & ".repeat(MAX_CMD_RECOVERY_STATEMENTS)
+                "echo %x% & ".repeat(MAX_CMD_RECOVERY_STATEMENTS)
             );
             assert_eq!(
                 cmd_vssadmin_delete_spans(&padded, ShellDialect::Cmd),
                 Err(CmdRecoveryParseIncomplete::Statements),
                 "{hidden:?}"
             );
+            // #755: statements that cannot spell the name do not hide it.
+            let filler = "echo okay & ".repeat(4 * MAX_CMD_RECOVERY_STATEMENTS);
+            let spans = cmd_vssadmin_delete_spans(&format!("{filler}{hidden}"), ShellDialect::Cmd)
+                .expect("only one statement counts");
+            assert_eq!(spans.len(), 1, "{hidden:?}");
+            assert_eq!(spans[0].start, filler.len(), "{hidden:?}");
         }
         for text in ["echo 100%", "echo !x!", "vss admin", "x(^ )x(0)"] {
             assert_eq!(
@@ -796,7 +822,7 @@ mod tests {
     fn cmd_recovery_bounds_cannot_certify_an_unread_tail() {
         let statements = format!(
             "{}vssad%EMPTY%min delete shadows /all",
-            "echo okay & ".repeat(MAX_CMD_RECOVERY_STATEMENTS)
+            "echo %x% & ".repeat(MAX_CMD_RECOVERY_STATEMENTS)
         );
         let words = format!(
             "vssad%EMPTY%min list shadows{}",

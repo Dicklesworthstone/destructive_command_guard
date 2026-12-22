@@ -11407,6 +11407,35 @@ pub(crate) fn mask_inert_interpreter_stdin(command: &str) -> Cow<'_, str> {
     mask_interpreter_stdin_bodies(command, |_| true)
 }
 
+/// [`mask_inert_interpreter_stdin`], and also the body of a script that the
+/// command writes verbatim and then runs with one plain non-shell interpreter
+/// call ([`written_heredoc_interpreter`]). The interpreter gets the same bytes
+/// either way, so whether a Windows shell could read them has one answer: the
+/// stdin form of a Python file was checked where the written form, at 130
+/// lines, was reported as unverified cmd.exe text (#755).
+///
+/// Only the Windows-shell questions ask this, and only off Windows. Every
+/// other consumer keeps the narrower mask, and the source still reaches the
+/// language analysis and the raw pattern scan.
+#[must_use]
+pub(crate) fn mask_inert_interpreter_source(command: &str) -> Cow<'_, str> {
+    let view = mask_inert_interpreter_stdin(command);
+    let written = written_heredoc_interpreter(command).filter(|source| {
+        matches!(
+            source.language,
+            ScriptLanguage::Python
+                | ScriptLanguage::JavaScript
+                | ScriptLanguage::Ruby
+                | ScriptLanguage::Perl
+                | ScriptLanguage::Php
+        )
+    });
+    match written {
+        Some(source) => Cow::Owned(blank_ranges(view.as_ref(), &[source.body])),
+        None => view,
+    }
+}
+
 /// Mask only quoted Python/JavaScript interpreter heredoc bodies (the exact
 /// languages eligible for documentation-mask proofs), leaving other non-shell
 /// interpreters (perl, ruby, php) untouched.

@@ -21649,7 +21649,7 @@ fn evaluate_command_in_dialect_union(
 
     let fanout_data_view = crate::heredoc::mask_non_expanding_data_heredocs(command);
     let fanout_source = if !cfg!(windows) && !crate::hook::names_windows_shell_route(command) {
-        crate::heredoc::mask_inert_interpreter_stdin(fanout_data_view.as_ref())
+        crate::heredoc::mask_inert_interpreter_source(fanout_data_view.as_ref())
     } else {
         fanout_data_view
     };
@@ -33059,7 +33059,8 @@ fn evaluate_packs_with_allowlists_at_depth(
     // Set when a bounded native Windows pass stopped before reading
     // every statement. Only a denial may follow it; an allow becomes the
     // configured incomplete-analysis outcome below.
-    let mut native_semantic_analysis_incomplete = false;
+    // The first bounded native analysis that stopped short, by name (#755).
+    let mut native_semantic_analysis_incomplete: Option<&'static str> = None;
     // Both packs carry the same recovery command, with independent rule
     // grants. Parse its native source once while retaining each pack's place
     // in the existing evaluation order.
@@ -33236,7 +33237,9 @@ fn evaluate_packs_with_allowlists_at_depth(
                         }
                     }
                 }
-                Err(_) => native_semantic_analysis_incomplete = true,
+                Err(limit) => {
+                    native_semantic_analysis_incomplete.get_or_insert_with(|| limit.stage());
+                }
             }
             // A grant for this recovery rule never skips another operation
             // protected by the same pack or a later enabled pack.
@@ -33350,7 +33353,8 @@ fn evaluate_packs_with_allowlists_at_depth(
                     // incomplete-analysis outcome instead of an allow — never a
                     // `windows-filesystem-semantic-unverified` finding the pass
                     // did not make (#569).
-                    native_semantic_analysis_incomplete = true;
+                    native_semantic_analysis_incomplete
+                        .get_or_insert("windows_filesystem_command_limit");
                 }
                 crate::packs::windows::filesystem::WindowsFilesystemSemanticDecision::NoMatch
                     if shell_dialect != ShellDialect::Unknown =>
@@ -33471,7 +33475,9 @@ fn evaluate_packs_with_allowlists_at_depth(
                         }
                     }
                     Ok(None) => {}
-                    Err(()) => native_semantic_analysis_incomplete = true,
+                    Err(()) => {
+                        native_semantic_analysis_incomplete.get_or_insert("mv_to_trash_analysis");
+                    }
                 }
             }
             if let Some(result) = evaluate_core_filesystem_pack(
@@ -34444,8 +34450,14 @@ fn evaluate_packs_with_allowlists_at_depth(
 
     // An unread remainder is not a clean one, and a rule-scoped allowlist hit
     // elsewhere does not authorize what was never analyzed.
-    if native_semantic_analysis_incomplete {
-        return EvaluationResult::indeterminate_due_to_budget();
+    // Name the analysis: the hook's time budget is not what ran out (#755).
+    if let Some(stage) = native_semantic_analysis_incomplete {
+        crate::perf::note_incomplete_analysis(stage);
+        return EvaluationResult {
+            decision: EvaluationDecision::Indeterminate,
+            incomplete_stage: Some(stage),
+            ..EvaluationResult::allowed()
+        };
     }
 
     if let Some((matched, layer, reason)) = first_allowlist_hit {

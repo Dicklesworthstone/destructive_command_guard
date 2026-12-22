@@ -3281,11 +3281,12 @@ pub fn refine_shell_dialect(command: &str, labeled: ShellDialect) -> ShellDialec
 /// Activation asks whether the payload IS a Windows-shell payload, which is a
 /// narrower question than whether [`refine_shell_dialect`] should distrust the
 /// label. A proven, quoted non-shell interpreter body (`python3 - <<'PY'`, see
-/// [`crate::heredoc::mask_inert_interpreter_stdin`]) answers it no on a
-/// non-Windows host (#569). Its bytes are Python/JavaScript/… source, and the
-/// heredoc operator around them is itself proof that no PowerShell runs the
-/// payload: PowerShell reserves `<` and rejects the whole script at parse
-/// time, and cmd.exe does not exist there. What the source can hand to a shell
+/// [`crate::heredoc::mask_inert_interpreter_source`]) answers it no on a
+/// non-Windows host (#569), and so does the same source written to a file from
+/// a quoted heredoc and then run by that interpreter (#755). Its bytes are
+/// Python/JavaScript/… source, and the heredoc operator around them is itself
+/// proof that no PowerShell runs the payload: PowerShell reserves `<` and
+/// rejects the whole script at parse time, and cmd.exe does not exist there. What the source can hand to a shell
 /// is decided by its own runtime, and off Windows every implicit shell sink
 /// (`os.system`, `shell=True`, `child_process.exec`, Ruby/Perl `system`, PHP
 /// `shell_exec`) is `/bin/sh`. Counting a regex such as
@@ -3307,7 +3308,7 @@ pub fn refine_shell_dialect(command: &str, labeled: ShellDialect) -> ShellDialec
 /// cmd.exe even on a Linux host (WSL interop runs `python.exe - <<'PY'`).
 /// Unquoted delimiters, shell receivers, `-c`/script-file owners, rebound
 /// interpreter names and every other unproven case keep it on every host,
-/// because `mask_inert_interpreter_stdin` declines to mask them.
+/// because `mask_inert_interpreter_source` declines to mask them.
 fn command_is_windows_shell_payload_on_host(command: &str, host_is_windows: bool) -> bool {
     let visible = crate::heredoc::mask_non_expanding_data_heredocs(command);
     if !command_has_powershell_shape(visible.as_ref()) {
@@ -3316,7 +3317,7 @@ fn command_is_windows_shell_payload_on_host(command: &str, host_is_windows: bool
     if host_is_windows || names_windows_shell_route(command) {
         return true;
     }
-    match crate::heredoc::mask_inert_interpreter_stdin(visible.as_ref()) {
+    match crate::heredoc::mask_inert_interpreter_source(visible.as_ref()) {
         std::borrow::Cow::Borrowed(_) => true,
         std::borrow::Cow::Owned(outer) => command_has_powershell_shape(&outer),
     }
@@ -6134,6 +6135,9 @@ python3 /tmp/x/a.py && for f in a.txt; do rg -c '^(<<<<<<<|=======|>>>>>>>)( |$)
                 .to_string(),
             "python3 - <<\"PY\"\nprint('a|g^it status')\nPY".to_string(),
             "node - <<'JS'\nconsole.log('a|Remove-Item -Recurse -Force C:/x');\nJS".to_string(),
+            // The same source written to a file and then run (#755).
+            "cat > /tmp/x/a.py <<'EOF'\nprint('a|g^it status')\nEOF\npython3 /tmp/x/a.py"
+                .to_string(),
         ];
         for command in &inert {
             assert!(
@@ -6171,6 +6175,14 @@ python3 /tmp/x/a.py && for f in a.txt; do rg -c '^(<<<<<<<|=======|>>>>>>>)( |$)
             "python3 - <<'PY'\nimport os\nf = getattr(os, 'system')\nf(\"pwsh -c 'x; Clear-Content ~/important.db'\")\nPY",
             "python3 - <<'PY'\nimport os\nf = getattr(os, 'system')\nf(\"/usr/bin/powershell -c 'x; Remove-Item -Recurse -Force ~/x'\")\nPY",
             "python3 - <<'PY'\nopen('x.ps1', 'w').write('x; Remove-Item -Recurse -Force ~/x')\nPY\npwsh x.ps1",
+            // A written file proves nothing when a shell runs it, when its
+            // body expands, when it is appended to, or when another command
+            // follows (#755).
+            "cat > /tmp/x/a <<'EOF'\nRemove-Item -Recurse -Force C:\\x\nEOF\nbash /tmp/x/a",
+            "cat > /tmp/x/a <<'EOF'\nRemove-Item -Recurse -Force C:\\x\nEOF\npwsh /tmp/x/a",
+            "cat > /tmp/x/a.py <<EOF\nRemove-Item -Recurse -Force C:\\x\nEOF\npython3 /tmp/x/a.py",
+            "cat >> /tmp/x/a.py <<'EOF'\nRemove-Item -Recurse -Force C:\\x\nEOF\npython3 /tmp/x/a.py",
+            "cat > /tmp/x/a.py <<'EOF'\nprint(1)\nEOF\npython3 /tmp/x/a.py\nformat D: /q",
         ] {
             for host_is_windows in [false, true] {
                 assert!(
