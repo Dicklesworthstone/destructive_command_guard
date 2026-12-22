@@ -17282,9 +17282,12 @@ enum HeredocOutput {
     Executes,
 }
 
+/// A longer command is not parsed for its heredocs, so nothing in it is proven
+/// to be a program's input.
+pub(crate) const MAX_HEREDOC_MASK_SOURCE_BYTES: usize = 256 * 1024;
+
 fn active_heredocs(command: &str) -> Option<Vec<ActiveHeredoc>> {
     let _phase = crate::perf::PhaseTimer::start("heredoc_structure");
-    const MAX_HEREDOC_MASK_SOURCE_BYTES: usize = 256 * 1024;
     if command.len() > MAX_HEREDOC_MASK_SOURCE_BYTES {
         return None;
     }

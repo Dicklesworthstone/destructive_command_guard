@@ -470,7 +470,14 @@ fn test_long_powershell_stdin_above_statement_bound_is_indeterminate() {
     );
     let json = parse_json(&output);
     assert_eq!(json["decision"], "indeterminate", "{json}");
-    assert_eq!(json["source"], "analysis_budget", "{json}");
+    // The statement bound itself, not a rule that happened to run out (#539).
+    assert_eq!(json["source"], "analysis_incomplete", "{json}");
+    assert!(
+        json["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("windows_filesystem_command_limit")),
+        "{json}"
+    );
     assert!(json["rule_id"].is_null(), "{json}");
     assert!(json["pattern_name"].is_null(), "{json}");
 }

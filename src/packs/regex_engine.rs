@@ -163,16 +163,20 @@ fn record_evaluation_failure(
     );
 }
 
+const fn ran_out_of_steps(error: &fancy_regex::Error) -> bool {
+    matches!(
+        error,
+        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::BacktrackLimitExceeded)
+    )
+}
+
 fn record_runtime_failure(
     operation: RegexOperation,
     error: &fancy_regex::Error,
     backtrack_limit: usize,
     identity: Option<&RegexRuleIdentity>,
 ) {
-    let cause = if matches!(
-        error,
-        fancy_regex::Error::RuntimeError(fancy_regex::RuntimeError::BacktrackLimitExceeded)
-    ) {
+    let cause = if ran_out_of_steps(error) {
         RegexFailureCause::BacktrackLimit {
             steps: backtrack_limit,
         }
@@ -188,10 +192,17 @@ fn record_runtime_failure(
 /// bound worst-case evaluation time for pathological patterns (especially from
 /// external packs). This is a work limit, not a wall-clock timeout: the cost
 /// of a step depends on the expression, input, and host. When exceeded,
-/// `fancy_regex` returns `BacktrackLimitExceeded` and our match methods
-/// return `false`/`None`. Inside command evaluation an error also marks the
-/// analysis incomplete, so those fallback values can never prove an allow.
+/// `fancy_regex` returns `BacktrackLimitExceeded`, and the search is repeated
+/// once, with the same limit, from only the places where the expression could
+/// start. If that runs out too, our match methods return `false`/`None`.
+/// Inside command evaluation an error also marks the analysis incomplete, so
+/// those fallback values can never prove an allow.
 pub const BACKTRACK_LIMIT: usize = 100_000;
+
+/// Longest text whose search is repeated: the default limit on a command. A
+/// longer one needs a raised limit, and some analyses give up on it. A rule
+/// that ran out keeps such a command unverified, as before.
+const MAX_REPEATED_SEARCH_BYTES: usize = crate::config::DEFAULT_MAX_COMMAND_BYTES;
 
 /// Linear-time expression that cannot match at any byte position.
 ///
@@ -254,7 +265,43 @@ pub enum CompiledRegex {
         regex: fancy_regex::Regex,
         /// Per-pattern maximum backtracking steps supplied to the builder.
         backtrack_limit: usize,
+        /// The same expression, searched only where it could start. Built
+        /// when a search first runs out of steps.
+        seeking: OnceLock<Option<Box<fancy_regex::Regex>>>,
     },
+}
+
+/// Run `search`. If it runs out of steps, run it once more, only from the
+/// places where the expression could start (#539).
+///
+/// An ordinary search tries the expression at every byte, so a long text uses
+/// up the limit even when nothing in it resembles a match. `fancy-regex` finds
+/// the candidates with a linear expression that drops lookarounds and atomic
+/// groups, so it matches wherever the expression does. This is only the second
+/// attempt: every search that finishes within the limit is answered by the
+/// ordinary engine alone.
+fn search_within_limit<'t, T>(
+    regex: &fancy_regex::Regex,
+    backtrack_limit: usize,
+    seeking: &OnceLock<Option<Box<fancy_regex::Regex>>>,
+    text: &'t str,
+    search: impl Fn(&fancy_regex::Regex, &'t str) -> Result<T, fancy_regex::Error>,
+) -> Result<T, fancy_regex::Error> {
+    let error = match search(regex, text) {
+        Err(error) if ran_out_of_steps(&error) && text.len() <= MAX_REPEATED_SEARCH_BYTES => error,
+        finished => return finished,
+    };
+    seeking
+        .get_or_init(|| {
+            fancy_regex::RegexBuilder::new(regex.as_str())
+                .backtrack_limit(backtrack_limit)
+                .seek(true)
+                .build()
+                .ok()
+                .map(Box::new)
+        })
+        .as_deref()
+        .map_or(Err(error), |regex| search(regex, text))
 }
 
 impl CompiledRegex {
@@ -280,32 +327,15 @@ impl CompiledRegex {
         let _phase = crate::perf::phase(crate::perf::ProfilePhase::RegexCompile);
         let pattern = canonical_pattern(pattern);
         if needs_backtracking_engine(pattern) {
-            fancy_regex::RegexBuilder::new(pattern)
-                .backtrack_limit(limit)
-                .build()
-                .map(|regex| Self::Backtracking {
-                    regex,
-                    backtrack_limit: limit,
-                })
-                .map_err(|e| format!("fancy_regex compile error: {e}"))
+            Self::backtracking(pattern, limit)
         } else {
             match regex::Regex::new(pattern) {
                 Ok(re) => Ok(Self::Linear(re)),
                 Err(e) => {
                     // Fall back to backtracking engine if linear engine fails
                     // This handles any advanced features that needs_backtracking_engine() missed
-                    fancy_regex::RegexBuilder::new(pattern)
-                        .backtrack_limit(limit)
-                        .build()
-                        .map(|regex| Self::Backtracking {
-                            regex,
-                            backtrack_limit: limit,
-                        })
-                        .map_err(|fancy_err| {
-                            format!(
-                                "regex compile error: {e}, fancy_regex compile error: {fancy_err}"
-                            )
-                        })
+                    Self::backtracking(pattern, limit)
+                        .map_err(|fancy_err| format!("regex compile error: {e}, {fancy_err}"))
                 }
             }
         }
@@ -329,12 +359,17 @@ impl CompiledRegex {
     /// Returns an error if the pattern fails to compile.
     pub fn new_backtracking(pattern: &str) -> Result<Self, String> {
         let _phase = crate::perf::phase(crate::perf::ProfilePhase::RegexCompile);
+        Self::backtracking(pattern, BACKTRACK_LIMIT)
+    }
+
+    fn backtracking(pattern: &str, backtrack_limit: usize) -> Result<Self, String> {
         fancy_regex::RegexBuilder::new(pattern)
-            .backtrack_limit(BACKTRACK_LIMIT)
+            .backtrack_limit(backtrack_limit)
             .build()
             .map(|regex| Self::Backtracking {
                 regex,
-                backtrack_limit: BACKTRACK_LIMIT,
+                backtrack_limit,
+                seeking: OnceLock::new(),
             })
             .map_err(|e| format!("fancy_regex compile error: {e}"))
     }
@@ -354,7 +389,11 @@ impl CompiledRegex {
             Self::Backtracking {
                 regex,
                 backtrack_limit,
-            } => regex.is_match(text).unwrap_or_else(|error| {
+                seeking,
+            } => search_within_limit(regex, *backtrack_limit, seeking, text, |regex, text| {
+                regex.is_match(text)
+            })
+            .unwrap_or_else(|error| {
                 record_runtime_failure(RegexOperation::Match, &error, *backtrack_limit, identity);
                 false
             }),
@@ -380,18 +419,15 @@ impl CompiledRegex {
             Self::Backtracking {
                 regex,
                 backtrack_limit,
-            } => regex
-                .find(text)
-                .unwrap_or_else(|error| {
-                    record_runtime_failure(
-                        RegexOperation::Find,
-                        &error,
-                        *backtrack_limit,
-                        identity,
-                    );
-                    None
-                })
-                .map(|m| (m.start(), m.end())),
+                seeking,
+            } => search_within_limit(regex, *backtrack_limit, seeking, text, |regex, text| {
+                regex.find(text)
+            })
+            .unwrap_or_else(|error| {
+                record_runtime_failure(RegexOperation::Find, &error, *backtrack_limit, identity);
+                None
+            })
+            .map(|m| (m.start(), m.end())),
         }
     }
 
@@ -420,18 +456,20 @@ impl CompiledRegex {
             Self::Backtracking {
                 regex,
                 backtrack_limit,
-            } => regex
-                .find_from_pos(text, start)
-                .unwrap_or_else(|error| {
-                    record_runtime_failure(
-                        RegexOperation::FindFrom,
-                        &error,
-                        *backtrack_limit,
-                        identity,
-                    );
-                    None
-                })
-                .map(|m| (m.start(), m.end())),
+                seeking,
+            } => search_within_limit(regex, *backtrack_limit, seeking, text, |regex, text| {
+                regex.find_from_pos(text, start)
+            })
+            .unwrap_or_else(|error| {
+                record_runtime_failure(
+                    RegexOperation::FindFrom,
+                    &error,
+                    *backtrack_limit,
+                    identity,
+                );
+                None
+            })
+            .map(|m| (m.start(), m.end())),
         }
     }
 
@@ -463,12 +501,14 @@ impl CompiledRegex {
             Self::Backtracking {
                 regex,
                 backtrack_limit,
-            } => regex
-                .try_replacen(text, limit, rep)
-                .unwrap_or_else(|error| {
-                    record_runtime_failure(RegexOperation::Replace, &error, *backtrack_limit, None);
-                    Cow::Borrowed(text)
-                }),
+                seeking,
+            } => search_within_limit(regex, *backtrack_limit, seeking, text, |regex, text| {
+                regex.try_replacen(text, limit, rep)
+            })
+            .unwrap_or_else(|error| {
+                record_runtime_failure(RegexOperation::Replace, &error, *backtrack_limit, None);
+                Cow::Borrowed(text)
+            }),
         }
     }
 }
@@ -963,6 +1003,62 @@ impl std::fmt::Display for LazyCompiledRegex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ordinary search tries this expression at every byte. The text has no
+    /// `drop`, so the second attempt has nothing to try until the real one.
+    #[test]
+    fn a_search_that_runs_out_is_repeated_from_candidates_issue_539() {
+        const PATTERN: &str = r"(?<![\w-])(?:tool\s+)*drop(?=\s+all\b)";
+        const LIMIT: usize = 500;
+        let long = "the quick brown fox reads the page\n".repeat(400);
+        let missing = format!("{long}drop some; airdrop all");
+        let present = format!("{missing}; tool drop all; {long}");
+        let at = missing.len() + 2;
+        let found = Some((at, at + "tool drop".len()));
+        let unlimited = fancy_regex::Regex::new(PATTERN).unwrap();
+        assert_eq!(
+            unlimited
+                .find(&present)
+                .unwrap()
+                .map(|span| (span.start(), span.end())),
+            found
+        );
+        assert!(!unlimited.is_match(&missing).unwrap());
+
+        let scope = RegexEvaluationScope::enter();
+        let compiled = CompiledRegex::new_with_backtrack_limit(PATTERN, LIMIT).unwrap();
+        let CompiledRegex::Backtracking { regex, seeking, .. } = &compiled else {
+            panic!("a lookaround needs the backtracking engine");
+        };
+        assert!(compiled.is_match("tool drop all"));
+        assert!(!compiled.is_match("airdrop all"));
+        assert!(
+            seeking.get().is_none(),
+            "a search that finishes is answered by the ordinary engine"
+        );
+        for text in [&missing, &present] {
+            assert!(regex.find(text).is_err(), "the ordinary search runs out");
+        }
+        assert!(!compiled.is_match(&missing));
+        assert_eq!(compiled.find(&missing), None);
+        assert_eq!(compiled.find_from(&missing, 1), None);
+        assert_eq!(compiled.replacen(&missing, 1, "keep"), missing);
+        assert!(compiled.is_match(&present));
+        assert_eq!(compiled.find(&present), found);
+        assert_eq!(compiled.find_from(&present, 1), found);
+        assert_eq!(compiled.find_from(&present, at + 5), Some((at + 5, at + 9)));
+        assert_eq!(
+            compiled.replacen(&present, 1, "keep"),
+            present.replacen("tool drop all", "keep all", 1)
+        );
+        assert!(!scope.has_failed(), "every search was answered");
+
+        // Past the default command limit a search that runs out stays unanswered.
+        let too_long = format!("{}{present}", long.repeat(5));
+        assert!(too_long.len() > MAX_REPEATED_SEARCH_BYTES);
+        assert!(!compiled.is_match(&too_long));
+        assert!(scope.has_failed());
+    }
 
     #[test]
     fn regex_errors_are_distinct_from_proven_misses_during_evaluation() {

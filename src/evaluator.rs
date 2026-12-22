@@ -46642,7 +46642,24 @@ fn dynamic_source_verdict(
         &content.content,
         content.language,
         python2,
-    ) || !content
+    ) {
+        return None;
+    }
+    // Too long a command is not parsed for whose input each body is. Carrying
+    // on in silence would pass the body off as read.
+    if command.len() > crate::heredoc::MAX_HEREDOC_MASK_SOURCE_BYTES
+        && content.heredoc_type.is_some()
+        && content
+            .execution_target()
+            .is_some_and(crate::heredoc::is_non_shell_interpreter_stdin_command)
+    {
+        return (!crate::packs::regex_engine::record_incomplete_analysis(
+            "dynamic_source_analysis",
+            &"a command too long to tell whose input a heredoc body is",
+        ))
+        .then(EvaluationResult::indeterminate_due_to_budget);
+    }
+    if !content
         .content_range
         .as_ref()
         .is_some_and(|range| crate::heredoc::range_is_inert_interpreter_stdin(command, range))
@@ -68218,6 +68235,70 @@ mod tests {
         let unread =
             evaluate_with_pack_ids_and_allowlists_at_path(&past, &pack_ids, &allowlists, None);
         assert!(unread.is_indeterminate(), "{unread:?}");
+    }
+
+    /// Nothing shows whose input a body is in a command too long to be parsed,
+    /// so a call on unreadable source in it is reported as unread. For Ruby only
+    /// an unrelated rule that ran out of steps used to hold it (#539).
+    #[test]
+    fn a_dynamic_source_call_in_a_command_too_long_to_parse_is_reported() {
+        let config = default_config();
+        let compiled = config.overrides.compile();
+        let allowlists = default_allowlists();
+        let settings = config.heredoc_settings();
+        let limits = crate::heredoc::ExtractionLimits {
+            timeout_ms: 5_000,
+            ..Default::default()
+        };
+        let filler = format!("1; # {}\n", "a".repeat(58)).repeat(5_000);
+        for (receiver, call) in [("ruby -", "eval x"), ("python3 -", "exec(x)")] {
+            for (body, expected) in [
+                (format!("{filler}{call}\n"), Some("dynamic_source_analysis")),
+                (format!("{call}\n{filler}"), Some("dynamic_source_analysis")),
+                (filler.clone(), None),
+            ] {
+                let command = format!("{receiver} <<'EOF'\n{body}EOF");
+                assert!(command.len() > crate::heredoc::MAX_HEREDOC_MASK_SOURCE_BYTES);
+                let context = HeredocEvaluationContext {
+                    allowlists: &allowlists,
+                    heredoc_settings: &settings,
+                    project_path: None,
+                    deadline: None,
+                    enabled_keywords: &[],
+                    ordered_packs: &[],
+                    keyword_index: None,
+                    compiled_overrides: &compiled,
+                    allow_once_audit: None,
+                    shell_dialect: ShellDialect::Posix,
+                    nested_command_depth: 0,
+                    inherited_automated_stdin: false,
+                };
+                let ExtractionResult::Extracted(items) =
+                    crate::heredoc::extract_content(&command, &limits)
+                else {
+                    panic!("{receiver}: the body must be extracted");
+                };
+                assert_eq!(items.len(), 1, "{receiver}");
+                let scope = crate::packs::regex_engine::RegexEvaluationScope::enter();
+                let verdict = dynamic_source_verdict(&command, &items[0], context, &mut None);
+                assert!(
+                    verdict.is_none(),
+                    "{receiver}: the scope carries the record"
+                );
+                assert_eq!(scope.incomplete_stage(), expected, "{receiver}");
+                assert_eq!(scope.has_failed(), expected.is_some(), "{receiver}");
+                drop(scope);
+                // Without a scope nobody would hear of it, so the check decides.
+                let verdict = dynamic_source_verdict(&command, &items[0], context, &mut None);
+                assert_eq!(
+                    verdict
+                        .as_ref()
+                        .is_some_and(EvaluationResult::is_indeterminate),
+                    expected.is_some(),
+                    "{receiver}"
+                );
+            }
+        }
     }
 
     /// A shell `-c` script that is wholly an expansion or substitution runs
