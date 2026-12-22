@@ -156,6 +156,12 @@ command is reported as blocked rather than as a failed hook. See
 [docs/codex-integration.md](docs/codex-integration.md) for protocol details,
 manual probes, and troubleshooting.
 
+### Companion skill
+
+The [dcg skill](https://jeffreys-skills.md/skills/dcg?utm_source=github&utm_campaign=destructive_command_guard) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to handle a blocked command, choose a safer one and configure dcg's packs and allowlists.
+It needs a paid subscription; dcg works without it.
+
 ---
 
 ## Origins & Authors
