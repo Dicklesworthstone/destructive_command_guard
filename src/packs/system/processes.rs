@@ -348,7 +348,25 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
             executables = ["tmux"]
         ),
     ]
+    .into_iter()
+    .map(|mut pattern| {
+        if pattern.name == Some("pid-lookup-feeds-kill") {
+            pattern.regex = pattern
+                .regex
+                .requiring_linear_superset(PID_LOOKUP_KILL_LINEAR_SUPERSET);
+        }
+        pattern
+    })
+    .collect()
 }
+
+/// The `pid-lookup-feeds-kill` rule without its lookarounds and its leading
+/// `\A.*?`; its two `ps` substitution branches become one that covers both. It
+/// matches wherever the rule does, and the linear engine runs it in one pass.
+/// The rule reads the whole command from its first byte, so its search cannot
+/// be repeated from candidates (#539), and about 16 KB without any lookup used
+/// up its steps and left the command unverified.
+const PID_LOOKUP_KILL_LINEAR_SUPERSET: &str = r#"(?s)(?:(?:pgrep|pidof)\s|lsof\b[^|;&\n]*?\s-[A-Za-z]*t|(?:\$\(|`)\s*ps\b|ps\b[^|;&\n]*\|[^\n]*?\bwhile\b).*?kill(?:\s+-[A-Za-z0-9]+|\s+-[sn]\s+\S+)*(?:\s+--)?\s+"?-?\\?\$"#;
 
 #[cfg(test)]
 mod tests {
@@ -386,6 +404,76 @@ mod tests {
              kill -TERM $p 2>/dev/null; }; for p in $(pgrep -f 'verify_loop[.]sh'); do \
              kill_tree $(ps -o ppid= -p $p | tr -d ' '); done; sleep 2",
             "pid-lookup-feeds-kill",
+        );
+    }
+
+    /// #539: the linear superset matches wherever `pid-lookup-feeds-kill` does,
+    /// so text it misses can skip a search that ran out of steps on long
+    /// commands without any process lookup.
+    #[test]
+    fn pid_lookup_search_runs_only_where_the_linear_superset_matches_issue_539() {
+        let pack = create_pack();
+        let rule = pack
+            .destructive_patterns
+            .iter()
+            .find(|p| p.name == Some("pid-lookup-feeds-kill"))
+            .expect("the rule must exist");
+        let superset =
+            regex::Regex::new(PID_LOOKUP_KILL_LINEAR_SUPERSET).expect("superset compiles");
+
+        let mut denied = Vec::new();
+        for lookup in [
+            "p=$(pgrep -f x)",
+            "for p in $(/usr/bin/pgrep -P $q)",
+            "p=`pidof x`",
+            "p=$(lsof -nP -iTCP:80 -t)",
+            "p=$(ps -o ppid= -p $q)",
+            "p=$(ps aux | awk '{print $2}')",
+            "ps ax | grep x | while read p",
+        ] {
+            for kill in [
+                "kill $p",
+                "kill -9 \"$p\"",
+                "kill -s TERM -- \"-$p\"",
+                "/bin/kill \\$p",
+            ] {
+                denied.push(format!("{lookup}; do {kill}; done"));
+                denied.push(format!("{lookup}\n# then\n{kill}"));
+            }
+        }
+        for command in &denied {
+            assert!(superset.is_match(command), "superset must match: {command}");
+            assert!(rule.regex.is_match(command), "rule must match: {command}");
+        }
+        // The superset ignores the lookarounds; the rule still decides.
+        for probe in [
+            "p=$(pgrep -f x); kill -0 $p",
+            "my-pgrep x; kill $p",
+            "p=$(pidof x); pkill $p",
+            "p=$(ps -p 7 -o stat=); kill $p",
+        ] {
+            assert!(superset.is_match(probe), "{probe}");
+            assert!(!rule.regex.is_match(probe), "{probe}");
+        }
+
+        let source = "print('ps aux', kill, \"$p\")\n".repeat(2_200);
+        for command in [
+            format!("python3 - <<'EOF'\n{source}EOF"),
+            format!("{source}kill $p"),
+            format!("pgrep -f x\n{source}"),
+        ] {
+            let scope = crate::packs::regex_engine::RegexEvaluationScope::enter();
+            assert!(!rule.regex.is_match(&command));
+            assert!(
+                !scope.has_failed(),
+                "{} bytes without a lookup-fed kill must not exhaust the search",
+                command.len()
+            );
+        }
+        // A real one in front of the same text is still found.
+        assert!(
+            rule.regex
+                .is_match(&format!("kill $(pgrep x); p=$(pgrep x); kill $p\n{source}"))
         );
     }
 
