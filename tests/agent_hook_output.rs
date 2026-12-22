@@ -1324,6 +1324,9 @@ fn test_droid_payload_history_is_attributed_to_droid() {
             ("DCG_HISTORY_ENABLED", "1"),
             ("DCG_HISTORY_DB", database.to_str().unwrap()),
             ("CLAUDECODE", "1"),
+            // The hook waits for its history row only within this budget. The
+            // default is one second, which a starved host can use up.
+            ("DCG_HOOK_TIMEOUT_MS", "5000"),
         ],
     );
     assert_droid_denial(&stdout, &stderr, code);
