@@ -294,6 +294,37 @@ fn prose_names_the_trash_exception_to_the_home_depth_rule() {
     }
 }
 
+/// GitHub #605 follow-up: the home-move bullet said "quoted or not", but a
+/// path quoted only in part is denied. The prose must say which quoting is
+/// read, and the spelling it recommends for a name with a space must work.
+#[test]
+fn prose_says_which_quoting_the_home_move_reads() {
+    let registry = PackRegistry::new();
+    let pack = registry
+        .get("core.filesystem")
+        .expect("core.filesystem pack resolves");
+    let hit = pack
+        .check("mv ~/Documents/\"a b\" ~/Documents/c")
+        .expect("expected DENY for a partly quoted path");
+    assert_eq!(hit.name, Some("mv-sensitive-source-root-home"));
+    let prose = hit.explanation.expect("explanation");
+    assert!(!prose.contains("quoted or not"), "{prose}");
+    assert!(
+        prose.contains("put one pair of quotes around all of it")
+            && prose.contains("`mv \"/Users/<you>/Documents/a b\" \"/Users/<you>/Documents/c\"`"),
+        "the prose must name the quoting it reads: {prose}"
+    );
+    for command in [
+        "mv ~/Documents/a ~/Documents/b",
+        "mv \"/Users/u/Documents/a b\" \"/Users/u/Documents/c\"",
+        "mv '/home/u/Documents/a b' '/home/u/Documents/c d'",
+        "mv \"/Users/u/Documents/a b\" /Users/u/.Trash/",
+        "mv \"/Users/u/Documents/a b\" ~/.Trash/",
+    ] {
+        assert_allowed(command);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GitHub #422: the same rename written with a relative source
 // ---------------------------------------------------------------------------

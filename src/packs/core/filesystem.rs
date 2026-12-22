@@ -6308,9 +6308,14 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
              `/usr`, `/var`, `/home`, `~`, `$HOME`, ...) blocks here, including \
              in-place renames within /etc.\n\n\
              Safer alternatives:\n\
-             - Rename or move within one home subtree — allowed, quoted or not:\n  \
+             - Rename or move within one home subtree — allowed:\n  \
                `mv ~/Documents/<a> ~/Documents/<b>` (both sides at least two components \
                below the home root, no dotfile tree, no `..`).\n\
+             - Quoting, here and for the Trash move below: leave a path bare, or put one \
+               pair of quotes around all of it. A path quoted only in part, such as \
+               `~/Documents/\"a b\"`, can be denied. The shell does not expand `~` inside \
+               quotes, so for a name with a space write the home directory out:\n  \
+               `mv \"/Users/<you>/Documents/a b\" \"/Users/<you>/Documents/c\"`.\n\
              - Soft-delete into the platform Trash (recoverable; allowed for a source \
                under a home directory, under a temp directory, or a relative path, not \
                for any other absolute path):\n  \
