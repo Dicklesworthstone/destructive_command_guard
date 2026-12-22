@@ -13011,14 +13011,49 @@ fn inline_interpreter_has_no_consumer<'tree, N: ast_grep_core::source::SgNode<'t
         && read_only_filter()
 }
 
+thread_local! {
+    /// The arrows of the last command asked about. The redirect rules ask once
+    /// for each segment, and every line of a written script is a segment, so a
+    /// script was parsed again for each of its own lines (#756). The answer is
+    /// a function of the command text and the process environment (an exported
+    /// shell function can override `cat`), which the process does not change.
+    static WRITTEN_ARROWS: std::cell::RefCell<Option<(String, Vec<usize>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    // Arrow proofs actually computed on this thread (#756).
+    static ARROW_PROOFS_RUN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The `>` bytes that JavaScript itself parses as arrow operators in a
 /// proven written script (#519). Do not exempt the whole body from redirect
 /// or launcher rules: strings passed through opaque sinks can still hold
 /// shell syntax, and their conservative raw-pattern evidence must survive.
 pub(crate) fn written_javascript_arrow_offsets(command: &str) -> Vec<usize> {
-    if !command.contains("=>") {
+    if !command.contains("=>") || command.len() > MAX_SUBSTITUTION_SOURCE_BYTES {
         return Vec::new();
     }
+    let kept = WRITTEN_ARROWS.with(|last| {
+        last.borrow()
+            .as_ref()
+            .filter(|(source, _)| source == command)
+            .map(|(_, offsets)| offsets.clone())
+    });
+    if let Some(offsets) = kept {
+        return offsets;
+    }
+    #[cfg(test)]
+    ARROW_PROOFS_RUN.with(|count| count.set(count.get() + 1));
+    let offsets = prove_written_javascript_arrows(command);
+    WRITTEN_ARROWS.with(|last| {
+        *last.borrow_mut() = Some((command.to_string(), offsets.clone()));
+    });
+    offsets
+}
+
+fn prove_written_javascript_arrows(command: &str) -> Vec<usize> {
     let Some(source) = written_heredoc_interpreter(command) else {
         return Vec::new();
     };
@@ -27796,6 +27831,62 @@ fi"#;
         // A body that cannot be parsed is never syntax evidence.
         let malformed = "cat >/tmp/a.js <<'EOF'\nf(u => !x;\nEOF\nnode /tmp/a.js";
         assert!(written_javascript_arrow_offsets(malformed).is_empty());
+    }
+
+    /// Every line of a written script is a segment, and the redirect rules ask
+    /// for its arrows once per segment. Each question parsed the whole script
+    /// again, so a check cost the square of the script's length (#756).
+    #[test]
+    fn a_written_script_is_parsed_once_for_its_arrows_issue_756() {
+        let config = crate::Config::default();
+        let packs = config.enabled_pack_ids();
+        let keywords = crate::packs::REGISTRY.collect_enabled_keywords(&packs);
+        let ordered = crate::packs::REGISTRY.expand_enabled_ordered(&packs);
+        let index = crate::packs::REGISTRY
+            .build_enabled_keyword_index(&ordered)
+            .expect("the default packs have an index");
+        let overrides = config.overrides.compile();
+        let allowlists = crate::LayeredAllowlist::default();
+        let proofs = |lines: usize| {
+            // What follows this arrow is spelled like a redirect target.
+            let body = "const tag = (a) => `id-${a}`;\n".repeat(lines);
+            let command = format!("cat > /tmp/x/a.js <<'EOF'\n{body}EOF\nnode /tmp/x/a.js");
+            let before = ARROW_PROOFS_RUN.with(std::cell::Cell::get);
+            let result = crate::evaluator::evaluate_command_with_pack_order_at_path_in_dialect(
+                &command,
+                &keywords,
+                &ordered,
+                Some(&index),
+                &overrides,
+                &allowlists,
+                &config.heredoc_settings(),
+                None,
+                crate::normalize::ShellDialect::Posix,
+            );
+            assert!(
+                !result.is_denied() && !result.is_indeterminate(),
+                "{lines} lines: {:?} {:?}",
+                result.pattern_info,
+                result.incomplete_stage
+            );
+            ARROW_PROOFS_RUN.with(std::cell::Cell::get) - before
+        };
+        let short = proofs(4);
+        assert!(short >= 1, "the arrows of a written script are proved");
+        assert_eq!(proofs(60), short, "more lines ask no more proofs");
+    }
+
+    /// A kept answer belongs to its own command.
+    #[test]
+    fn kept_arrows_are_not_borrowed_by_another_command_issue_756() {
+        let script = |consumer: &str| {
+            format!("cat > /tmp/x/a.js <<'EOF'\nf(u => !x);\nEOF\n{consumer} /tmp/x/a.js")
+        };
+        let (node, shell) = (script("node"), script("bash"));
+        for _ in 0..2 {
+            assert_eq!(written_javascript_arrow_offsets(&node).len(), 1);
+            assert!(written_javascript_arrow_offsets(&shell).is_empty());
+        }
     }
 
     #[test]

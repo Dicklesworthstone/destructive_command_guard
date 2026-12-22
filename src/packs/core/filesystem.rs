@@ -6810,10 +6810,18 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
     ]
     .into_iter()
     .map(|mut pattern| {
-        if pattern.name == Some("fork-bomb") {
-            pattern.regex = pattern
-                .regex
-                .requiring_linear_superset(FORK_BOMB_LINEAR_SUPERSET);
+        let superset = match pattern.name {
+            Some("fork-bomb") => Some(FORK_BOMB_LINEAR_SUPERSET),
+            Some("redirect-truncate-root-home") => Some(REDIRECT_ROOT_HOME_LINEAR_SUPERSET),
+            Some(
+                "redirect-truncate-git-internals-relative"
+                | "redirect-append-git-internals-relative",
+            ) => Some(REDIRECT_GIT_INTERNALS_LINEAR_SUPERSET),
+            Some("redirect-truncate-dynamic-path") => Some(REDIRECT_DYNAMIC_PATH_LINEAR_SUPERSET),
+            _ => None,
+        };
+        if let Some(superset) = superset {
+            pattern.regex = pattern.regex.requiring_linear_superset(superset);
         }
         pattern
     })
@@ -6828,11 +6836,209 @@ fn create_destructive_patterns() -> Vec<DestructivePattern> {
 /// (bd-nxn1). Text with no `name(){ x | y & }; z` shape now never reaches it.
 const FORK_BOMB_LINEAR_SUPERSET: &str = r"[A-Za-z0-9_:]+\s*\(\s*\)\s*\{\s*[A-Za-z0-9_:]+\s*\|\s*[A-Za-z0-9_:]+\s*&\s*;?\s*\}\s*;\s*[A-Za-z0-9_:]+";
 
+/// The redirect rules from their last `>` on, without lookarounds, and with a
+/// target reduced to what every accepted target starts with. Each matches
+/// wherever its rule does. The rules themselves try several operator spellings
+/// at every byte, so about 14 KB of text without a single redirect used up
+/// the 100,000 steps and left the command unverified (#758).
+const REDIRECT_ROOT_HOME_LINEAR_SUPERSET: &str =
+    r#">[|&]?\s*(?:['"\\]|\$['"])?(?:/|~|\$\{?HOME\b)"#;
+const REDIRECT_GIT_INTERNALS_LINEAR_SUPERSET: &str =
+    r#">[|&]?\s*(?:['"\\]|\$['"])?(?:\./)?(?:[^\s;&|'"]*/)?\.git/"#;
+const REDIRECT_DYNAMIC_PATH_LINEAR_SUPERSET: &str =
+    r#">[|&]?\s*(?:[^|;&\s]*[\\$`]|~[A-Za-z_]|/[^|;&\s]*['"?*\[]|[%!^])"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::packs::Severity;
     use crate::packs::test_helpers::*;
+
+    #[test]
+    fn no_filesystem_pattern_exhausts_its_search_on_long_prose_issue_758() {
+        use crate::packs::regex_engine::RegexEvaluationScope;
+        let prose = "The quick brown fox reads the page.\n".repeat(900);
+        let command = format!("python3 - <<'EOF'\nc = '''\n{prose}'''\nEOF\npython3 b.py");
+        let mut exhausted = Vec::new();
+        for pattern in create_destructive_patterns() {
+            let scope = RegexEvaluationScope::enter();
+            let _ = pattern.regex.is_match(&command);
+            let _ = pattern.regex.find(&command);
+            if scope.has_failed() {
+                exhausted.push(pattern.name.unwrap_or("<unnamed>"));
+            }
+        }
+        for pattern in create_safe_patterns() {
+            let scope = RegexEvaluationScope::enter();
+            let _ = pattern.regex.is_match(&command);
+            let _ = pattern.regex.find(&command);
+            if scope.has_failed() {
+                exhausted.push(pattern.name);
+            }
+        }
+        assert!(
+            exhausted.is_empty(),
+            "exhausted on {} bytes: {exhausted:?}",
+            command.len()
+        );
+    }
+
+    /// Each redirect rule's own regex, without its superset, and the superset.
+    fn redirect_rules_and_supersets() -> Vec<(&'static str, fancy_regex::Regex, regex::Regex)> {
+        let patterns = create_destructive_patterns();
+        [
+            (
+                "redirect-truncate-root-home",
+                REDIRECT_ROOT_HOME_LINEAR_SUPERSET,
+            ),
+            (
+                "redirect-truncate-git-internals-relative",
+                REDIRECT_GIT_INTERNALS_LINEAR_SUPERSET,
+            ),
+            (
+                "redirect-append-git-internals-relative",
+                REDIRECT_GIT_INTERNALS_LINEAR_SUPERSET,
+            ),
+            (
+                "redirect-truncate-dynamic-path",
+                REDIRECT_DYNAMIC_PATH_LINEAR_SUPERSET,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, superset)| {
+            let rule = patterns
+                .iter()
+                .find(|pattern| pattern.name == Some(name))
+                .expect("redirect rule");
+            (
+                name,
+                fancy_regex::Regex::new(rule.regex.as_str()).expect("rule regex"),
+                regex::Regex::new(superset).expect("superset regex"),
+            )
+        })
+        .collect()
+    }
+
+    /// The same property over random text built from the pieces the rules
+    /// look at, so a spelling the table below does not list is tried too.
+    #[test]
+    fn redirect_supersets_match_wherever_their_rules_do_on_random_text_issue_758() {
+        const PIECES: [&str; 40] = [
+            ">",
+            ">",
+            ">",
+            ">>",
+            "|",
+            "&",
+            "*",
+            "<",
+            " ",
+            " ",
+            "\n",
+            "\t",
+            "'",
+            "\"",
+            "\\",
+            "$",
+            "${HOME}",
+            "$HOME",
+            "{fd}",
+            "/",
+            "/",
+            "/etc",
+            "/home/",
+            "~",
+            "a",
+            "2",
+            ".git/",
+            ".git/",
+            "./",
+            "%",
+            "!",
+            "^",
+            "`",
+            "?",
+            "[",
+            ";",
+            "/tmp/",
+            "/dev/",
+            "/dev/null",
+            ".",
+        ];
+        let rules = redirect_rules_and_supersets();
+        let mut matched = vec![0; rules.len()];
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % bound as u64).expect("below the bound")
+        };
+        for _ in 0..40_000 {
+            let pieces = 2 + next(7);
+            let text: String = (0..pieces).map(|_| PIECES[next(PIECES.len())]).collect();
+            for ((name, rule, superset), matched) in rules.iter().zip(&mut matched) {
+                if rule.is_match(&text).expect("rule search") {
+                    *matched += 1;
+                    assert!(superset.is_match(&text), "{name}: {text:?}");
+                }
+            }
+        }
+        assert!(matched.iter().all(|count| *count >= 100), "{matched:?}");
+    }
+
+    /// Every operator, quoting and target spelling the redirect rules accept,
+    /// crossed: whatever a rule matches, its linear superset must match too.
+    #[test]
+    fn redirect_supersets_match_wherever_their_rules_do_issue_758() {
+        for (name, rule, superset) in redirect_rules_and_supersets() {
+            let mut matched = 0;
+            for operator in [
+                ">", ">|", "&>", ">&", "*>", "2>", "12>|", "{fd}>", ">>", "&>>", "2>>", "{fd}>>",
+            ] {
+                for space in ["", " ", "\t", "\u{a0}"] {
+                    for quote in ["", "'", "\"", "\\", "$'", "$\""] {
+                        for target in [
+                            "/",
+                            "/etc/x",
+                            "/home/u/x",
+                            "/opt",
+                            "~",
+                            "~/x",
+                            "~user/x",
+                            "$HOME/x",
+                            "${HOME}/x",
+                            "$OUT",
+                            "a$OUT",
+                            "`pwd`",
+                            "a\\b",
+                            "/x'y'",
+                            "/x?",
+                            "/x*",
+                            "/x[ab]",
+                            "%TEMP%",
+                            "!x!",
+                            "^x",
+                            "/tmp/x",
+                            "/dev/null",
+                            "out.txt",
+                            ".git/config",
+                            "./.git/config",
+                            "a/b/.git/hooks/x",
+                            "/r/.git/x",
+                        ] {
+                            let command = format!("echo x {operator}{space}{quote}{target}");
+                            if rule.is_match(&command).expect("rule search") {
+                                matched += 1;
+                                assert!(superset.is_match(&command), "{name}: {command:?}");
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(matched >= 40, "{name}: only {matched} spellings matched");
+        }
+    }
 
     #[test]
     fn cd_to_root_or_an_ancestor_of_a_protected_root_is_recognised() {
