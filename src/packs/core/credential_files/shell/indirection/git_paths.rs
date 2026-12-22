@@ -5,7 +5,7 @@
 //! them. The policy spelling below is a semantic alias, never a claim that the
 //! query actually printed `.git`.
 
-use super::super::read_word;
+use super::super::{Word, read_word};
 
 const MAX_QUERY_BYTES: usize = 8 * 1024;
 const MAX_QUERY_WORDS: usize = 64;
@@ -156,12 +156,32 @@ fn normalized_components(tail: &str) -> Option<Vec<&str>> {
     Some(components)
 }
 
+/// One argument of a query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Argument {
+    Literal(String),
+    /// One word whose value is only known when the shell runs, such as
+    /// `"$REPO"` or `~/src`.
+    Unknown,
+}
+
+impl Argument {
+    fn literal(&self) -> Option<&str> {
+        match self {
+            Self::Literal(text) => Some(text),
+            Self::Unknown => None,
+        }
+    }
+}
+
 /// Recognize the complete BODY of `$(...)` or backquotes, never source which
 /// merely contains a Git command. Multiple outputs, redirections, operators,
-/// dynamic argv and unbalanced quotes cannot supply a single-path proof.
+/// dynamic argv and unbalanced quotes cannot supply a single-path proof. The
+/// one exception is the operand of `-C`: whichever directory it names, the
+/// query still prints the same kind of path.
 pub(super) fn resolve_query(source: &str) -> Option<GitPath> {
-    let argv = literal_argv(source)?;
-    let executable = argv.first()?.rsplit('/').next()?;
+    let argv = query_argv(source)?;
+    let executable = argv.first()?.literal()?.rsplit('/').next()?;
     if !matches!(executable, "git" | "git.exe") {
         return None;
     }
@@ -170,24 +190,35 @@ pub(super) fn resolve_query(source: &str) -> Option<GitPath> {
     let mut hooks_path = None;
     let mut git_dir = None;
     let mut changes_directory = false;
-    while argv.get(index)?.as_str() != "rev-parse" {
-        let option = argv.get(index)?.as_str();
+    while argv.get(index)?.literal()? != "rev-parse" {
+        let option = argv.get(index)?.literal()?;
         match option {
-            "-C" | "--git-dir" | "--work-tree" => {
-                let input = argv.get(index + 1)?;
-                // `git -C ''` explicitly leaves the current directory alone.
-                if option != "-C" || !input.is_empty() {
-                    output_inputs.push(input.clone());
+            "-C" => {
+                match argv.get(index + 1)? {
+                    Argument::Literal(input) => {
+                        // `git -C ''` explicitly leaves the current directory alone.
+                        if !input.is_empty() {
+                            output_inputs.push(input.clone());
+                        }
+                        changes_directory |= !unchanged_directory(input);
+                    }
+                    // Like the caller's own directory in a query without -C,
+                    // an unknown directory is no evidence about the shape of
+                    // the output.
+                    Argument::Unknown => changes_directory = true,
                 }
-                if option == "-C" {
-                    changes_directory |= !unchanged_directory(input);
-                } else if option == "--git-dir" {
-                    git_dir = Some(input.as_str());
+                index += 2;
+            }
+            "--git-dir" | "--work-tree" => {
+                let input = argv.get(index + 1)?.literal()?;
+                output_inputs.push(input.to_owned());
+                if option == "--git-dir" {
+                    git_dir = Some(input);
                 }
                 index += 2;
             }
             "-c" => {
-                let setting = argv.get(index + 1)?;
+                let setting = argv.get(index + 1)?.literal()?;
                 let (key, value) = setting.split_once('=').unwrap_or((setting, ""));
                 if key.eq_ignore_ascii_case("core.hooksPath") {
                     hooks_path = Some(value.to_owned());
@@ -209,7 +240,8 @@ pub(super) fn resolve_query(source: &str) -> Option<GitPath> {
     let mut path = None;
     let mut format = PathFormat::Default;
     while let Some(argument) = argv.get(index) {
-        match argument.as_str() {
+        let argument = argument.literal()?;
+        match argument {
             // These options do not print anything, and rev-parse accepts them
             // before or after the one path query. A format option only affects
             // later queries; either spelling retains the same path origin.
@@ -228,14 +260,14 @@ pub(super) fn resolve_query(source: &str) -> Option<GitPath> {
             }
             "--git-path" if path.is_none() => {
                 index += 1;
-                let operand = argv.get(index)?;
+                let operand = argv.get(index)?.literal()?;
                 let queried = administered_path(operand)?;
                 if changes_directory
                     && !caller_anchored_path(&queried, format, git_dir, hooks_path.as_deref())
                 {
                     return None;
                 }
-                output_inputs.push(operand.clone());
+                output_inputs.push(operand.to_owned());
                 path = Some(if format != PathFormat::Default {
                     queried.query_boundary()
                 } else {
@@ -360,10 +392,69 @@ fn administered_file(path: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether a word that is not literal is still exactly one argument: a leading
+/// `~`, parameters and command substitutions. A glob, a brace list, `$@` or `$*`
+/// can produce several. An unquoted expansion counts as one, because nothing
+/// here shows that its value contains a separator.
+fn is_one_unknown_word(word: &Word) -> bool {
+    let mut chars = word
+        .text
+        .iter()
+        .copied()
+        .zip(word.literal.iter().copied())
+        .enumerate()
+        .peekable();
+    while let Some((position, (ch, literal))) = chars.next() {
+        if literal {
+            continue;
+        }
+        let closing = match ch {
+            '~' if position == 0 => continue,
+            '`' => '`',
+            '$' => match chars.peek().map(|(_, (next, _))| *next) {
+                Some('@' | '*') => return false,
+                Some('{') => '}',
+                Some('(') => ')',
+                Some(next) if next.is_ascii_alphanumeric() || next == '_' => {
+                    while chars
+                        .next_if(|(_, (next, literal))| {
+                            !literal && (next.is_ascii_alphanumeric() || *next == '_')
+                        })
+                        .is_some()
+                    {}
+                    continue;
+                }
+                _ => return false,
+            },
+            _ => return false,
+        };
+        // The decoder keeps an expansion's own text raw and never literal.
+        let mut depth = 0_usize;
+        loop {
+            let Some((_, (inner, false))) = chars.next() else {
+                return false;
+            };
+            match inner {
+                '@' | '*' if closing == '}' => return false,
+                '(' if closing == ')' => depth += 1,
+                ')' if closing == ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                other if other == closing && closing != ')' => break,
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
 /// Use the shell's existing decoder, while requiring each raw word to be
-/// complete and every decoded character to be literal. In particular, an
-/// input redirect cannot disappear as it would in the writer tokenizer.
-fn literal_argv(source: &str) -> Option<Vec<String>> {
+/// complete and to be one argument. In particular, an input redirect cannot
+/// disappear as it would in the writer tokenizer.
+fn query_argv(source: &str) -> Option<Vec<Argument>> {
     if source.len() > MAX_QUERY_BYTES || source.contains('\0') {
         return None;
     }
@@ -386,14 +477,16 @@ fn literal_argv(source: &str) -> Option<Vec<String>> {
             _ => {}
         }
         let (word, end) = read_word(source, index);
-        if end <= index
-            || word.glued_paren
-            || !word.is_all_literal()
-            || !complete_word(source.get(index..end)?)
-        {
+        if end <= index || word.glued_paren || !complete_word(source.get(index..end)?) {
             return None;
         }
-        argv.push(word.as_string());
+        argv.push(if word.is_all_literal() {
+            Argument::Literal(word.as_string())
+        } else if is_one_unknown_word(&word) {
+            Argument::Unknown
+        } else {
+            return None;
+        });
         if argv.len() > MAX_QUERY_WORDS {
             return None;
         }
@@ -458,6 +551,54 @@ mod tests {
                     ".git/config"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn an_unknown_directory_after_dash_c_keeps_the_query_identity() {
+        for directory in [
+            "\"$REPO\"",
+            "\"${REPO}\"",
+            "$REPO",
+            "\"$ROOT/$name/sub\"",
+            "\"$1\"",
+            "~/src",
+            "\"$(dirname \"$0\")\"",
+            "\"`pwd`/sub\"",
+        ] {
+            for (query, expected) in [
+                ("--git-dir", ".git/"),
+                ("--git-common-dir", ".git/"),
+                ("--git-path hooks/pre-commit", ".git/hooks/pre-commit"),
+            ] {
+                let source = format!("git -C {directory} rev-parse {query}");
+                let path = resolve_query(&source).unwrap_or_else(|| panic!("{source}"));
+                assert_eq!(path.policy_path(), expected, "{source}");
+                assert!(path.one_unquoted_field(" \t\n"), "{source}");
+            }
+        }
+        for source in [
+            // Not one argument, so it is unknown what Git is asked.
+            "git -C \"$@\" rev-parse --git-dir",
+            "git -C \"${dirs[@]}\" rev-parse --git-dir",
+            "git -C $* rev-parse --git-dir",
+            "git -C repo* rev-parse --git-dir",
+            "git -C {a,b} rev-parse --git-dir",
+            // Only the directory may be unknown.
+            "git -C \"$REPO\" rev-parse \"$query\"",
+            "git -C \"$REPO\" \"$command\" --git-dir",
+            "git -C \"$REPO\" rev-parse --git-path \"$name\"",
+            "git -C \"$REPO\" --git-dir=\"$admin\" rev-parse --git-dir",
+            "git -C \"$REPO\" -c \"$setting\" rev-parse --git-path hooks",
+            "\"$git\" -C \"$REPO\" rev-parse --git-dir",
+            // These name no administrative path.
+            "git -C \"$REPO\" rev-parse --show-toplevel",
+            "git -C \"$REPO\" rev-parse --git-path ../notes.txt",
+            // More than the one query.
+            "git -C \"$REPO\" rev-parse --git-dir; pwd",
+            "git -C \"$REPO rev-parse --git-dir",
+        ] {
+            assert!(resolve_query(source).is_none(), "{source}");
         }
     }
 
@@ -756,7 +897,8 @@ mod tests {
             concat!("git rev-parse '--git-di", "\\", "\n", "r'"),
             "git\nrev-parse --git-dir",
             "git rev-parse --git-dir # comment",
-            "git -C $REPO rev-parse --git-dir",
+            "git $REPO rev-parse --git-dir",
+            "git -C $@ rev-parse --git-dir",
             "git rev-parse --git-path \"$PATHNAME\"",
             "git rev-parse \"--git-dir",
             "git rev-parse $\"--git-dir\"",
