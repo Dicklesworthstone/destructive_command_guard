@@ -1991,7 +1991,10 @@ fn find_matches_ast(
     // Resolve single-file deletion targets on this same parsed tree. Keep
     // explicitly configured corpora authoritative: only registered rule IDs
     // participate, and the analysis shares the worker's remaining deadline.
-    if language == ScriptLanguage::Python && names_python_deletion(code) {
+    if language == ScriptLanguage::Python
+        && names_python_deletion(code)
+        && !python_removals_are_display_items(&root, code)
+    {
         let rules: Vec<_> = patterns
             .patterns
             .iter()
@@ -2032,15 +2035,157 @@ fn find_matches_ast(
 /// run the scan and report its limits (#740). A non-ASCII neighbor counts as a
 /// boundary, which keeps the scan.
 fn names_python_deletion(code: &str) -> bool {
+    ["unlink", "remove", "rmdir", "getattr"]
+        .iter()
+        .any(|name| whole_words(code, name).next().is_some())
+}
+
+/// Where `name` stands in `code` as a whole word.
+fn whole_words<'a>(code: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
     let word =
         |byte: Option<&u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
     let bytes = code.as_bytes();
-    ["unlink", "remove", "rmdir", "getattr"].iter().any(|name| {
-        code.match_indices(name).any(|(start, _)| {
+    code.match_indices(name)
+        .map(|(start, _)| start)
+        .filter(move |start| {
             !word(start.checked_sub(1).and_then(|before| bytes.get(before)))
                 && !word(bytes.get(start + name.len()))
         })
-    })
+}
+
+/// Whether every deletion name in the program is the method of a
+/// `NAME.remove(…)` call whose NAME the program binds only to list or set
+/// displays (#757). Such a call removes an item from memory: NAME can be
+/// neither `os` nor a path. The deletion scan then has nothing to resolve, and
+/// its limits on unrelated helper calls say nothing about the program.
+///
+/// Any other mention of a deletion name, any other way to bind NAME (an
+/// import, a parameter, a loop target, `global`, a plain `NAME = other`), and
+/// anything that can rebind a name without spelling the binding keep the scan.
+fn python_removals_are_display_items(
+    root: &ast_grep_core::Node<'_, ast_grep_core::tree_sitter::StrDoc<SupportLang>>,
+    code: &str,
+) -> bool {
+    const OTHER_DELETION_NAMES: [&str; 3] = ["unlink", "rmdir", "getattr"];
+    const INDIRECT_BINDING: [&str; 12] = [
+        "globals",
+        "locals",
+        "vars",
+        "exec",
+        "eval",
+        "setattr",
+        "modules",
+        "importlib",
+        "__import__",
+        "__dict__",
+        "f_globals",
+        "f_locals",
+    ];
+    if root.get_inner_node().has_error()
+        || OTHER_DELETION_NAMES
+            .iter()
+            .chain(&INDIRECT_BINDING)
+            .any(|name| whole_words(code, name).next().is_some())
+    {
+        return false;
+    }
+    let mut unexplained: HashSet<usize> = whole_words(code, "remove").collect();
+    let mut receivers = HashSet::new();
+    for node in root.dfs() {
+        if node.kind() == "wildcard_import" {
+            return false;
+        }
+        if node.kind() == "attribute"
+            && node.parent().is_some_and(|parent| parent.kind() == "call")
+            && let (Some(object), Some(method)) = (node.field("object"), node.field("attribute"))
+            && object.kind() == "identifier"
+            && method.text() == "remove"
+        {
+            unexplained.remove(&method.range().start);
+            receivers.insert(object.text().into_owned());
+        }
+    }
+    if !unexplained.is_empty() {
+        return false;
+    }
+    let mut displays = HashSet::new();
+    for node in root.dfs() {
+        if node.kind() != "identifier" {
+            continue;
+        }
+        let name = node.text();
+        // Python normalizes identifiers, so another spelling can be the same
+        // name: `\u{ff4e}ames` binds `names`.
+        if !name.is_ascii() {
+            return false;
+        }
+        if !receivers.contains(name.as_ref()) {
+            continue;
+        }
+        match python_name_use(&node) {
+            PythonNameUse::BindsDisplay => {
+                displays.insert(name.into_owned());
+            }
+            PythonNameUse::Reads => {}
+            PythonNameUse::Other => return false,
+        }
+    }
+    displays.len() == receivers.len()
+}
+
+enum PythonNameUse {
+    /// `NAME = […]`, `NAME = {a, b}` or a list or set comprehension.
+    BindsDisplay,
+    /// The value is read; NAME keeps its binding.
+    Reads,
+    /// Another binding, or a use this proof does not know.
+    Other,
+}
+
+fn python_name_use<D: ast_grep_core::Doc>(name: &ast_grep_core::Node<'_, D>) -> PythonNameUse {
+    let Some(parent) = name.parent() else {
+        return PythonNameUse::Other;
+    };
+    let is_field = |field: &str| {
+        parent
+            .field(field)
+            .is_some_and(|child| child.node_id() == name.node_id())
+    };
+    let reads = match parent.kind().as_ref() {
+        "assignment" if is_field("left") => {
+            return if parent.field("right").is_some_and(|value| {
+                matches!(
+                    value.kind().as_ref(),
+                    "list" | "set" | "list_comprehension" | "set_comprehension"
+                )
+            }) {
+                PythonNameUse::BindsDisplay
+            } else {
+                PythonNameUse::Other
+            };
+        }
+        "assignment" | "for_statement" | "for_in_clause" => is_field("right"),
+        "attribute" => is_field("object"),
+        "keyword_argument" | "subscript" => is_field("value"),
+        "argument_list"
+        | "binary_operator"
+        | "boolean_operator"
+        | "comparison_operator"
+        | "conditional_expression"
+        | "expression_statement"
+        | "if_statement"
+        | "interpolation"
+        | "list_splat"
+        | "not_operator"
+        | "return_statement"
+        | "while_statement" => true,
+        _ => false,
+    };
+    if reads {
+        PythonNameUse::Reads
+    } else {
+        PythonNameUse::Other
+    }
 }
 
 // This is binding provenance for one destructive API, not evaluation of Python
@@ -7701,6 +7846,63 @@ mod tests {
             "",
         ] {
             assert!(!names_python_deletion(code), "{code:?}");
+        }
+    }
+
+    /// #757: removing an item from a list or set the program itself displays
+    /// is no deletion. Every other receiver keeps the deletion scan.
+    #[test]
+    fn removals_from_displayed_lists_and_sets_are_not_deletions_issue_757() {
+        let proven = |code: &str| {
+            let ast = AstGrep::new(code, SupportLang::Python);
+            python_removals_are_display_items(&ast.root(), code)
+        };
+        for code in [
+            "names = ['a', 'b']\nnames.remove('a')\nprint(show(names))",
+            "names = {'a', 'b'}\nnames.remove('a')",
+            "names = [n for n in x]\nnames.remove(n)",
+            "names: list = []\nif names:\n    names.remove(names[0])",
+            "import os\nnames = os.listdir('.')\nkeep = [1]\nkeep.remove(1)\nf(names)",
+            "a = [1]\nb = {2}\na.remove(1)\nfor i in a:\n    b.remove(i)\nprint(f'{a}', *b)",
+            "def f():\n    xs = [1]\n    xs.remove(1)\n    return xs",
+        ] {
+            assert!(proven(code), "{code:?}");
+        }
+        for code in [
+            // Not a display, or not only a display.
+            "names.remove('a')",
+            "names = load()\nnames.remove('a')",
+            "names = ['a']\nnames = os\nnames.remove('a')",
+            "import os as names\nnames = [1]\nnames.remove('a')",
+            "import names\nnames = [1]\nnames.remove('a')",
+            "from m import names\nnames = [1]\nnames.remove('a')",
+            "from os import *\nnames = [1]\nnames.remove('a')",
+            "names = [1]\ndef f(names):\n    names.remove('a')",
+            "names = [1]\nf = lambda names: names.remove('a')",
+            "names = [1]\nfor names in [os]:\n    names.remove('a')",
+            "names = [1]\n[names.remove('a') for names in [os]]",
+            "names = [1]\nwith f() as names:\n    names.remove('a')",
+            "names = [1]\nnames, x = os, 1\nnames.remove('a')",
+            "names = [1]\nif (names := os):\n    names.remove('a')",
+            "names = [1]\ndef f():\n    global names\n    names.remove('a')",
+            "names = [1]\nclass names:\n    pass\nnames.remove('a')",
+            "names = [1]\nglobals()['names'] = os\nnames.remove('a')",
+            "names = [1]\nexec(code)\nnames.remove('a')",
+            "import sys\nnames = [1]\nsys.modules[__name__].names = os\nnames.remove('a')",
+            "import __main__\nnames = [1]\n__main__.names = os\nnames.remove('a')",
+            "names = [1]\n\u{ff4e}ames = os\nnames.remove('a')",
+            // Another deletion name beside a proven removal.
+            "names = [1]\nnames.remove(1)\nos.remove('a')",
+            "names = [1]\nnames.remove(1)\nfrom os import remove as r\nr('a')",
+            "names = [1]\nnames.remove(1)\nPath('a').unlink()",
+            "names = [1]\nnames.remove(1)\ngetattr(os, 're' + 'move')('a')",
+            "names = [1]\nnames.remove(1)\nprint('remove')",
+            "names = [os]\nnames[0].remove('a')",
+            "names = [os]\nnames.remove(1)\nnames[0].remove('a')",
+            // A tree with errors proves nothing.
+            "names = [1]\nnames.remove(1)\nif (",
+        ] {
+            assert!(!proven(code), "{code:?}");
         }
     }
 

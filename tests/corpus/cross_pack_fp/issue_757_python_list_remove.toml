@@ -1,0 +1,33 @@
+# #757: `list.remove` beside a helper call is not an unresolved deletion
+#
+# `remove` as a whole word started the Python deletion-binding scan, which then
+# gave up on the helper call and reported the command as incomplete. A receiver
+# that the program binds only to list or set displays cannot be `os` or a path.
+
+[[case]]
+description = "the issue's command: remove a list item, then print through a helper"
+command = "python3 - <<'EOF'\ndef show(xs): return ', '.join(xs)\nnames = ['a', 'b']\nnames.remove('a')\nprint(show(names))\nEOF"
+expected = "allow"
+issue = 757
+dialects = ["posix"]
+
+[[case]]
+description = "the same program with a set"
+command = "python3 - <<'EOF'\ndef show(xs): return ', '.join(xs)\nnames = {'a', 'b'}\nnames.remove('a')\nprint(show(names))\nEOF"
+expected = "allow"
+issue = 757
+dialects = ["posix"]
+
+[[case]]
+description = "control: the same program with a real deletion call"
+command = "python3 - <<'EOF'\nimport os\ndef show(xs): return ', '.join(xs)\nnames = ['a', 'b']\nnames.remove('a')\nos.remove('/etc/hosts')\nprint(show(names))\nEOF"
+expected = "deny"
+issue = 757
+dialects = ["posix"]
+
+[[case]]
+description = "control: the list's name is rebound to the os module"
+command = "python3 - <<'EOF'\nimport os\nnames = ['a', 'b']\nnames.remove('a')\nnames = os\nnames.remove('/etc/hosts')\nEOF"
+expected = "deny"
+issue = 757
+dialects = ["posix"]
