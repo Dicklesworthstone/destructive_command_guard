@@ -125,15 +125,31 @@ impl Fixture {
 
     /// `dcg install --omp` with `binary`, into `home`. Returns the extension.
     fn install_omp(&self, binary: &Path, home: &Path) -> PathBuf {
-        let mut command = Command::new(binary);
-        self.apply_env(&mut command);
-        let output = command
-            .args(["install", "--omp"])
-            .env("HOME", home)
-            .env("USERPROFILE", home)
-            .current_dir(&self.root)
-            .output()
-            .expect("run dcg install --omp");
+        // The unverified-posture test installs with a fresh copy of the binary,
+        // which can hit ETXTBSY on Linux: another test thread may fork while the
+        // copy's write descriptor is still open, and that child holds it until
+        // it execs. Retry only ExecutableFileBusy, for at most ~1 s.
+        let mut attempts = 0usize;
+        let output = loop {
+            let mut command = Command::new(binary);
+            self.apply_env(&mut command);
+            match command
+                .args(["install", "--omp"])
+                .env("HOME", home)
+                .env("USERPROFILE", home)
+                .current_dir(&self.root)
+                .output()
+            {
+                Ok(output) => break output,
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(err) => panic!("run dcg install --omp: {err:?}"),
+            }
+        };
         assert!(
             output.status.success(),
             "dcg install --omp failed: {}{}",
