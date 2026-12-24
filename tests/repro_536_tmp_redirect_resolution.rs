@@ -938,3 +938,32 @@ fn descriptor_duplication_does_not_break_an_and_list_issue_634() {
         assert_denied(command);
     }
 }
+
+/// bash ends a heredoc body only at a line that is the delimiter word, a
+/// carriage return ending the word included. An `EOF` body runs on past a
+/// line `EOF\r`, and an `EOF\r` body past a bare `EOF`, so an assignment
+/// after such a line is body text: it never runs, and the redirect after the
+/// body writes wherever the variable already points (bd-bjox).
+#[test]
+fn an_assignment_in_body_text_after_a_carriage_return_line_proves_nothing() {
+    for command in [
+        ": <<'EOF'\nx\nEOF\r\nOUT=/tmp/r4/out.log\nEOF\necho ok > $OUT",
+        ": <<EOF\nEOF\r\nOUT=/tmp/r4/out.log\nEOF\necho ok > $OUT",
+        "cat <<-'EOF'\n\tEOF\r\nOUT=/tmp/r4/out.log\n\tEOF\necho ok > $OUT",
+        ": <<'EOF'\r\nx\nEOF\nOUT=/tmp/r4/out.log\nEOF\r\necho ok > $OUT",
+    ] {
+        assert_denied(command);
+    }
+    for command in [
+        // The assignment runs: the body ended before it.
+        ": <<'EOF'\nx\nEOF\nOUT=/tmp/r4/out.log\necho ok > $OUT",
+        // A carriage return on another body line ends nothing.
+        ": <<'EOF'\nx\r\nEOF\nOUT=/tmp/r4/out.log\necho ok > $OUT",
+    ] {
+        let (decision, rule) = hook(command);
+        assert_eq!(
+            decision, "allow",
+            "the assignment runs after the body: {command:?}: {rule}"
+        );
+    }
+}

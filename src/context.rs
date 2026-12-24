@@ -3914,6 +3914,7 @@ pub(crate) fn heredoc_body_ranges(
         rules,
         bodies: SmallVec::new(),
         pending: Vec::new(),
+        carriage_returns: SmallVec::new(),
     };
     scanner.code(0, HeredocCodeEnd::Input, 0);
     scanner.bodies
@@ -3994,17 +3995,26 @@ struct PendingHeredoc {
     /// The delimiter is unquoted, so a body line ending in a backslash-newline
     /// goes on to the next line.
     continues_lines: bool,
+    /// Where the carriage return is that ends the delimiter word, when one
+    /// does: the shell keeps it in the word, so only a line ending in one
+    /// ends the body (see [`bash_heredoc_line_end_view`]).
+    delimiter_cr: Option<usize>,
 }
 
 impl PendingHeredoc {
-    fn is_terminator(&self, line: &[u8]) -> bool {
-        let line = if self.strip_tabs {
+    /// `line` as the shell compares it with the delimiter: `<<-` strips its
+    /// leading tabs.
+    fn compared<'l>(&self, line: &'l [u8]) -> &'l [u8] {
+        if self.strip_tabs {
             let tabs = line.iter().take_while(|byte| **byte == b'\t').count();
             &line[tabs..]
         } else {
             line
-        };
-        line == self.delimiter.as_slice()
+        }
+    }
+
+    fn is_terminator(&self, line: &[u8]) -> bool {
+        self.compared(line) == self.delimiter.as_slice()
     }
 }
 
@@ -4024,6 +4034,8 @@ struct HeredocScanner<'a> {
     rules: HeredocRules,
     bodies: SmallVec<[HeredocBody; 2]>,
     pending: Vec<PendingHeredoc>,
+    /// The carriage returns [`bash_heredoc_line_end_view`] writes out.
+    carriage_returns: SmallVec<[usize; 2]>,
 }
 
 impl HeredocScanner<'_> {
@@ -4278,10 +4290,13 @@ impl HeredocScanner<'_> {
             // `<<` with no word after it is a syntax error, not an operator.
             return word_start;
         }
+        let delimiter_cr =
+            (delimiter.last() == Some(&b'\r') && bytes[i - 1] == b'\r').then_some(i - 1);
         self.pending.push(PendingHeredoc {
             delimiter,
             strip_tabs,
             continues_lines: !quoted,
+            delimiter_cr,
         });
         i
     }
@@ -4313,9 +4328,23 @@ impl HeredocScanner<'_> {
     /// End of the terminator line of the body that starts at `start` (its
     /// newline excluded), or the input length when no line ends it; and the
     /// terminator's lines when it is a line joined across backslash-newlines.
-    fn body_end(&self, start: usize, heredoc: &PendingHeredoc) -> (usize, Option<Range<usize>>) {
+    fn body_end(
+        &mut self,
+        start: usize,
+        heredoc: &PendingHeredoc,
+    ) -> (usize, Option<Range<usize>>) {
         let bytes = self.bytes;
         let len = bytes.len();
+        // Body lines that end the body for a reader that takes the delimiter
+        // word without a carriage return ending it and drops one from the end
+        // of each line, as tree-sitter-bash and dcg's other heredoc readers
+        // do (see `bash_heredoc_line_end_view`): `EOF` then `EOF\r`, the
+        // carriage returns of those lines; `EOF\r` then a bare `EOF`, whether
+        // there is one, and whether writing the word's carriage return as `_`
+        // would make another body line its terminator.
+        let mut early_ends: SmallVec<[usize; 2]> = SmallVec::new();
+        let mut bare_word_line = false;
+        let mut view_collides = false;
         let line_end_from =
             |from: usize| memchr::memchr(b'\n', &bytes[from..]).map_or(len, |at| from + at);
         let continues = |line: &[u8]| {
@@ -4358,12 +4387,55 @@ impl HeredocScanner<'_> {
                 heredoc.is_terminator(&bytes[line_start..line_end])
             };
             if terminates {
+                let cr_end = line_end
+                    .checked_sub(1)
+                    .filter(|&at| !joined_line && at >= line_start && bytes[at] == b'\r');
+                self.note_line_ends(
+                    heredoc,
+                    early_ends,
+                    bare_word_line && !view_collides,
+                    cr_end,
+                );
                 return (line_end, joined_line.then_some(line_start..line_end));
             }
+            if !joined_line {
+                let line = heredoc.compared(&bytes[line_start..line_end]);
+                if heredoc.delimiter_cr.is_some() {
+                    let word = &heredoc.delimiter[..heredoc.delimiter.len() - 1];
+                    if line == word {
+                        bare_word_line = true;
+                    } else if line.strip_suffix(b"\r").unwrap_or(line).strip_suffix(b"_")
+                        == Some(word)
+                    {
+                        view_collides = true;
+                    }
+                } else if line.strip_suffix(b"\r") == Some(heredoc.delimiter.as_slice()) {
+                    early_ends.push(line_end - 1);
+                }
+            }
             if line_end >= len {
+                self.note_line_ends(heredoc, early_ends, bare_word_line && !view_collides, None);
                 return (len, None);
             }
             line_start = line_end + 1;
+        }
+    }
+
+    /// Record the carriage returns of one body that
+    /// [`bash_heredoc_line_end_view`] writes out: those of `early_ends`, and,
+    /// with `bare_word_line`, the one ending the delimiter word and `cr_end`,
+    /// the one ending the terminator line.
+    fn note_line_ends(
+        &mut self,
+        heredoc: &PendingHeredoc,
+        early_ends: SmallVec<[usize; 2]>,
+        bare_word_line: bool,
+        cr_end: Option<usize>,
+    ) {
+        self.carriage_returns.extend(early_ends);
+        if bare_word_line && let Some(word_cr) = heredoc.delimiter_cr {
+            self.carriage_returns.push(word_cr);
+            self.carriage_returns.extend(cr_end);
         }
     }
 }
@@ -4403,6 +4475,45 @@ pub(crate) fn shell_parse_source(command: &str) -> Cow<'_, str> {
     }
     // Only ASCII bytes were moved, between whole lines.
     String::from_utf8(bytes).map_or(Cow::Borrowed(command), Cow::Owned)
+}
+
+/// `command` with the carriage returns written as `_` where bash ends a
+/// heredoc body later than tree-sitter-bash and dcg's other heredoc readers
+/// do, or `None` where they agree. bash compares a whole body line with the
+/// delimiter word, which keeps a carriage return that ends it. Those readers
+/// take the word without one and drop one from the end of each line, so they
+/// end an `EOF` body at a line `EOF\r`, and an `EOF\r` body at a line `EOF`,
+/// and read the body text after it as commands, whose assignments can prove a
+/// later redirect. Written as `_`, the carriage return of such a line keeps it
+/// in the body for every reader; for an `EOF\r` body, the one ending the word
+/// and the one ending its terminator do, while no other body line becomes the
+/// terminator: a body that a line `EOF_` would end instead is left as it is.
+/// In a script whose every line ends in a carriage return, a delimiter word
+/// that ends its line keeps one, and both readings end its body at the same
+/// line: that needs no change. Every other byte is the command's own.
+#[must_use]
+pub(crate) fn bash_heredoc_line_end_view(command: &str) -> Option<String> {
+    let bytes = command.as_bytes();
+    if memchr::memchr(b'\r', bytes).is_none() || memchr::memmem::find(bytes, b"<<").is_none() {
+        return None;
+    }
+    let mut scanner = HeredocScanner {
+        bytes,
+        rules: HeredocRules::Bash,
+        bodies: SmallVec::new(),
+        pending: Vec::new(),
+        carriage_returns: SmallVec::new(),
+    };
+    scanner.code(0, HeredocCodeEnd::Input, 0);
+    if scanner.carriage_returns.is_empty() {
+        return None;
+    }
+    let mut view = bytes.to_vec();
+    for at in scanner.carriage_returns {
+        view[at] = b'_';
+    }
+    // Only ASCII carriage returns were replaced, by an ASCII byte.
+    String::from_utf8(view).ok()
 }
 
 /// Index past the `]` closing the `$[…]` arithmetic whose text starts at
@@ -5927,6 +6038,63 @@ mod tests {
                 "{command:?}"
             );
         }
+    }
+
+    /// bash ends a heredoc body only at a line that is the delimiter word,
+    /// carriage return and all (bd-bjox). The view writes out the carriage
+    /// returns at which the other readers would end it sooner.
+    #[test]
+    fn the_line_end_view_keeps_carriage_return_lines_in_bash_bodies() {
+        let view = |command: &str| bash_heredoc_line_end_view(command);
+        // `EOF` then `EOF\r`: the line stays in the body, up to the bare `EOF`.
+        let command = ": <<'EOF'\nx\nEOF\r\nOUT=/tmp/r4/out.log\nEOF\necho ok > $OUT";
+        assert_eq!(
+            view(command).as_deref(),
+            Some(": <<'EOF'\nx\nEOF_\nOUT=/tmp/r4/out.log\nEOF\necho ok > $OUT")
+        );
+        assert_eq!(
+            view("cat <<EOF\nEOF\r\nEOF\r\nls\nEOF").as_deref(),
+            Some("cat <<EOF\nEOF_\nEOF_\nls\nEOF")
+        );
+        assert_eq!(
+            view("cat <<-EOF\n\tEOF\r\nls\n\tEOF").as_deref(),
+            Some("cat <<-EOF\n\tEOF_\nls\n\tEOF")
+        );
+        // A word followed by a blank keeps no carriage return, even on a line
+        // ending in one: the body runs on to the end.
+        assert_eq!(
+            view("cat <<EOF | sort\r\nb\r\nEOF\r\nls\r\n").as_deref(),
+            Some("cat <<EOF | sort\r\nb\r\nEOF_\nls\r\n")
+        );
+        // `EOF\r` then a bare `EOF`: the word and its terminator are written
+        // `EOF_`, so the bare line stays in the body.
+        assert_eq!(
+            view(": <<'EOF'\r\nx\nEOF\nOUT=/tmp/r4/out.log\nEOF\r\necho ok > $OUT").as_deref(),
+            Some(": <<'EOF'_\nx\nEOF\nOUT=/tmp/r4/out.log\nEOF_\necho ok > $OUT")
+        );
+        assert_eq!(
+            view("cat <<EOF\r\nEOF\nls").as_deref(),
+            Some("cat <<EOF_\nEOF\nls")
+        );
+        // The readers agree: every line ends in a carriage return, no body
+        // line is the word, a body line is `EOF_` already, or there is none.
+        for command in [
+            ": <<'EOF'\r\nx\r\nEOF\r\nOUT=/tmp/r4/out.log\r\necho ok > $OUT\r\n",
+            "cat <<EOF\r\nx\r\nEOF\r\nls",
+            ": <<'EOF'\nx\r\nEOF\nls",
+            "cat <<EOF\nEOFX\r\nEOF",
+            "cat <<EOF\r\nEOF_\nEOF\nEOF\r\nls",
+            "cat <<EOF\nx\nEOF\nls",
+            "printf 'a\\r\\n' >x\r\nls\r\n",
+        ] {
+            assert_eq!(view(command), None, "{command:?}");
+        }
+        // Each rewrite keeps every offset: only carriage returns change.
+        let command = ": <<'EOF'\nx\nEOF\r\nrm -rf ~\nEOF\nls";
+        let written = view(command).expect("view");
+        assert_eq!(written.len(), command.len());
+        let at = command.find("rm").expect("rm");
+        assert_eq!(&written[at..], &command[at..]);
     }
 
     /// The text every rule set reads as a body: where bash and dash end a

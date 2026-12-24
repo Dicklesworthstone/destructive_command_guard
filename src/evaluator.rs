@@ -21396,6 +21396,57 @@ fn evaluate_command_with_pack_order_deadline_at_path_inner(
             }
         }
     }
+    // bash ends a heredoc body only at a line that is the delimiter word, and
+    // keeps a carriage return that ends the word in it. tree-sitter-bash and
+    // the other heredoc readers drop one from the word and from each line, so
+    // they end an `EOF` body at `EOF\r` (and an `EOF\r` body at `EOF`) and
+    // read the body text after it as commands: an assignment there then
+    // proves a later redirect that bash runs with the variable's ambient
+    // value (bd-bjox). Read the command again with those carriage returns
+    // written as `_`, which ends each body where bash does for every reader.
+    // Deny wins, and what the user authorized as written stays authorized, as
+    // for the views above.
+    if matches!(shell_dialect, ShellDialect::Posix | ShellDialect::Unknown)
+        && result.decision == EvaluationDecision::Allow
+        && result.bypass_method != Some(BypassMethod::AllowOnce)
+        && let Some(view) = crate::context::bash_heredoc_line_end_view(command)
+        && !explicitly_allowed_as_written(command, compiled_overrides, allowlists, project_path)
+    {
+        let alternate = if deadline_exceeded(deadline) {
+            EvaluationResult::indeterminate_due_to_budget()
+        } else {
+            evaluate_command_in_dialect_union(
+                &view,
+                enabled_keywords,
+                ordered_packs,
+                keyword_index,
+                compiled_overrides,
+                allowlists,
+                heredoc_settings,
+                None,
+                project_path,
+                deadline,
+                shell_dialect,
+                nested_command_depth,
+                inherited_automated_stdin,
+            )
+        };
+        if matches!(
+            alternate.decision,
+            EvaluationDecision::Deny | EvaluationDecision::Indeterminate
+        ) {
+            result = alternate;
+            // The view is length preserving: a preview of its own text shows
+            // the command's text at the same span.
+            if let Some(info) = result.pattern_info.as_mut()
+                && let Some(span) = info.matched_span.as_ref()
+                && info.matched_text_preview.as_deref()
+                    == Some(extract_match_preview(&view, span).as_str())
+            {
+                info.matched_text_preview = Some(extract_match_preview(command, span));
+            }
+        }
+    }
     // PowerShell's dot-source operator runs a program, cmdlet or script as
     // the call operator does; only the scope a script runs in differs. Read
     // `. 'C:\…\git.exe' reset --hard` again spelled with `& `, which every
