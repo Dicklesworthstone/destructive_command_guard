@@ -33,6 +33,15 @@ properties:
     items:
       type: string
     default: []
+  consumers:
+    type: array
+    description: >-
+      Programs whose input the pack also judges when it comes from a file, a
+      pipe, a redirect or a heredoc.
+    items:
+      type: string
+      enum: [psql, mysql, mariadb, mongosh, mongo, sqlite3, redis-cli, valkey-cli, keydb-cli, snow, bq, nsupdate]
+    default: []
   destructive_patterns:
     type: array
     description: Patterns that block or warn based on severity.

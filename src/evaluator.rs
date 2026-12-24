@@ -31745,6 +31745,7 @@ fn evaluate_indirect_inputs_for_pack(
     pack_id: &str,
     pack: &crate::packs::Pack,
     flows: &[IndirectInputFlow],
+    consumer_packs: &[&str],
     ordered_packs: &[String],
     keyword_index: Option<&crate::packs::EnabledKeywordIndex>,
     allowlists: &LayeredAllowlist,
@@ -31754,10 +31755,17 @@ fn evaluate_indirect_inputs_for_pack(
     embedded_shell_depth: usize,
     nested_context: Option<&NestedCommandEvaluationContext<'_, '_>>,
 ) -> Option<EvaluationResult> {
-    'flow: for flow in flows
-        .iter()
-        .filter(|flow| flow.pack_id == pack_id || flow.pack_id == "*")
-    {
+    'flow: for flow in flows.iter().filter(|flow| {
+        flow.pack_id == pack_id || flow.pack_id == "*" || consumer_packs.contains(&flow.pack_id)
+    }) {
+        // The program's own pack reads its shell escapes and includes. For a
+        // built-in pack that is the pack itself; a custom pack that names the
+        // program in `consumers` follows the same ones (#748).
+        let consumer = if flow.pack_id == "*" {
+            pack_id
+        } else {
+            flow.pack_id
+        };
         if deadline_exceeded(deadline) || remaining_below(deadline, &crate::perf::PATTERN_MATCH) {
             return Some(EvaluationResult::indeterminate_due_to_budget());
         }
@@ -31853,7 +31861,7 @@ fn evaluate_indirect_inputs_for_pack(
                 return Some(result);
             }
 
-            let shell_commands = match database_shell_commands(pack_id, &work.payload) {
+            let shell_commands = match database_shell_commands(consumer, &work.payload) {
                 Ok(commands) => commands,
                 Err(detail) => {
                     if let Some(result) = unverified_indirect_input_result(
@@ -31928,7 +31936,7 @@ fn evaluate_indirect_inputs_for_pack(
             }
 
             let references = match database_nested_file_references(
-                pack_id,
+                consumer,
                 &work.payload,
                 flow.snowflake_local_only,
             ) {
@@ -32765,6 +32773,17 @@ fn evaluate_packs_with_allowlists_at_depth(
             .get_or_init(|| command_executable_identities(gating_command, shell_dialect))
             .selects(pack)
     };
+    // A pack that judges a program's rebuilt input runs wherever that program
+    // does, whatever its keywords (#748).
+    let external_consumer_selects = |pack_id: &str| {
+        external_store.is_some_and(|store| {
+            let consumers = store.consumers(pack_id);
+            !consumers.is_empty()
+                && identities
+                    .get_or_init(|| command_executable_identities(gating_command, shell_dialect))
+                    .runs_consumer(consumers)
+        })
+    };
     let candidate_pack_ids: Vec<&String> = keyword_index.map_or_else(
         || {
             ordered_packs
@@ -32809,6 +32828,7 @@ fn evaluate_packs_with_allowlists_at_depth(
                                     original_command,
                                 )
                                 || external_identity_selects(pack)
+                                || external_consumer_selects(pack_id.as_str())
                         })
                 })
                 .collect()
@@ -32850,6 +32870,7 @@ fn evaluate_packs_with_allowlists_at_depth(
                                 pack.might_match(gating_command)
                                     || pack.might_match(original_gating_command)
                                     || external_identity_selects(pack)
+                                    || external_consumer_selects(pack_id.as_str())
                             });
                         if !external_selected {
                             return None;
@@ -33003,9 +33024,10 @@ fn evaluate_packs_with_allowlists_at_depth(
     } else {
         Some(0)
     };
-    let has_indirect_input_pack = candidate_pack_ids
-        .iter()
-        .any(|pack_id| is_indirect_input_pack(pack_id));
+    let has_indirect_input_pack = candidate_pack_ids.iter().any(|pack_id| {
+        is_indirect_input_pack(pack_id)
+            || external_store.is_some_and(|store| !store.consumers(pack_id).is_empty())
+    });
     let indirect_input_flows = if has_indirect_input_pack {
         let mut flows = collect_indirect_input_flows(
             input_command,
@@ -33110,10 +33132,29 @@ fn evaluate_packs_with_allowlists_at_depth(
             continue;
         }
 
+        // A custom pack also judges the rebuilt input of the programs it
+        // names in `consumers`, and of their families (#748).
+        let consumer_packs: Vec<&'static str> = if is_external_pack {
+            external_store.map_or_else(Vec::new, |store| {
+                let mut packs: Vec<&'static str> = store
+                    .consumers(pack_id)
+                    .iter()
+                    .filter_map(|program| {
+                        crate::packs::external::indirect_input_consumer_pack(program)
+                    })
+                    .collect();
+                packs.sort_unstable();
+                packs.dedup();
+                packs
+            })
+        } else {
+            Vec::new()
+        };
         if let Some(result) = evaluate_indirect_inputs_for_pack(
             pack_id,
             pack,
             &indirect_input_flows,
+            &consumer_packs,
             ordered_packs,
             keyword_index,
             allowlists,
@@ -43827,6 +43868,21 @@ impl ExecutableIdentities {
     /// the pack's keywords (the same substring test as `Pack::might_match`).
     fn selects(&self, pack: &crate::packs::Pack) -> bool {
         self.unresolved || self.names.iter().any(|name| pack.might_match(name))
+    }
+
+    /// Whether pre-selection must evaluate a pack that judges the rebuilt
+    /// input of `consumers` (#748): a program is unknown, or one the command
+    /// runs is of a consumer's family (`mariadb` for `mysql`).
+    fn runs_consumer(&self, consumers: &[&str]) -> bool {
+        use crate::packs::external::indirect_input_consumer_pack;
+        self.unresolved
+            || self.names.iter().any(|name| {
+                indirect_input_consumer_pack(name).is_some_and(|family| {
+                    consumers
+                        .iter()
+                        .any(|consumer| indirect_input_consumer_pack(consumer) == Some(family))
+                })
+            })
     }
 }
 

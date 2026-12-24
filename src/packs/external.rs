@@ -82,6 +82,13 @@ pub struct ExternalPack {
     #[serde(default)]
     pub keywords: Vec<String>,
 
+    /// Programs whose rebuilt input this pack judges as well as their command
+    /// line (#748): the SQL dcg reads for `psql` from `-f`, a pipe, a redirect
+    /// or a heredoc, for example. Each name must be one of
+    /// [`INDIRECT_INPUT_CONSUMERS`].
+    #[serde(default)]
+    pub consumers: Vec<String>,
+
     /// Destructive patterns that block or warn based on severity.
     #[serde(default)]
     pub destructive_patterns: Vec<ExternalDestructivePattern>,
@@ -102,6 +109,37 @@ pub struct ExternalPack {
     /// tool (#416). A rule's own `denial_trailer` wins.
     #[serde(default)]
     pub denial_trailer: Option<String>,
+}
+
+/// The programs whose input dcg rebuilds, with the built-in pack that judges it (#748).
+///
+/// dcg rebuilds that input from a file, a pipe, a redirect or a heredoc. A
+/// custom pack names programs from here in `consumers`. Programs of one family
+/// (one built-in pack) share their input: a pack that names `mysql` also judges
+/// what `mariadb` reads.
+pub const INDIRECT_INPUT_CONSUMERS: &[(&str, &str)] = &[
+    ("psql", "database.postgresql"),
+    ("mysql", "database.mysql"),
+    ("mariadb", "database.mysql"),
+    ("mongosh", "database.mongodb"),
+    ("mongo", "database.mongodb"),
+    ("sqlite3", "database.sqlite"),
+    ("redis-cli", "database.redis"),
+    ("valkey-cli", "database.redis"),
+    ("keydb-cli", "database.redis"),
+    ("snow", "database.snowflake"),
+    ("bq", "database.bigquery"),
+    ("nsupdate", "dns.generic"),
+];
+
+/// The built-in pack that judges the rebuilt input of `program`, if dcg
+/// rebuilds that program's input (#748).
+#[must_use]
+pub fn indirect_input_consumer_pack(program: &str) -> Option<&'static str> {
+    INDIRECT_INPUT_CONSUMERS
+        .iter()
+        .find(|(name, _)| *name == program)
+        .map(|(_, pack)| *pack)
 }
 
 /// Longest accepted `denial_banner`, in characters.
@@ -330,6 +368,10 @@ pub enum PackParseError {
     /// A `denial_banner` / `denial_trailer` failed validation (#416).
     InvalidDenialText { location: String, reason: String },
 
+    /// A `consumers` entry names a program whose input dcg does not rebuild
+    /// (#748).
+    UnknownConsumer { consumer: String },
+
     /// Pack ID collides with a built-in pack.
     ///
     /// External packs cannot override built-in security packs to prevent
@@ -372,6 +414,17 @@ impl fmt::Display for PackParseError {
             }
             Self::InvalidDenialText { location, reason } => {
                 write!(f, "Invalid denial text in {location}: {reason}")
+            }
+            Self::UnknownConsumer { consumer } => {
+                let known: Vec<&str> = INDIRECT_INPUT_CONSUMERS
+                    .iter()
+                    .map(|(name, _)| *name)
+                    .collect();
+                write!(
+                    f,
+                    "Unknown consumer '{consumer}': dcg rebuilds the input of {}",
+                    known.join(", ")
+                )
             }
             Self::EmptyExecutables { pattern_name } => {
                 write!(
@@ -587,6 +640,7 @@ fn pattern_is_zero_width_only(pattern: &str) -> bool {
 /// - Executable scopes are non-empty and contain canonical basenames
 /// - No duplicate pattern names
 /// - At least one pattern is defined
+/// - Every consumer names a program whose input dcg rebuilds
 fn validate_pack(pack: &ExternalPack) -> Result<(), PackParseError> {
     // Check schema version
     if pack.schema_version > CURRENT_SCHEMA_VERSION {
@@ -617,6 +671,17 @@ fn validate_pack(pack: &ExternalPack) -> Result<(), PackParseError> {
     // Check for empty pack
     if pack.destructive_patterns.is_empty() && pack.safe_patterns.is_empty() {
         return Err(PackParseError::EmptyPack);
+    }
+
+    // A misspelled consumer would leave the pack judging less than it says.
+    if let Some(consumer) = pack
+        .consumers
+        .iter()
+        .find(|consumer| indirect_input_consumer_pack(consumer).is_none())
+    {
+        return Err(PackParseError::UnknownConsumer {
+            consumer: consumer.clone(),
+        });
     }
 
     // Pack-authored denial text is agent-facing (#416), so it is bounded and

@@ -3315,6 +3315,9 @@ pub struct ExternalPackStore {
     keywordless_pack_ids: Vec<String>,
     /// Pack-authored denial wording, keyed by pack id (#416).
     denial_text: HashMap<String, ExternalDenialText>,
+    /// The programs whose rebuilt input a pack judges, keyed by pack id
+    /// (#748). Only packs with a `consumers` list have an entry.
+    consumers: HashMap<String, Vec<&'static str>>,
 }
 
 /// Pack-authored denial wording for one external pack (#416), validated at
@@ -3359,7 +3362,15 @@ impl ExternalPackStore {
             warnings: Vec::new(),
             keywordless_pack_ids: Vec::new(),
             denial_text: HashMap::new(),
+            consumers: HashMap::new(),
         }
+    }
+
+    /// The programs whose rebuilt input `pack_id` judges as well as their
+    /// command line, from its `consumers` list (#748). Empty for other packs.
+    #[must_use]
+    pub fn consumers(&self, pack_id: &str) -> &[&'static str] {
+        self.consumers.get(pack_id).map_or(&[], Vec::as_slice)
     }
 
     /// The pack-authored banner for a denial by `pack_id` (and `rule`, when
@@ -3426,8 +3437,15 @@ impl ExternalPackStore {
             .collect();
         ids.sort_unstable();
         for id in &ids {
-            for keyword in self.packs[*id].keywords {
-                if !keywords.contains(keyword) {
+            // A pack that judges a program's rebuilt input must also pass the
+            // quick reject where only that program is named (#748).
+            for keyword in self.packs[*id]
+                .keywords
+                .iter()
+                .chain(self.consumers(id))
+                .copied()
+            {
+                if !keywords.contains(&keyword) {
                     keywords.push(keyword);
                 }
             }
@@ -3593,6 +3611,28 @@ pub fn load_external_packs(paths: &[String]) -> &'static ExternalPackStore {
             let id = loaded.id.clone();
             if let Some(text) = ExternalDenialText::from_pack(&loaded.pack) {
                 store.denial_text.insert(id.clone(), text);
+            }
+            // Validation admits only the names of this table, whose entries are
+            // static, so no string is leaked here. A named program stands for
+            // its family: `mysql` brings `mariadb` along, so a command that names
+            // only `mariadb` still reaches the pack past the keyword filter.
+            let consumers: Vec<&'static str> =
+                external::INDIRECT_INPUT_CONSUMERS
+                    .iter()
+                    .filter(|(_, family)| {
+                        loaded.pack.consumers.iter().any(|name| {
+                            external::indirect_input_consumer_pack(name) == Some(*family)
+                        })
+                    })
+                    .map(|(program, _)| *program)
+                    .collect();
+            for &program in &consumers {
+                if !store.keywords.contains(&program) {
+                    store.keywords.push(program);
+                }
+            }
+            if !consumers.is_empty() {
+                store.consumers.insert(id.clone(), consumers);
             }
             let pack = loaded.pack.into_pack();
 

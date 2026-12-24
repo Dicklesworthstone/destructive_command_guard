@@ -29,6 +29,9 @@ keywords:                            # Trigger evaluation (recommended)
   - mycommand
   - mytool
 
+consumers:                           # Optional: also judge the input of these programs
+  - psql
+
 destructive_patterns:                # Patterns that block/warn
   - name: pattern-id
     pattern: regex-pattern
@@ -62,6 +65,7 @@ safe_patterns:                       # Patterns that explicitly allow
 | `schema_version` | integer | 1 | Schema version for forward compatibility |
 | `description` | string | none | What this pack protects against |
 | `keywords` | array | `[]` | Keywords that trigger pattern matching |
+| `consumers` | array | `[]` | Programs whose input the pack also judges when it comes from a file, a pipe, a redirect or a heredoc (see below) |
 | `destructive_patterns` | array | `[]` | Patterns that block or warn |
 | `safe_patterns` | array | `[]` | Patterns that explicitly allow |
 | `denial_banner` | string | none | Replaces "Destructive Command Detected" in the denial banner (see below) |
@@ -208,6 +212,54 @@ publish`: the lookahead reads the later segment without including it in the
 highlighted match. This also applies to the original custom-policy view that
 preserves assignments and wrappers. Rules with `executables` keep their
 segment-local matching context.
+
+### Judging a Program's Input (`consumers`)
+
+A rule matches the command line. `psql -c "UPDATE feature_flags SET …"` carries
+its SQL there, but `psql -f flags.sql`, `cat flags.sql | psql` and
+`psql < flags.sql` do not. For those dcg reads the SQL itself and judges it
+with the client's built-in pack (`database.postgresql` for `psql`). A custom
+pack sees that SQL only if it says so:
+
+```yaml
+id: mycompany.flags
+name: Feature flag changes
+version: 1.0.0
+keywords: [feature_flags]
+consumers: [psql]
+destructive_patterns:
+  - name: flag-update
+    pattern: (?i)\bupdate\s+feature_flags\b
+    description: Change feature flags in the admin console
+```
+
+With `consumers: [psql]` the rule denies the SQL whichever way `psql` receives
+it (`-c`, `-f`, a redirect, a pipe or a heredoc), also when
+`database.postgresql` is not enabled. An allowlist entry for
+`mycompany.flags:flag-update` covers every one of those ways. Without the key a
+pack judges the command line only, as before.
+
+The pack's patterns run on the input as a whole. Its safe patterns do not
+exempt input. When dcg cannot read the input, as for `psql -f "$FILE"`, a
+missing file or a file too large to read, or cannot parse the command that
+feeds it, the pack denies the command under its rule `stdin-unverified`, as
+the built-in pack does.
+
+These programs can be named. A pack sees the same input as the program's
+built-in pack. Programs on one line share it: naming one of them is enough.
+
+| Programs | Built-in pack |
+|----------|---------------|
+| `psql` | `database.postgresql` |
+| `mysql`, `mariadb` | `database.mysql` |
+| `sqlite3` | `database.sqlite` |
+| `mongosh`, `mongo` | `database.mongodb` |
+| `redis-cli`, `valkey-cli`, `keydb-cli` | `database.redis` |
+| `snow` | `database.snowflake` |
+| `bq` | `database.bigquery` |
+| `nsupdate` | `dns.generic` |
+
+`dcg pack validate` rejects any other name.
 
 ### Safe Pattern Fields
 

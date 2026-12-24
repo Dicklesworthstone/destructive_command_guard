@@ -4470,6 +4470,24 @@ fn pack_validate(
         });
     }
 
+    // Step 11: Every consumer names a program whose input dcg rebuilds (#748).
+    // The loader refuses such a pack too; this names the field before then.
+    for consumer in &pack.consumers {
+        if crate::packs::external::indirect_input_consumer_pack(consumer).is_none() {
+            result.valid = false;
+            result.errors.push(PackValidationIssue {
+                code: "E011".to_string(),
+                message: crate::packs::external::PackParseError::UnknownConsumer {
+                    consumer: consumer.clone(),
+                }
+                .to_string(),
+                suggestion: Some(
+                    "Name one of the listed programs, or remove the entry".to_string(),
+                ),
+            });
+        }
+    }
+
     // === Warnings (non-fatal) ===
 
     // Check for broad patterns
