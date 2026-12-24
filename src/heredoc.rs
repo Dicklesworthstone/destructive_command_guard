@@ -14345,6 +14345,23 @@ fn is_spx_session_handoff_stdin_data_sink(command: &str, heredoc_start: usize) -
     )
 }
 
+/// Whether the program word `word` names dcg itself: `dcg` or
+/// `destructive_command_guard`, by any path, with or without `.exe`, in any
+/// case, since macOS and Windows find programs without regard to case.
+fn names_dcg_program(word: &str) -> bool {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let stem = base
+        .len()
+        .checked_sub(4)
+        .filter(|&at| {
+            base.get(at..)
+                .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".exe"))
+        })
+        .and_then(|at| base.get(..at))
+        .unwrap_or(base);
+    stem.eq_ignore_ascii_case("dcg") || stem.eq_ignore_ascii_case("destructive_command_guard")
+}
+
 /// Check whether the command owning the heredoc is a `dcg` diagnostic subcommand
 /// (`dcg test`, `dcg explain`, `dcg classify`) with `--stdin` (#665).
 ///
@@ -16006,8 +16023,8 @@ fn names_a_descriptor(word: &str) -> bool {
 }
 
 /// Whether `command`, read with its heredoc `bodies` blanked, writes a file
-/// (`> f`, `>> f`, `>| f`, `tee f`) and names that file again anywhere a
-/// program may run or read it as code: `sh x.sh`, `./x.sh`, `. x.sh`,
+/// (`> f`, `>> f`, `>| f`, `tee f`, `dcg create-new f`) and names that file
+/// again anywhere a program may run or read it as code: `sh x.sh`, `./x.sh`, `. x.sh`,
 /// `sh -c "$(cat x.sh)"`, `cat x.sh | sh`, `bash < x.sh`. A mention by a
 /// program that only reads or files the text away (`git add notes.md`,
 /// `cat notes.md`) is not one, unless that segment pipes into another. Names
@@ -16063,7 +16080,11 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
         "cksum",
         "shasum",
     ];
-    if !command.contains('>') && !command.contains("tee") && !command.contains("of=") {
+    if !command.contains('>')
+        && !command.contains("tee")
+        && !command.contains("of=")
+        && !command.contains("create-new")
+    {
         return false;
     }
     let mut outside = command.as_bytes().to_vec();
@@ -16109,6 +16130,8 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
     let mut variable_targets: Vec<(String, usize)> = Vec::new();
     let mut assignments: Vec<(String, String)> = Vec::new();
     let mut output_operands = OutputOperands::default();
+    // `dcg create-new` was the last word: the next operand is its new file.
+    let mut dcg_create_new = false;
     for (index, token) in tokens.iter().enumerate() {
         let Some(text) = token.text(&outside) else {
             continue;
@@ -16123,6 +16146,7 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
             pending_duplication = false;
             pending_name_only &= matches!(text, "|" | "&");
             output_operands = OutputOperands::default();
+            dcg_create_new = false;
             segments.push((segment_start, index, command_word.take(), text == "|"));
             segment_start = index + 1;
             continue;
@@ -16219,6 +16243,17 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
             Some("tee") if !text.starts_with('-') => {
                 written.push((name_of(text), segment_start));
                 write_targets[index] = true;
+            }
+            // `dcg create-new PATH` stores its stdin in PATH, which the
+            // command may run next, as with `tee PATH` (#763).
+            Some(program) if names_dcg_program(program) && !text.starts_with('-') => {
+                if std::mem::take(&mut dcg_create_new) {
+                    written.push((name_of(text), segment_start));
+                    variable_targets.push((text.to_string(), segment_start));
+                    write_targets[index] = true;
+                } else {
+                    dcg_create_new = text == "create-new";
+                }
             }
             Some("export" | "declare" | "typeset" | "readonly" | "local") => {
                 if let Some((name, value)) = literal_assignment(text) {
