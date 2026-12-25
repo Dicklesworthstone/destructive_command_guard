@@ -12528,6 +12528,36 @@ fn collect_posix_pipeline_executable_sinks(
                     }
                     mode => mode,
                 };
+                // A program named at run time, as `$SH` or `"$SHELL"`, may be a
+                // shell (#764). Its options are read as a shell's, and text that
+                // dcg can see in front of it is judged as the script it would
+                // run. Output dcg cannot read stays allowed, as for any program
+                // dcg does not know: `git log | $PAGER`.
+                if matches!(mode, PipelineShellInputMode::NotShell)
+                    && crate::heredoc::stage_program_may_name_shell(consumer)
+                    && let Some((_, args)) = command_tokens(consumer)
+                    && let PipelineShellInputMode::ReadsStdin(kind) =
+                        posix_shell_argv_input_mode(&args, 0, &mut false)
+                {
+                    let mut producer_index = consumer_index - 1;
+                    while producer_index > 0
+                        && is_literal_pipeline_passthrough(&stages[producer_index].0)
+                    {
+                        producer_index -= 1;
+                    }
+                    if let source @ IndirectInputSource::StaticProducer(_) =
+                        static_producer_source(&stages[producer_index].0)
+                    {
+                        push_executable_input_source_at(
+                            source,
+                            kind,
+                            *consumer_span,
+                            nonlocal_filesystem,
+                            sinks,
+                        );
+                    }
+                    continue;
+                }
                 match mode {
                     PipelineShellInputMode::ReadsStdin(kind) => {
                         if leading_pipe
@@ -51119,6 +51149,58 @@ mod tests {
             discriminant(&pipeline_shell_input_mode("bash script.sh")),
             discriminant(&PipelineShellInputMode::DoesNotReadStdin)
         );
+    }
+
+    /// #764: a pipe into a program named at run time, as `$SH` or `"$SHELL"`,
+    /// may run a shell. Text that dcg can see in front of it is judged as the
+    /// script, as for `| bash`. Output that dcg cannot read, harmless text, a
+    /// script operand, and a name whose last part is literal stay allowed.
+    #[test]
+    fn a_pipe_into_a_program_named_at_run_time_judges_its_visible_text_764() {
+        for command in [
+            "echo 'rm -rf ~' | $SH",
+            "echo 'rm -rf ~' | \"$SHELL\"",
+            "echo 'rm -rf ~' | ${SH}",
+            "echo 'rm -rf ~' | ${SH:-/bin/sh}",
+            "echo 'rm -rf ~' | $SH -s",
+            "echo 'rm -rf ~' | sudo $SH",
+            "echo 'rm -rf ~' | cat | $SH",
+            "printf 'rm -rf ~\\n' | $SH",
+        ] {
+            for dialect in [ShellDialect::Posix, ShellDialect::Unknown] {
+                let result =
+                    evaluate_with_pack_ids_in_dialect(command, &["core.filesystem"], dialect);
+                assert!(result.is_denied(), "{dialect:?}: {command}");
+                let info = result.pattern_info.expect("denial has a rule");
+                assert_eq!(
+                    info.pack_id.as_deref(),
+                    Some("core.filesystem"),
+                    "{command}"
+                );
+                assert_eq!(
+                    info.pattern_name.as_deref(),
+                    Some("rm-rf-root-home"),
+                    "{command}"
+                );
+            }
+        }
+        for command in [
+            "echo hello | $FILTER",
+            "echo '{\"a\": 1}' | $JQ .a",
+            "git log --oneline | $PAGER",
+            "cat notes.txt | $PAGER",
+            "echo 'rm -rf ~' | $GREP rm",
+            "echo 'rm -rf ~' | $SH script.sh",
+            "echo 'rm -rf ~' | $DIR/tool",
+            "echo 'rm -rf ~' | '$SH'",
+        ] {
+            let result = evaluate_with_pack_ids_in_dialect(
+                command,
+                &["core.filesystem"],
+                ShellDialect::Posix,
+            );
+            assert!(result.is_allowed(), "{command}: {:?}", result.pattern_info);
+        }
     }
 
     /// A Perl, Ruby, Node or PHP stage reads its program from the pipe unless

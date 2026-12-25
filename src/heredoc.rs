@@ -8177,6 +8177,34 @@ pub(crate) fn echoed_words(body: &str) -> Vec<String> {
 /// wholly literal `$'…'` word is decoded by [`dequoted_executable_word`]
 /// instead. Linear in the word.
 fn dynamic_word_may_name_runner(word: &str) -> bool {
+    dynamic_word_may_name(word, COMMAND_STRING_RUNNERS.iter().copied().chain(["ssh"]))
+}
+
+/// The shells that run what they read on standard input.
+const STDIN_SCRIPT_SHELLS: &[&str] = &["sh", "bash", "zsh", "fish", "ksh", "dash"];
+
+/// Whether a command word that `stage` runs is assembled at run time and may
+/// then name a shell, read as [`dynamic_word_may_name_runner`] reads a runner:
+/// `$SH`, `"$SHELL"`, `${SH:-/bin/sh}`, `sudo $SH` (GH #764). `$DIR/tool`
+/// names `tool`, and `'$SH'` is a literal name.
+pub(crate) fn stage_program_may_name_shell(stage: &str) -> bool {
+    if !stage.bytes().any(|byte| matches!(byte, b'$' | b'`')) {
+        return false;
+    }
+    let tokens = crate::normalize::tokenize_for_normalization(stage);
+    let positions = command_word_positions(stage, &tokens);
+    let primary = primary_command_positions(stage, &tokens, &positions);
+    tokens.iter().zip(&primary).any(|(token, primary)| {
+        *primary
+            && token.text(stage).is_some_and(|word| {
+                dynamic_word_may_name(word, STDIN_SCRIPT_SHELLS.iter().copied())
+            })
+    })
+}
+
+/// Whether the run-time word `word` may expand to one of `names`; see
+/// [`dynamic_word_may_name_runner`].
+fn dynamic_word_may_name<'a>(word: &str, names: impl IntoIterator<Item = &'a str>) -> bool {
     #[derive(PartialEq)]
     enum Piece {
         Literal(Vec<u8>),
@@ -8300,10 +8328,8 @@ fn dynamic_word_may_name_runner(word: &str) -> bool {
             Piece::Any => 0,
         })
         .sum();
-    COMMAND_STRING_RUNNERS
-        .iter()
-        .copied()
-        .chain(["ssh"])
+    names
+        .into_iter()
         .any(|name| literal_len <= name.len() && fits(&pieces, name.as_bytes()))
 }
 
@@ -22326,6 +22352,33 @@ mod tests {
             "tool$X",
         ] {
             assert!(!dynamic_word_may_name_runner(word), "{word:?}");
+        }
+    }
+
+    #[test]
+    fn run_time_programs_that_may_name_a_shell_764() {
+        for stage in [
+            "$SH",
+            "\"$SHELL\"",
+            "${SH:-/bin/sh}",
+            "$SH -s",
+            "sudo $SH",
+            "${PREFIX}sh",
+            "$(which bash)",
+            "X=1 $SH",
+        ] {
+            assert!(stage_program_may_name_shell(stage), "{stage:?}");
+        }
+        for stage in [
+            "bash",
+            "$DIR/tool",
+            "'$SH'",
+            "$X.sh",
+            "$X-build",
+            "grep $PATTERN",
+            "tool \"$SH\"",
+        ] {
+            assert!(!stage_program_may_name_shell(stage), "{stage:?}");
         }
     }
 
