@@ -8202,6 +8202,48 @@ pub(crate) fn stage_program_may_name_shell(stage: &str) -> bool {
     })
 }
 
+/// Whether the program `stage` runs is the user's shell by name: `$SHELL` or
+/// `$BASH`, braced, double-quoted or with a `-`/`=` default (`${SHELL:-sh}`).
+/// Unlike `$SH` or `$PAGER`, these variables name a shell by definition, so
+/// the stage is read as that shell, wrappers (`sudo $SHELL`) included.
+pub(crate) fn stage_program_is_the_users_shell(stage: &str) -> bool {
+    if !stage.contains('$') {
+        return false;
+    }
+    let tokens = crate::normalize::tokenize_for_normalization(stage);
+    let positions = command_word_positions(stage, &tokens);
+    let primary = primary_command_positions(stage, &tokens, &positions);
+    tokens.iter().zip(&primary).any(|(token, primary)| {
+        *primary && token.text(stage).is_some_and(word_names_the_users_shell)
+    })
+}
+
+/// `$SHELL`, `"${BASH}"`, `${SHELL:-/bin/sh}`: the whole word is one of the
+/// two variables, expanded as itself or with a default for when it is unset.
+fn word_names_the_users_shell(word: &str) -> bool {
+    let word = word
+        .strip_prefix('"')
+        .and_then(|inner| inner.strip_suffix('"'))
+        .unwrap_or(word);
+    ["SHELL", "BASH"].into_iter().any(|name| {
+        if word.strip_prefix('$') == Some(name) {
+            return true;
+        }
+        let Some(rest) = word
+            .strip_prefix("${")
+            .and_then(|rest| rest.strip_prefix(name))
+            .and_then(|rest| rest.strip_suffix('}'))
+        else {
+            return false;
+        };
+        rest.is_empty()
+            || [":-", "-", ":=", "="].into_iter().any(|operator| {
+                rest.strip_prefix(operator)
+                    .is_some_and(|default| !default.contains(['}', '"', '$', '`']))
+            })
+    })
+}
+
 /// Whether the run-time word `word` may expand to one of `names`; see
 /// [`dynamic_word_may_name_runner`].
 fn dynamic_word_may_name<'a>(word: &str, names: impl IntoIterator<Item = &'a str>) -> bool {
@@ -22379,6 +22421,43 @@ mod tests {
             "tool \"$SH\"",
         ] {
             assert!(!stage_program_may_name_shell(stage), "{stage:?}");
+        }
+    }
+
+    #[test]
+    fn the_users_shell_by_name() {
+        for stage in [
+            "$SHELL",
+            "\"$SHELL\"",
+            "${SHELL}",
+            "\"${SHELL}\"",
+            "${SHELL:-/bin/sh}",
+            "${SHELL-bash}",
+            "$SHELL -s",
+            "sudo $SHELL",
+            "X=1 \"$SHELL\"",
+            "$BASH",
+            "${BASH}",
+        ] {
+            assert!(stage_program_is_the_users_shell(stage), "{stage:?}");
+        }
+        for stage in [
+            "bash",
+            "$SH",
+            "$PAGER",
+            "$SHELLCHECK",
+            "${SHELL_OPTS}",
+            "$BASHPID",
+            "'$SHELL'",
+            "$SHELL.sh",
+            "$SHELL/x",
+            "\"$SHELL\"x",
+            "${SHELL#/bin/}",
+            "${SHELL:-$X}",
+            "echo $SHELL",
+            "printf '%s' \"$SHELL\"",
+        ] {
+            assert!(!stage_program_is_the_users_shell(stage), "{stage:?}");
         }
     }
 
