@@ -75075,6 +75075,260 @@ mod tests {
         }
     }
 
+    #[test]
+    fn issue_769_background_ampersand_and_written_python_heredoc_allowed_while_destructive_stay_denied()
+     {
+        let ps_harmless = "(Get-Date) &\nGet-ChildItem";
+        for dialect in [ShellDialect::PowerShell, ShellDialect::Unknown] {
+            let result = evaluate_with_pack_ids_in_dialect(ps_harmless, ISSUE_584_PACKS, dialect);
+            assert_eq!(
+                result.decision,
+                EvaluationDecision::Allow,
+                "{dialect:?} {ps_harmless:?}: {:?}",
+                result.pattern_info
+            );
+        }
+
+        let bash_harmless =
+            "(sleep 1) &\ncat > a.py <<'E'\nimport re\np = re.compile(r'(^a)')\nE\npython3 a.py";
+        let bash_long = format!(
+            "(sleep 1) &\ncat > a.py <<'E'\nimport re\np = re.compile(r'(^a)')\n{}E\npython3 a.py",
+            "y = 1\n".repeat(600)
+        );
+        for command in [bash_harmless, bash_long.as_str()] {
+            let dialect = crate::hook::refine_shell_dialect(command, ShellDialect::Posix);
+            let windows_payload = crate::hook::command_is_windows_shell_payload(command);
+            let config = crate::config::Config::default();
+            let enabled_packs = config.enabled_pack_ids_for_payload(windows_payload);
+            let enabled_keywords = crate::packs::REGISTRY.collect_enabled_keywords(&enabled_packs);
+            let ordered_packs = crate::packs::REGISTRY.expand_enabled_ordered(&enabled_packs);
+            let keyword_index = crate::packs::REGISTRY
+                .build_enabled_keyword_index(&ordered_packs)
+                .expect("keyword index should build");
+            let result = evaluate_command_with_pack_order_at_path_in_dialect(
+                command,
+                &enabled_keywords,
+                &ordered_packs,
+                Some(&keyword_index),
+                &config.overrides.compile(),
+                &LayeredAllowlist::default(),
+                &config.heredoc_settings(),
+                None,
+                dialect,
+            );
+            if !cfg!(windows) {
+                assert!(
+                    !windows_payload,
+                    "off Windows, written python script must not activate windows packs: {command:?}"
+                );
+                assert_eq!(
+                    result.decision,
+                    EvaluationDecision::Allow,
+                    "hook evaluation must allow benign written python script: stage={:?} info={:?}",
+                    result.incomplete_stage,
+                    result.pattern_info
+                );
+            }
+        }
+        // Even with windows.filesystem explicitly enabled, the reported bash
+        // command must be allowed because `(sleep 1) &` is a background op.
+        let result = evaluate_with_pack_ids_in_dialect(
+            bash_harmless,
+            ISSUE_584_PACKS,
+            crate::hook::refine_shell_dialect(bash_harmless, ShellDialect::Posix),
+        );
+        assert_eq!(
+            result.decision,
+            EvaluationDecision::Allow,
+            "explicit windows.filesystem must also allow {bash_harmless:?}: {:?}",
+            result.pattern_info
+        );
+
+        // Security regressions: destructive call operators and destructive
+        // heredocs must remain strictly DENIED.
+        for (command, dialect) in [
+            ("& rm -rf /", ShellDialect::PowerShell),
+            ("& rm -rf /", ShellDialect::Unknown),
+            ("& $cmd", ShellDialect::PowerShell),
+            (
+                "& \"Remove-Item\" -Recurse -Force C:\\",
+                ShellDialect::PowerShell,
+            ),
+            ("(Get-Date) & rm -rf /", ShellDialect::PowerShell),
+            ("(Get-Date) & rm -rf /", ShellDialect::Unknown),
+            (
+                "(Get-Date) & Remove-Item -Recurse -Force C:\\",
+                ShellDialect::PowerShell,
+            ),
+            (
+                "& <# comment #> Remove-Item -Recurse -Force C:\\",
+                ShellDialect::PowerShell,
+            ),
+            (
+                "& <#\ncomment\n#> Remove-Item -Recurse -Force C:\\",
+                ShellDialect::PowerShell,
+            ),
+            (
+                "(sleep 1) &\ncat > a.py <<'E'\nimport os\nimport re\np = re.compile(r'(^a)')\nos.system(\"rm -rf /\")\nE\npython3 a.py",
+                ShellDialect::Posix,
+            ),
+            (
+                "(sleep 1) &\ncat > a.sh <<'E'\nrm -rf /\nE\nbash a.sh",
+                ShellDialect::Posix,
+            ),
+            (
+                "cat > a.py <<'E'\nimport re\nimport subprocess\np = re.compile(r'(^a)')\nsubprocess.run([\"git\", \"reset\", \"--hard\"])\nE\npython3 a.py",
+                ShellDialect::Posix,
+            ),
+            // P0-1: masked PowerShell here-strings inside call-operator expressions.
+            (
+                "& (@'\nRemove-Item\n'@) -Recurse -Force C:\\x",
+                ShellDialect::PowerShell,
+            ),
+            (
+                "& (@\"\nRemove-Item\n\"@) -Recurse -Force C:\\x",
+                ShellDialect::PowerShell,
+            ),
+            (
+                "& (@'\nRemove-Item\n'@ + '') -Recurse -Force C:\\x",
+                ShellDialect::PowerShell,
+            ),
+            (
+                "& @(@'\nRemove-Item\n'@)[0] -Recurse -Force C:\\x",
+                ShellDialect::PowerShell,
+            ),
+            (
+                "& $(@'\nRemove-Item\n'@) -Recurse -Force C:\\x",
+                ShellDialect::PowerShell,
+            ),
+            // P0-2: multi-statement written interpreter scripts must still
+            // undergo full Python/JS AST analysis.
+            (
+                "(sleep 1) &\ncat > a.py <<'E'\nimport re\nimport subprocess\np = re.compile(r'(^a)')\nsubprocess.run([\"git\", \"reset\", \"--hard\"])\nE\npython3 a.py",
+                ShellDialect::Posix,
+            ),
+            (
+                "(sleep 1) &\ncat > a.py <<'E'\nimport re\nimport shutil\np = re.compile(r'(^a)')\nshutil.rmtree('/')\nE\npython3 a.py",
+                ShellDialect::Posix,
+            ),
+            (
+                "(sleep 1) &\ncat > a.js <<'E'\nconst r = /(^a)/;\nrequire('fs').rmSync('/', {recursive: true, force: true});\nE\nnode a.js",
+                ShellDialect::Posix,
+            ),
+        ] {
+            let effective_dialect = crate::hook::refine_shell_dialect(command, dialect);
+            let result =
+                evaluate_with_pack_ids_in_dialect(command, ISSUE_584_PACKS, effective_dialect);
+            assert_eq!(
+                result.decision,
+                EvaluationDecision::Deny,
+                "destructive command must stay denied ({dialect:?} -> {effective_dialect:?}): {command:?}"
+            );
+        }
+
+        // P1-1 & P1-2: hook-mode pack activation + evaluation must deny wrapped
+        // tee writers and secondary writers/redirects (matching unwrapped
+        // `tee | cat` and `>> a.py` baselines).
+        for (command, expects_windows_payload) in [
+            (
+                "(tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n) | cat\npython3 a.py",
+                true,
+            ),
+            (
+                "{ tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n; } | cat\npython3 a.py",
+                true,
+            ),
+            (
+                "x=\"$(tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n)\"\npython3 a.py",
+                true,
+            ),
+            (
+                "x=\"$(tee a.py <<'E'\nvssadmin delete shadows /all /quiet\nE\n)\"\npython3 a.py",
+                false,
+            ),
+            (
+                "cat <(tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n)\npython3 a.py",
+                true,
+            ),
+            (
+                "cat <(tee a.sh <<'E'\nClear-Content C:\\important.txt\nE\n)\nbash a.sh",
+                true,
+            ),
+            (
+                "echo hi > >(tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n)\npython3 a.py",
+                true,
+            ),
+            (
+                "x=\"$(echo $(tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n))\"\npython3 a.py",
+                true,
+            ),
+            (
+                "x=\"$(echo $(tee a.sh <<'E'\nClear-Content C:\\important.txt\nE\n))\"\nbash a.sh",
+                true,
+            ),
+            (
+                "x=\"$(echo $(tee a.py <<'E'\nvssadmin delete shadows /all /quiet\nE\n))\"\npython3 a.py",
+                false,
+            ),
+            (
+                "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' | command tee -a a.py\npython3 a.py",
+                true,
+            ),
+            (
+                "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' | env tee -a a.py\npython3 a.py",
+                true,
+            ),
+            (
+                "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' | \\tee -a a.py\npython3 a.py",
+                true,
+            ),
+            (
+                "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' | dcg create-new a.py\npython3 a.py",
+                true,
+            ),
+            (
+                "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' <> a.py\npython3 a.py",
+                true,
+            ),
+            (
+                "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' > \"$target\"\npython3 a.py",
+                true,
+            ),
+        ] {
+            let dialect = crate::hook::refine_shell_dialect(command, ShellDialect::Posix);
+            let windows_payload = crate::hook::command_is_windows_shell_payload(command);
+            if expects_windows_payload {
+                assert!(
+                    windows_payload,
+                    "unproven/escaped written script must activate windows packs: {command:?}"
+                );
+            }
+            let config = crate::config::Config::default();
+            let enabled_packs = config.enabled_pack_ids_for_payload(windows_payload);
+            let enabled_keywords = crate::packs::REGISTRY.collect_enabled_keywords(&enabled_packs);
+            let ordered_packs = crate::packs::REGISTRY.expand_enabled_ordered(&enabled_packs);
+            let keyword_index = crate::packs::REGISTRY
+                .build_enabled_keyword_index(&ordered_packs)
+                .expect("keyword index should build");
+            let result = evaluate_command_with_pack_order_at_path_in_dialect(
+                command,
+                &enabled_keywords,
+                &ordered_packs,
+                Some(&keyword_index),
+                &config.overrides.compile(),
+                &LayeredAllowlist::default(),
+                &config.heredoc_settings(),
+                None,
+                dialect,
+            );
+            assert_eq!(
+                result.decision,
+                EvaluationDecision::Deny,
+                "audit bypass payload must be DENIED in hook evaluation: {command:?}"
+            );
+        }
+    }
+
     /// dcg#294: the unknown-dialect fan-out must never fire on the fast path.
     #[test]
     fn issue_294_fanout_gate_rejects_the_fast_path() {

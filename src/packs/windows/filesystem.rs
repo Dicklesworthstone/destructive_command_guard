@@ -1367,7 +1367,7 @@ fn powershell_here_string_end(command: &str, start: usize) -> Option<usize> {
 /// when the string is later executed by `Invoke-Expression` (handled by the
 /// evaluator's nested-code analysis), but this direct filesystem pass must not
 /// treat an example inside an assignment as an immediate delete.
-fn mask_powershell_comments_and_here_strings(command: &str) -> Cow<'_, str> {
+fn mask_powershell_comments_and_here_strings(command: &str) -> (Cow<'_, str>, Vec<Range<usize>>) {
     let classified = crate::context::classify_command(command);
     let inert_context_ranges: Vec<Range<usize>> = classified
         .spans()
@@ -1408,7 +1408,7 @@ fn mask_powershell_comments_and_here_strings(command: &str) -> Cow<'_, str> {
     }
 
     if mask_ranges.is_empty() && here_string_ranges.is_empty() {
-        return Cow::Borrowed(command);
+        return (Cow::Borrowed(command), here_string_ranges);
     }
     let mut masked = command.as_bytes().to_vec();
     for range in mask_ranges {
@@ -1418,7 +1418,7 @@ fn mask_powershell_comments_and_here_strings(command: &str) -> Cow<'_, str> {
             }
         }
     }
-    for range in here_string_ranges {
+    for range in &here_string_ranges {
         for byte in &mut masked[range.clone()] {
             if !matches!(*byte, b'\r' | b'\n') {
                 *byte = b' ';
@@ -1431,7 +1431,10 @@ fn mask_powershell_comments_and_here_strings(command: &str) -> Cow<'_, str> {
         masked[range.start] = b'\'';
         masked[range.end - 1] = b'\'';
     }
-    Cow::Owned(String::from_utf8(masked).expect("masking ASCII bytes preserves UTF-8"))
+    (
+        Cow::Owned(String::from_utf8(masked).expect("masking ASCII bytes preserves UTF-8")),
+        here_string_ranges,
+    )
 }
 
 /// Detect a .NET directory-delete expression in an executable position within
@@ -2173,7 +2176,61 @@ fn powershell_static_call_postfix_preserves_executable(call: &str, tail: &str) -
     array_expression && index == "0"
 }
 
-fn powershell_call_operator_analysis(command: &str) -> PowerShellCallOperatorAnalysis {
+fn is_trailing_background_ampersand_after_close_paren(
+    command: &str,
+    original_command: &str,
+    tokens: &[NormalizeToken],
+    index: usize,
+    token: &NormalizeToken,
+) -> bool {
+    let Some(prev) = index.checked_sub(1).and_then(|prev| tokens.get(prev)) else {
+        return false;
+    };
+    if prev.kind != NormalizeTokenKind::Separator || prev.text(command) != Some(")") {
+        return false;
+    }
+    let Some(original_after) = original_command.get(token.byte_range.end..) else {
+        return false;
+    };
+    let rest = original_after.trim_start_matches([' ', '\t']);
+    rest.is_empty() || matches!(rest.as_bytes()[0], b'\n' | b'\r' | b';' | b'#')
+}
+
+fn range_overlaps_any(range: &Range<usize>, spans: &[Range<usize>]) -> bool {
+    spans
+        .iter()
+        .any(|span| range.start < span.end && span.start < range.end)
+}
+
+fn call_operator_targets_masked_here_string(
+    command: &str,
+    original_command: &str,
+    tokens: &[NormalizeToken],
+    index: usize,
+    tail_start: usize,
+    tail_end: usize,
+    here_string_ranges: &[Range<usize>],
+) -> bool {
+    if let Some(next) = tokens.get(index + 1)
+        && next.kind == NormalizeTokenKind::Word
+        && range_overlaps_any(&next.byte_range, here_string_ranges)
+    {
+        return true;
+    }
+    let Some(slice) = command.get(tail_start..tail_end) else {
+        return false;
+    };
+    let offset = slice.len() - slice.trim_start().len();
+    original_command
+        .get(tail_start + offset..)
+        .is_some_and(|rest| rest.starts_with("@'") || rest.starts_with("@\""))
+}
+
+fn powershell_call_operator_analysis(
+    command: &str,
+    original_command: &str,
+    here_string_ranges: &[Range<usize>],
+) -> PowerShellCallOperatorAnalysis {
     let tokens = tokenize_for_shell_dialect(command, ShellDialect::PowerShell);
     let mut saw_word_in_statement = false;
     let mut saw_safe = false;
@@ -2185,12 +2242,34 @@ fn powershell_call_operator_analysis(command: &str) -> PowerShellCallOperatorAna
         match token.kind {
             NormalizeTokenKind::Word => saw_word_in_statement = true,
             NormalizeTokenKind::Separator => {
-                let is_call_operator = !saw_word_in_statement && token.text(command) == Some("&");
+                let is_call_operator = !saw_word_in_statement
+                    && token.text(command) == Some("&")
+                    && !is_trailing_background_ampersand_after_close_paren(
+                        command,
+                        original_command,
+                        &tokens,
+                        index,
+                        token,
+                    );
                 if is_call_operator {
                     let call = command[token.byte_range.start..].trim_start();
                     let expression_decision =
                         crate::packs::core::git::powershell_static_call_executable(call).map(
                             |(executable, tail)| {
+                                let tail_start = command.len().saturating_sub(tail.len());
+                                // A masked here-string inside the call-target
+                                // expression (`& (@'\nRemove-Item\n'@)`,
+                                // `& (@'...'@ + '')`, `& @(@'...'@)[0]`,
+                                // `& $(@'...'@)`) was replaced with a blank
+                                // single-quoted placeholder; never decode that
+                                // placeholder as a benign executable or mark
+                                // its span inert.
+                                if range_overlaps_any(
+                                    &(token.byte_range.start..tail_start),
+                                    here_string_ranges,
+                                ) {
+                                    return WindowsFilesystemSemanticDecision::Unverified;
+                                }
                                 if !powershell_static_call_postfix_preserves_executable(call, tail)
                                 {
                                     return WindowsFilesystemSemanticDecision::Unverified;
@@ -2207,7 +2286,6 @@ fn powershell_call_operator_analysis(command: &str) -> PowerShellCallOperatorAna
                                     .iter()
                                     .any(|candidate| basename == *candidate)
                                 {
-                                    let tail_start = command.len().saturating_sub(tail.len());
                                     if token.byte_range.start < tail_start {
                                         inert_target_spans.push(token.byte_range.start..tail_start);
                                     }
@@ -2233,10 +2311,19 @@ fn powershell_call_operator_analysis(command: &str) -> PowerShellCallOperatorAna
                     let tail = command[tail_start..tail_end].trim();
                     let decision = if let Some(decision) = expression_decision {
                         decision
-                    } else if tail.is_empty() {
-                        // Parenthesized, indexed, and other expression targets
-                        // are split at their opening control token. Their
-                        // runtime executable cannot be proven harmless here.
+                    } else if tail.is_empty()
+                        || call_operator_targets_masked_here_string(
+                            command,
+                            original_command,
+                            &tokens,
+                            index,
+                            tail_start,
+                            tail_end,
+                            here_string_ranges,
+                        )
+                    {
+                        // Parenthesized, indexed, here-string, and other
+                        // expression targets cannot be proven harmless here.
                         WindowsFilesystemSemanticDecision::Unverified
                     } else {
                         powershell_segment_semantic_decision(tail, true)
@@ -2274,12 +2361,26 @@ fn powershell_call_operator_analysis(command: &str) -> PowerShellCallOperatorAna
     }
 }
 
-fn powershell_static_call_is_non_filesystem_command(command: &str) -> bool {
+fn powershell_static_call_is_non_filesystem_command(
+    command: &str,
+    segment_range: Option<&Range<usize>>,
+    here_string_ranges: &[Range<usize>],
+) -> bool {
     let Some((Some(executable), tail)) =
         crate::packs::core::git::powershell_static_call_executable(command)
     else {
         return false;
     };
+    if !here_string_ranges.is_empty() {
+        let Some(range) = segment_range else {
+            return false;
+        };
+        let expr_len = command.len().saturating_sub(tail.len());
+        let expr_range = range.start..range.start.saturating_add(expr_len);
+        if range_overlaps_any(&expr_range, here_string_ranges) {
+            return false;
+        }
+    }
     if !powershell_static_call_postfix_preserves_executable(command, tail) {
         return false;
     }
@@ -2383,11 +2484,16 @@ pub(crate) fn windows_filesystem_semantic_decision_in_dialect(
         }
     }
 
+    let original_command = command;
     let masked_powershell;
+    let here_string_ranges;
     let command = if dialect == ShellDialect::PowerShell {
-        masked_powershell = mask_powershell_comments_and_here_strings(command);
+        let (masked, ranges) = mask_powershell_comments_and_here_strings(command);
+        masked_powershell = masked;
+        here_string_ranges = ranges;
         masked_powershell.as_ref()
     } else {
+        here_string_ranges = Vec::new();
         command
     };
 
@@ -2437,7 +2543,8 @@ pub(crate) fn windows_filesystem_semantic_decision_in_dialect(
     let mut saw_unverified = false;
     let mut saw_incomplete = false;
     let call_analysis = if dialect == ShellDialect::PowerShell {
-        let analysis = powershell_call_operator_analysis(command);
+        let analysis =
+            powershell_call_operator_analysis(command, original_command, &here_string_ranges);
         if let Some(decision) = analysis.decision {
             match decision {
                 decision @ WindowsFilesystemSemanticDecision::Destructive(_) => return decision,
@@ -2480,7 +2587,11 @@ pub(crate) fn windows_filesystem_semantic_decision_in_dialect(
                 WindowsFilesystemSemanticDecision::NoMatch
             }
             ShellDialect::PowerShell
-                if powershell_static_call_is_non_filesystem_command(segment) =>
+                if powershell_static_call_is_non_filesystem_command(
+                    segment,
+                    segment_range.as_ref(),
+                    &here_string_ranges,
+                ) =>
             {
                 // A bounded literal expression after PowerShell's call operator
                 // resolves to a known non-filesystem command. Its remaining
@@ -4659,6 +4770,129 @@ mod tests {
                 windows_filesystem_semantic_decision_in_dialect(help, ShellDialect::Cmd),
                 WindowsFilesystemSemanticDecision::Safe,
                 "help invocation must stay safe: {help}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_769_background_ampersand_after_subshell_is_not_call_operator() {
+        for command in [
+            "(Get-Date) &\nGet-ChildItem",
+            "(Get-Date) &\r\nGet-ChildItem",
+            "(Get-Date) &",
+            "(Get-Date) &   ",
+            "((Get-Date)) &\nGet-ChildItem",
+            "(Get-Date) & # background job\nGet-ChildItem",
+            "(Get-Date) &; Get-ChildItem",
+            "(sleep 1) &\ncat > a.py <<'E'\nimport re\np = re.compile(r'(^a)')\nE\npython3 a.py",
+        ] {
+            for dialect in [ShellDialect::PowerShell, ShellDialect::Unknown] {
+                assert_eq!(
+                    windows_filesystem_semantic_decision_in_dialect(command, dialect),
+                    WindowsFilesystemSemanticDecision::NoMatch,
+                    "{dialect:?} must treat trailing `&` after `)` as background operator: {command:?}"
+                );
+            }
+        }
+
+        // Real PowerShell call operators — including comments, here-strings,
+        // line continuations, expressions, variables, and dangling `; &` — must
+        // remain strictly destructive or unverified.
+        for (command, expected) in [
+            (
+                "& \"Remove-Item\" -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Destructive("remove-item-recurse-force"),
+            ),
+            (
+                "(Get-Date) & Remove-Item -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Destructive("remove-item-recurse-force"),
+            ),
+            (
+                "{ param($x) & 'Remove-Item' -Recurse -Force C:\\x }",
+                WindowsFilesystemSemanticDecision::Destructive("remove-item-recurse-force"),
+            ),
+            (
+                "& <# comment #> Remove-Item -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Destructive("remove-item-recurse-force"),
+            ),
+            (
+                "(Get-Date) & `\nRemove-Item -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Destructive("remove-item-recurse-force"),
+            ),
+            ("& $cmd", WindowsFilesystemSemanticDecision::Unverified),
+            (
+                "(Get-Date) & $cmd",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "{ param($x) & $cmd }",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "& (Get-Command Remove-Item) -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "& <#\ncomment\n#> Remove-Item -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Destructive("remove-item-recurse-force"),
+            ),
+            (
+                "(Get-Date) & <#\ncomment\n#> Remove-Item -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Destructive("remove-item-recurse-force"),
+            ),
+            (
+                "& <#\ncomment\n#> $cmd",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "(Get-Date) & <#\ncomment\n#> 'Remove-Item' -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "& @'\nRemove-Item\n'@",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "& (@'\nRemove-Item\n'@) -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "& (@\"\nRemove-Item\n\"@) -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "& (@'\nRemove-Item\n'@ + '') -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "& @(@'\nRemove-Item\n'@)[0] -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "& $(@'\nRemove-Item\n'@) -Recurse -Force C:\\x",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "& Write-Output @'\nhello\n'@",
+                WindowsFilesystemSemanticDecision::NoMatch,
+            ),
+            (
+                "(Get-Date) & `\n(Get-Command Remove-Item)",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "Set-Alias dcg Remove-Item; &                               ",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+            (
+                "Set-Alias dcg Remove-Item; &                               \nGet-Date",
+                WindowsFilesystemSemanticDecision::Unverified,
+            ),
+        ] {
+            assert_eq!(
+                windows_filesystem_semantic_decision_in_dialect(command, ShellDialect::PowerShell),
+                expected,
+                "PowerShell call operator must stay fail-closed: {command:?}"
             );
         }
     }
