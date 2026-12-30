@@ -6215,6 +6215,80 @@ python3 /tmp/x/a.py && for f in a.txt; do rg -c '^(<<<<<<<|=======|>>>>>>>)( |$)
         }
     }
 
+    /// #769: a quoted heredoc written to a file and run by a non-shell
+    /// interpreter keeps its #755 off-Windows exemption even when other
+    /// unrelated statements (such as a backgrounded subshell) are present,
+    /// while any shell consumer, append, override, or outer Windows-shaped
+    /// command still retains Windows-shell evidence.
+    #[test]
+    fn issue_769_written_interpreter_source_keeps_exemption_with_other_statements() {
+        let reported =
+            "(sleep 1) &\ncat > a.py <<'E'\nimport re\np = re.compile(r'(^a)')\nE\npython3 a.py";
+        let long_script = format!(
+            "(sleep 1) &\ncat > a.py <<'E'\nimport re\np = re.compile(r'(^a)')\n{}E\npython3 a.py",
+            "y = 1\n".repeat(150)
+        );
+        let inert = [
+            reported.to_string(),
+            long_script,
+            "echo starting\ncat > a.py <<'E'\nimport re\np = re.compile(r'(^a)')\nE\npython3 a.py --flag\nrm -f a.py".to_string(),
+            "(sleep 1) &\ntee a.py <<'E' >/dev/null\nprint('a|g^it status')\nE\npython3 a.py\necho done".to_string(),
+        ];
+        for command in &inert {
+            assert!(
+                !command_is_windows_shell_payload_on_host(command, false),
+                "off Windows, unrelated statements must not lose the #755 exemption: {command:?}"
+            );
+            assert!(
+                command_is_windows_shell_payload_on_host(command, true),
+                "on Windows, interpreter source keeps Windows-shell evidence: {command:?}"
+            );
+            assert_eq!(
+                refine_shell_dialect(command, ShellDialect::Posix),
+                ShellDialect::Unknown,
+                "{command:?}"
+            );
+        }
+
+        for command in [
+            "cat > a.py <<'E'\nRemove-Item -Recurse -Force C:\\x\nE\npython3 a.py\nbash a.py",
+            "cat > a.py <<'E'\nRemove-Item -Recurse -Force C:\\x\nE\npython3 a.py\ncp a.py b.sh && sh b.sh",
+            "cat > a.py <<'E'\nRemove-Item -Recurse -Force C:\\x\nE\npython3 a.py\ncat a.py | sh",
+            "cat > a.py <<'E'\nRemove-Item -Recurse -Force C:\\x\nE\npython3 a.py \"$(bash a.py)\"",
+            "cat > a.py <<'E'\nRemove-Item -Recurse -Force C:\\x\nE\n$cmd a.py\npython3 a.py",
+            "cat > a.py <<'E'\nRemove-Item -Recurse -Force C:\\x\nE\ncat >> a.py <<'E2'\nprint(1)\nE2\npython3 a.py",
+            "python3() { bash \"$1\"; }\ncat > a.py <<'E'\nRemove-Item -Recurse -Force C:\\x\nE\npython3 a.py",
+            "cat() { bash; }\ncat > a.py <<'E'\nRemove-Item -Recurse -Force C:\\x\nE\npython3 a.py",
+            "(sleep 1) &\ncat > a.py <<'E'\nimport re\np = re.compile(r'(^a)')\nE\npython3 a.py\nformat D: /q",
+            "tee a.py <<'E' | sh\nRemove-Item -Recurse -Force C:\\x\nE\npython3 a.py",
+            // Wrapped tee writers whose stdout can escape into a pipe or
+            // command substitution must not be exempted.
+            "(tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n) | cat\npython3 a.py",
+            "{ tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n; } | cat\npython3 a.py",
+            "x=\"$(tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n)\"\npython3 a.py",
+            "cat <(tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n)\npython3 a.py",
+            "cat <(tee a.sh <<'E'\nClear-Content C:\\important.txt\nE\n)\nbash a.sh",
+            "echo hi > >(tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n)\npython3 a.py",
+            "x=\"$(echo $(tee a.py <<'E'\nClear-Content C:\\important.txt\nE\n))\"\npython3 a.py",
+            "x=\"$(echo $(tee a.sh <<'E'\nClear-Content C:\\important.txt\nE\n))\"\nbash a.sh",
+            // Secondary writers via wrapper/escaped tee, dcg create-new,
+            // read-write <> redirects, and dynamic redirect targets must fail closed.
+            "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' | command tee -a a.py\npython3 a.py",
+            "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' | env tee -a a.py\npython3 a.py",
+            "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' | \\tee -a a.py\npython3 a.py",
+            "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' | dcg create-new a.py\npython3 a.py",
+            "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' <> a.py\npython3 a.py",
+            "cat > a.py <<'E'\nClear-Content C:\\important.txt\nE\necho 'print(1)' > \"$target\"\npython3 a.py",
+        ] {
+            for host_is_windows in [false, true] {
+                assert!(
+                    command_is_windows_shell_payload_on_host(command, host_is_windows),
+                    "unproven or shell-executed script must stay a Windows payload (windows={host_is_windows}): {command:?}"
+                );
+            }
+        }
+    }
+
     /// Windows single-FILE deletes widen the dialect (#491).
     ///
     /// `WINDOWS_DESTRUCTIVE_ALIASES` requires a switch (`-Recurse`, `/s`) to

@@ -8901,11 +8901,20 @@ fn extract_heredocs(
     // A script's argv does not stop the file from being executable source.
     // This wider identity is for additive language analysis only; proofs
     // that exempt literal data still require the isolated invocation below.
-    let written_source = written_heredoc_interpreter(command)
-        .map(|source| (source, false))
-        .or_else(|| {
-            written_heredoc_interpreter_with_argv(command, true).map(|source| (source, true))
-        });
+    // Any multi-statement written interpreter script exempted by
+    // `inert_written_interpreter_sources` (#769) must also receive additive
+    // language AST analysis here so it is never skipped as non-executing data.
+    let written_sources: Vec<(WrittenHeredocInterpreter, bool)> =
+        if let Some(source) = written_heredoc_interpreter(command) {
+            vec![(source, false)]
+        } else if let Some(source) = written_heredoc_interpreter_with_argv(command, true) {
+            vec![(source, true)]
+        } else {
+            inert_written_interpreter_sources(command)
+                .into_iter()
+                .map(|source| (source, true))
+                .collect()
+        };
     for cap in heredoc_operator_captures(command) {
         if record_timeout_if_needed(start_time, timeout, limits.timeout_ms, skip_reasons) {
             return;
@@ -9063,7 +9072,7 @@ fn extract_heredocs(
                 // and synchronous sink backstops inspect the written bytes.
                 let mut target_cmd = extract_heredoc_target_command(command, full_match.start());
                 let mut additional_execution_target = None;
-                if let Some((source, additional)) = written_source.as_ref().filter(|(source, _)| {
+                if let Some((source, additional)) = written_sources.iter().find(|(source, _)| {
                     quoted
                         && source.operator_start == full_match.start()
                         && source.body == (body_start_abs..body_end_abs)
@@ -11488,20 +11497,573 @@ pub(crate) fn mask_inert_interpreter_stdin(command: &str) -> Cow<'_, str> {
 #[must_use]
 pub(crate) fn mask_inert_interpreter_source(command: &str) -> Cow<'_, str> {
     let view = mask_inert_interpreter_stdin(command);
-    let written = written_heredoc_interpreter(command).filter(|source| {
-        matches!(
-            source.language,
-            ScriptLanguage::Python
-                | ScriptLanguage::JavaScript
-                | ScriptLanguage::Ruby
-                | ScriptLanguage::Perl
-                | ScriptLanguage::Php
-        )
-    });
-    match written {
-        Some(source) => Cow::Owned(blank_ranges(view.as_ref(), &[source.body])),
-        None => view,
+    let written_bodies: Vec<Range<usize>> = inert_written_interpreter_sources(command)
+        .into_iter()
+        .map(|source| source.body)
+        .collect();
+    if written_bodies.is_empty() {
+        view
+    } else {
+        Cow::Owned(blank_ranges(view.as_ref(), &written_bodies))
     }
+}
+
+#[derive(Clone, Debug)]
+enum OutputWriteTarget {
+    Literal(String),
+    Dynamic,
+}
+
+/// Quoted heredoc sources written verbatim to a plain file and consumed ONLY by
+/// proven non-shell interpreters (`python`, `node`, `ruby`, `perl`, `php`),
+/// even when other unrelated statements (such as a backgrounded subshell or
+/// cleanup `rm`) appear in the same command (#769).
+///
+/// Consumed by [`mask_inert_interpreter_source`] (off-Windows Windows-shell
+/// questions when no Windows shell route is named) AND by [`extract_heredocs`]
+/// so every exempted written script undergoes full language AST analysis.
+fn inert_written_interpreter_sources(command: &str) -> Vec<WrittenHeredocInterpreter> {
+    const MAX_PROOF_NODES: usize = 4096;
+    if !command.contains("<<") || command.len() > MAX_SUBSTITUTION_SOURCE_BYTES {
+        return Vec::new();
+    }
+    if longest_pipeline_stages(command) > MAX_PARSED_PIPELINE_STAGES {
+        return Vec::new();
+    }
+    let Ok(ast) = try_parse_shell_ast(command) else {
+        return Vec::new();
+    };
+    let root = ast.root();
+    if root.get_inner_node().has_error() {
+        return Vec::new();
+    }
+
+    let mut all_bodies: Vec<Range<usize>> = Vec::new();
+    let mut candidates = Vec::new();
+    let mut commands = Vec::new();
+    let mut output_write_targets: Vec<(Range<usize>, OutputWriteTarget)> = Vec::new();
+    let mut visited = 0usize;
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        visited += 1;
+        if visited > MAX_PROOF_NODES {
+            return Vec::new();
+        }
+        match node.kind().as_ref() {
+            "heredoc_body" => {
+                let mut range = node.range();
+                let text = node.text();
+                if text.ends_with('\n') {
+                    range.end -= 1;
+                    if text.ends_with("\r\n") {
+                        range.end -= 1;
+                    }
+                }
+                all_bodies.push(range);
+                continue;
+            }
+            "file_redirect" => {
+                if let Some(target) = file_redirect_output_destination(&node) {
+                    output_write_targets.push((node.range(), target));
+                }
+            }
+            "redirected_statement" => {
+                if let Some(write) = literal_file_write(&node)
+                    && let Some(owner) = literal_heredoc_write_owner(&node)
+                    && let Some(words) = literal_script_words(&owner)
+                    && let Some(program) = words.first()
+                {
+                    let writer_name = program.rsplit('/').next().unwrap_or(program);
+                    let ancestors_safe = writer_ancestors_contain_stdout(
+                        &node,
+                        writer_name == "tee" && !write.stdout_discarded,
+                    );
+                    let destination_conflict = write.destinations.iter().any(|destination| {
+                        let name = destination.rsplit('/').next().unwrap_or(destination);
+                        matches!(name, "cat" | "tee" | "mkdir")
+                            || SHELL_PROGRAMS.contains(&name)
+                            || ScriptLanguage::from_command(name) != ScriptLanguage::Unknown
+                    });
+                    if ancestors_safe
+                        && !destination_conflict
+                        && !stdin_data_sink_may_be_overridden(
+                            command,
+                            write.operator_start,
+                            writer_name,
+                        )
+                    {
+                        let writer_range = write.chained_consumer.as_ref().map_or_else(
+                            || node.range(),
+                            |chained| node.range().start..chained.range().start,
+                        );
+                        candidates.push((writer_range, write));
+                    }
+                }
+            }
+            "command" => {
+                commands.push(node.clone());
+            }
+            _ => {}
+        }
+        let start = pending.len();
+        pending.extend(node.children());
+        pending[start..].reverse();
+    }
+
+    if candidates.is_empty() || all_bodies.len() > ExtractionLimits::structural_scan().max_heredocs
+    {
+        return Vec::new();
+    }
+
+    let mut proven_consumers = Vec::new();
+    for consumer in &commands {
+        collect_secondary_command_write_targets(consumer, &mut output_write_targets);
+        if let Some((interpreter, path, language, operand_range)) =
+            literal_non_shell_script_consumer_operand(consumer)
+            && !heredoc_receiver_name_may_be_overridden(
+                command,
+                consumer.range().start,
+                &interpreter,
+            )
+        {
+            proven_consumers.push((interpreter, path, language, operand_range));
+        }
+    }
+
+    if proven_consumers.is_empty() {
+        return Vec::new();
+    }
+
+    fn basename(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or(path)
+    }
+    let mut candidate_sources = Vec::new();
+    let mut consumer_operand_ranges = Vec::new();
+    for (writer_range, write) in &candidates {
+        let has_other_write = write.destinations.iter().any(|destination| {
+            let dest_base = basename(destination);
+            output_write_targets.iter().any(|(range, target)| {
+                !(writer_range.start <= range.start && range.end <= writer_range.end)
+                    && match target {
+                        OutputWriteTarget::Dynamic => true,
+                        OutputWriteTarget::Literal(path) => {
+                            path == destination || basename(path) == dest_base
+                        }
+                    }
+            })
+        });
+        if has_other_write {
+            continue;
+        }
+        let matching: Vec<_> = proven_consumers
+            .iter()
+            .filter(|(_, path, _, _)| write.destinations.iter().any(|dest| dest == path))
+            .collect();
+        let Some((first_interpreter, _, first_language, _)) = matching.first() else {
+            continue;
+        };
+        if matching
+            .iter()
+            .any(|(_, _, language, _)| language != first_language)
+        {
+            continue;
+        }
+        candidate_sources.push(WrittenHeredocInterpreter {
+            operator_start: write.operator_start,
+            body: write.body.clone(),
+            interpreter: (*first_interpreter).clone(),
+            language: *first_language,
+        });
+        consumer_operand_ranges.extend(matching.iter().map(|(_, _, _, range)| range.clone()));
+    }
+
+    if candidate_sources.is_empty() {
+        return Vec::new();
+    }
+
+    // Blank ONLY the proven non-shell script-file operand tokens (leaving
+    // every other command, argument, substitution, copy, pipe, and shell
+    // invocation visible), then require `written_file_is_executed` to prove
+    // that nothing else in the command executes, copies, or dynamically runs
+    // any written file.
+    let without_proven_operands = blank_ranges(command, &consumer_operand_ranges);
+    if written_file_is_executed(&without_proven_operands, &all_bodies) {
+        return Vec::new();
+    }
+    candidate_sources
+}
+
+/// Walk all AST ancestors of a candidate heredoc writer. Reject any writer
+/// enclosed in a `pipeline`, `command_substitution`, or `process_substitution`.
+/// When `tee_stdout_live` is true (`tee` without `>/dev/null`), require every
+/// ancestor to be only `"program"` or `"list"` so no subshell, compound group,
+/// redirect, or capture can redirect `tee`'s stdout.
+fn writer_ancestors_contain_stdout<D: ast_grep_core::Doc>(
+    node: &ast_grep_core::Node<'_, D>,
+    tee_stdout_live: bool,
+) -> bool {
+    let mut ancestor = node.parent();
+    while let Some(parent) = ancestor {
+        let kind = parent.kind();
+        if matches!(
+            kind.as_ref(),
+            "pipeline" | "command_substitution" | "process_substitution"
+        ) {
+            return false;
+        }
+        if tee_stdout_live && !matches!(kind.as_ref(), "program" | "list") {
+            return false;
+        }
+        ancestor = parent.parent();
+    }
+    true
+}
+
+fn node_is_dynamic_shell_word<D: ast_grep_core::Doc>(node: &ast_grep_core::Node<'_, D>) -> bool {
+    let raw = node.text();
+    if node.kind().as_ref() != "raw_string" && raw.contains(['$', '`', '*', '?', '[']) {
+        return true;
+    }
+    node.dfs().any(|child| {
+        matches!(
+            child.kind().as_ref(),
+            "simple_expansion"
+                | "expansion"
+                | "command_substitution"
+                | "process_substitution"
+                | "arithmetic_expansion"
+        )
+    })
+}
+
+/// Collect secondary command writers (`tee` and `dcg create-new`), unwrapping
+/// shell wrapper prefixes (`sudo`, `env`, `nohup`, `exec`, `command`, `time`,
+/// `nice`, `builtin`) and decoding backslash/quote-escaped command names.
+fn collect_secondary_command_write_targets<D: ast_grep_core::Doc>(
+    command_node: &ast_grep_core::Node<'_, D>,
+    out: &mut Vec<(Range<usize>, OutputWriteTarget)>,
+) {
+    let words: Vec<_> = command_node
+        .children()
+        .filter(ast_grep_core::Node::is_named)
+        .filter(|child| {
+            !matches!(
+                child.kind().as_ref(),
+                "variable_assignment"
+                    | "file_redirect"
+                    | "heredoc_redirect"
+                    | "herestring_redirect"
+            )
+        })
+        .collect();
+    if words.is_empty() {
+        return;
+    }
+
+    let mut idx = 0usize;
+    while idx < words.len() {
+        let raw = words[idx].text();
+        let decoded = dequoted_executable_word(raw.as_ref());
+        if is_shell_env_assignment(decoded.as_ref()) {
+            idx += 1;
+            continue;
+        }
+        let base = decoded.rsplit('/').next().unwrap_or(&decoded);
+        match base {
+            "env" => {
+                idx += 1;
+                while idx < words.len() {
+                    let arg_raw = words[idx].text();
+                    let arg = dequoted_executable_word(arg_raw.as_ref());
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-S" || arg.starts_with("--split-string") {
+                        out.push((words[idx].range(), OutputWriteTarget::Dynamic));
+                        return;
+                    }
+                    if matches!(
+                        arg.as_ref(),
+                        "-u" | "--unset" | "-C" | "--chdir" | "-P" | "-a" | "--argv0"
+                    ) {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') || is_shell_env_assignment(arg.as_ref()) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "sudo" => {
+                idx += 1;
+                while idx < words.len() {
+                    let arg_raw = words[idx].text();
+                    let arg = dequoted_executable_word(arg_raw.as_ref());
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if matches!(
+                        arg.as_ref(),
+                        "-u" | "-g" | "-C" | "-D" | "-h" | "-p" | "-r" | "-t" | "-T" | "-U"
+                    ) {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') || is_shell_env_assignment(arg.as_ref()) {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "nice" => {
+                idx += 1;
+                while idx < words.len() {
+                    let arg_raw = words[idx].text();
+                    let arg = dequoted_executable_word(arg_raw.as_ref());
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if arg == "-n" {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            "command" | "builtin" | "nohup" | "exec" | "time" => {
+                idx += 1;
+                while idx < words.len() {
+                    let arg_raw = words[idx].text();
+                    let arg = dequoted_executable_word(arg_raw.as_ref());
+                    if arg == "--" {
+                        idx += 1;
+                        break;
+                    }
+                    if base == "exec" && arg == "-a" {
+                        idx += 2;
+                        continue;
+                    }
+                    if arg.starts_with('-') {
+                        idx += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    let Some(cmd_word) = words.get(idx) else {
+        return;
+    };
+    let cmd_raw = cmd_word.text();
+    let cmd_decoded = dequoted_executable_word(cmd_raw.as_ref());
+    let cmd_base = cmd_decoded.rsplit('/').next().unwrap_or(&cmd_decoded);
+    if cmd_base == "tee" {
+        let mut after_double_dash = false;
+        for arg in &words[idx + 1..] {
+            if node_is_dynamic_shell_word(arg) {
+                out.push((arg.range(), OutputWriteTarget::Dynamic));
+                continue;
+            }
+            let arg_raw = arg.text();
+            let decoded = dequoted_executable_word(arg_raw.as_ref());
+            if !after_double_dash && decoded == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if (after_double_dash || !decoded.starts_with('-'))
+                && !decoded.is_empty()
+                && decoded != "/dev/null"
+            {
+                out.push((
+                    arg.range(),
+                    OutputWriteTarget::Literal(decoded.into_owned()),
+                ));
+            }
+        }
+    } else if names_dcg_program(cmd_base) {
+        let mut saw_create_new = false;
+        let mut after_double_dash = false;
+        for arg in &words[idx + 1..] {
+            if !saw_create_new {
+                let arg_raw = arg.text();
+                let decoded = dequoted_executable_word(arg_raw.as_ref());
+                if decoded == "create-new" {
+                    saw_create_new = true;
+                }
+                continue;
+            }
+            if node_is_dynamic_shell_word(arg) {
+                out.push((arg.range(), OutputWriteTarget::Dynamic));
+                continue;
+            }
+            let arg_raw = arg.text();
+            let decoded = dequoted_executable_word(arg_raw.as_ref());
+            if !after_double_dash && decoded == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if (after_double_dash || !decoded.starts_with('-'))
+                && !decoded.is_empty()
+                && decoded != "/dev/null"
+            {
+                out.push((
+                    arg.range(),
+                    OutputWriteTarget::Literal(decoded.into_owned()),
+                ));
+            }
+        }
+    }
+}
+
+/// Extract the destination target from an output or read-write `file_redirect`
+/// node (`>`, `>>`, `>|`, `&>`, `&>>`, `<>`, or non-descriptor `>&`), treating
+/// dynamic targets (`$`, `` ` ``, `*`, `?`, `[`, or AST expansions) as
+/// [`OutputWriteTarget::Dynamic`].
+fn file_redirect_output_destination<D: ast_grep_core::Doc>(
+    redirect: &ast_grep_core::Node<'_, D>,
+) -> Option<OutputWriteTarget> {
+    let mut is_dup = false;
+    let is_output = redirect.children().any(|child| {
+        if child.is_named() {
+            return false;
+        }
+        let kind = child.kind();
+        if kind.as_ref() == ">&" {
+            is_dup = true;
+            return true;
+        }
+        matches!(kind.as_ref(), ">" | ">>" | ">|" | "&>" | "&>>" | "<>")
+    });
+    if !is_output {
+        return None;
+    }
+    let destination = redirect.field("destination")?;
+    if node_is_dynamic_shell_word(&destination) {
+        return Some(OutputWriteTarget::Dynamic);
+    }
+    let text = destination.text();
+    let decoded = dequoted_executable_word(text.as_ref());
+    if decoded.is_empty() || decoded == "/dev/null" || (is_dup && names_a_descriptor(&decoded)) {
+        return None;
+    }
+    Some(OutputWriteTarget::Literal(decoded.into_owned()))
+}
+
+/// Prove that `consumer` is a direct, trusted non-shell interpreter invocation
+/// running a literal plain file path as its script, returning the interpreter
+/// basename, decoded script path, script language, and exact byte range of the
+/// script path operand node.
+fn literal_non_shell_script_consumer_operand<D: ast_grep_core::Doc>(
+    consumer: &ast_grep_core::Node<'_, D>,
+) -> Option<(String, String, ScriptLanguage, Range<usize>)> {
+    if consumer.children().any(|child| {
+        matches!(
+            child.kind().as_ref(),
+            "variable_assignment" | "file_redirect" | "heredoc_redirect" | "herestring_redirect"
+        )
+    }) {
+        return None;
+    }
+    let program_node = consumer.field("name")?;
+    if program_node.kind().as_ref() != "command_name" {
+        return None;
+    }
+    let program_words = literal_script_words(&program_node)?;
+    let [program] = program_words.as_slice() else {
+        return None;
+    };
+    if !trusted_literal_script_program(program) {
+        return None;
+    }
+    let interpreter = program.rsplit('/').next()?;
+    let language = ScriptLanguage::from_command(interpreter);
+    if !matches!(
+        language,
+        ScriptLanguage::Python
+            | ScriptLanguage::JavaScript
+            | ScriptLanguage::Ruby
+            | ScriptLanguage::Perl
+            | ScriptLanguage::Php
+    ) {
+        return None;
+    }
+
+    let args: Vec<_> = consumer
+        .children()
+        .filter(ast_grep_core::Node::is_named)
+        .filter(|child| child.node_id() != program_node.node_id())
+        .collect();
+
+    if !matches!(
+        language,
+        ScriptLanguage::Python | ScriptLanguage::JavaScript
+    ) {
+        let [arg] = args.as_slice() else {
+            return None;
+        };
+        if !matches!(arg.kind().as_ref(), "word" | "raw_string" | "string") {
+            return None;
+        }
+        let decoded = literal_script_words(arg)?;
+        let [path] = decoded.as_slice() else {
+            return None;
+        };
+        return is_plain_file_path(path)
+            .then(|| (interpreter.to_string(), path.clone(), language, arg.range()));
+    }
+
+    let mut after_double_dash = false;
+    for arg in args {
+        if !matches!(
+            arg.kind().as_ref(),
+            "word" | "raw_string" | "string" | "concatenation"
+        ) {
+            return None;
+        }
+        let decoded = literal_script_words(&arg)?;
+        let [word] = decoded.as_slice() else {
+            return None;
+        };
+        if after_double_dash {
+            return is_plain_file_path(word)
+                .then(|| (interpreter.to_string(), word.clone(), language, arg.range()));
+        }
+        if word == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !word.starts_with('-') {
+            return is_plain_file_path(word)
+                .then(|| (interpreter.to_string(), word.clone(), language, arg.range()));
+        }
+        let preserves_source = match language {
+            ScriptLanguage::Python => word.strip_prefix('-').is_some_and(|flags| {
+                !flags.is_empty()
+                    && flags
+                        .bytes()
+                        .all(|flag| PYTHON_RUN_MODE_FLAGS.contains(&flag))
+            }),
+            ScriptLanguage::JavaScript => node_warning_option(word),
+            _ => false,
+        };
+        if !preserves_source {
+            return None;
+        }
+    }
+    None
 }
 
 /// Mask only quoted Python/JavaScript interpreter heredoc bodies (the exact
@@ -13280,6 +13842,7 @@ fn written_heredoc_interpreter_with_argv(
         body,
         destinations,
         chained_consumer,
+        stdout_discarded: _,
     } = write;
     // A writer that also chains a command on its heredoc line has a second,
     // unproven consumer before the later one.
@@ -13552,6 +14115,7 @@ fn literal_cat_file_write<'a, D: ast_grep_core::Doc>(
         body: input.body,
         destinations: vec![destination],
         chained_consumer: input.chained_consumer,
+        stdout_discarded: true,
     })
 }
 
@@ -13595,14 +14159,20 @@ fn literal_tee_file_write<'a, D: ast_grep_core::Doc>(
         return None;
     }
     let input = literal_quoted_write_input(writer)?;
-    if input.stdout.is_some_and(|path| path != "/dev/null") {
+    if input
+        .stdout
+        .as_deref()
+        .is_some_and(|path| path != "/dev/null")
+    {
         return None;
     }
+    let stdout_discarded = input.stdout.as_deref() == Some("/dev/null");
     Some(LiteralFileWrite {
         operator_start: input.operator_start,
         body: input.body,
         destinations: destinations.to_vec(),
         chained_consumer: input.chained_consumer,
+        stdout_discarded,
     })
 }
 
@@ -13711,6 +14281,7 @@ struct LiteralFileWrite<'a, D: ast_grep_core::Doc> {
     body: Range<usize>,
     destinations: Vec<String>,
     chained_consumer: Option<ast_grep_core::Node<'a, D>>,
+    stdout_discarded: bool,
 }
 
 fn literal_heredoc_write_owner<'a, D: ast_grep_core::Doc>(
@@ -16100,8 +16671,29 @@ fn names_a_descriptor(word: &str) -> bool {
 /// before a file's first write cannot consume the newly written body (#525).
 /// All other mentions retain the conservative treatment, including readers
 /// inside loops and commands whose execution may be deferred.
+struct NestedBodyWrites<'a> {
+    write_pos: usize,
+    written: &'a mut Vec<(String, usize)>,
+    variable_targets: &'a mut Vec<(String, usize)>,
+    wrote: bool,
+}
+
 fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
+    written_file_is_executed_with_depth(command, bodies, 0, None)
+}
+
+#[allow(clippy::too_many_lines)]
+fn written_file_is_executed_with_depth(
+    command: &str,
+    bodies: &[Range<usize>],
+    depth: usize,
+    outer_writes: Option<&mut NestedBodyWrites<'_>>,
+) -> bool {
     use crate::normalize::NormalizeTokenKind;
+    const MAX_NESTED_WRITE_DEPTH: usize = 8;
+    if depth >= MAX_NESTED_WRITE_DEPTH {
+        return true;
+    }
     /// Programs whose mention of a file neither runs it nor hands it on.
     /// Copiers (`cp`, `mv`, `install`, `adb push`) are deliberately absent:
     /// the copy could run later under a name this check does not follow.
@@ -16166,7 +16758,6 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
     let Ok(outside) = String::from_utf8(outside) else {
         return true;
     };
-    let ordered_readers = ordered_file_reader_ranges(command, &outside);
     let tokens = crate::normalize::tokenize_for_normalization(&outside);
     let name_of = |word: &str| -> String {
         let word = dequoted_executable_word(word);
@@ -16219,13 +16810,33 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
             segment_start = index + 1;
             continue;
         }
-        if !process_substitution_bodies(text).is_empty() {
+        let proc_sub_bodies = process_substitution_bodies(text);
+        if !proc_sub_bodies.is_empty() {
             // A process substitution names a generated descriptor, not a
             // literal written file, including after `>` or as a tee operand.
-            // Its nested command is checked independently as a consumer below.
+            // Its nested command is checked independently as a consumer below,
+            // and any writes performed inside `<(...)`/`>(...)` must also be
+            // recorded so a file written there and executed later is never
+            // masked as inert data (#769).
             process_substitution_words[index] = true;
             pending_target = false;
             pending_duplication = false;
+            for body_range in proc_sub_bodies {
+                let mut nested = NestedBodyWrites {
+                    write_pos: segment_start,
+                    written: &mut written,
+                    variable_targets: &mut variable_targets,
+                    wrote: false,
+                };
+                if written_file_is_executed_with_depth(
+                    &text[body_range],
+                    &[],
+                    depth + 1,
+                    Some(&mut nested),
+                ) {
+                    return true;
+                }
+            }
             continue;
         }
         if std::mem::take(&mut pending_target) {
@@ -16298,14 +16909,15 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
                 if let Some((name, value)) = literal_assignment(text) {
                     assignments.push((name, value));
                 }
-                if !is_shell_env_assignment(text)
-                    && !matches!(
-                        text,
+                if !is_shell_env_assignment(text) {
+                    let candidate = name_of(text);
+                    if !matches!(
+                        candidate.as_str(),
                         "sudo" | "env" | "nohup" | "exec" | "command" | "time" | "nice" | "builtin"
-                    )
-                {
-                    command_word = Some(name_of(text));
-                    executable_tokens[index] = true;
+                    ) {
+                        command_word = Some(candidate);
+                        executable_tokens[index] = true;
+                    }
                 }
             }
             Some("tee") if !text.starts_with('-') => {
@@ -16332,6 +16944,42 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
         }
     }
     segments.push((segment_start, tokens.len(), command_word, false));
+    // A write inside a quoted command substitution (`x="$(tee a.py <<'E'…)"`,
+    // including nested `$(echo $(tee a.py …))`) is grouped into one outer word
+    // by `tokenize_for_normalization`, hiding `tee`/`>`/`dd`/`dcg create-new`
+    // from the top-level token scan above (#769). Inspect extracted
+    // command-substitution bodies in one bounded pass (failing closed on parse
+    // error or depth exhaustion) so each nested body is visited at most once.
+    if outside.contains("$(") || outside.contains('`') {
+        let Ok(substitutions) = extract_posix_command_substitutions(&outside) else {
+            return true;
+        };
+        for sub in substitutions {
+            let enclosing_index = tokens.iter().position(|token| {
+                token.kind == NormalizeTokenKind::Word
+                    && token.byte_range.start <= sub.start
+                    && sub.start < token.byte_range.end
+            });
+            let write_pos = enclosing_index.unwrap_or(0);
+            let mut nested = NestedBodyWrites {
+                write_pos,
+                written: &mut written,
+                variable_targets: &mut variable_targets,
+                wrote: false,
+            };
+            if written_file_is_executed_with_depth(&sub.body, &[], depth + 1, Some(&mut nested)) {
+                return true;
+            }
+            if nested.wrote
+                && let Some(idx) = enclosing_index
+                && tokens[idx]
+                    .text(&outside)
+                    .is_some_and(is_shell_env_assignment)
+            {
+                write_targets[idx] = true;
+            }
+        }
+    }
     // `f=out.sh; cat > $f`: the redirect writes the literal value. Every value
     // the command gives the variable counts, whatever their order. Kept apart
     // from `written`, since the assignment itself spells the name without
@@ -16364,6 +17012,22 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
     written.sort_unstable();
     // Sorting also orders each file's writes, so retain its earliest command.
     written.dedup_by(|later, earlier| later.0 == earlier.0);
+    if let Some(outer) = outer_writes {
+        for (name, _) in &written {
+            outer.written.push((name.clone(), outer.write_pos));
+            outer.wrote = true;
+        }
+        for (target, _) in &variable_targets {
+            outer
+                .variable_targets
+                .push((target.clone(), outer.write_pos));
+            outer.wrote = true;
+        }
+        for (name, _) in &variable_written {
+            outer.written.push((name.clone(), outer.write_pos));
+            outer.wrote = true;
+        }
+    }
     if written.is_empty() && variable_written.is_empty() {
         return false;
     }
@@ -16372,6 +17036,7 @@ fn written_file_is_executed(command: &str, bodies: &[Range<usize>]) -> bool {
     if written.len() + variable_written.len() > 32 {
         return true;
     }
+    let ordered_readers = ordered_file_reader_ranges(command, &outside);
     let data_consumers = literal_file_data_consumers(command, &outside);
     // A copy consumes bytes as data, but does not make them permanently
     // inert. Follow literal destination aliases before judging all consumers,
@@ -30577,5 +31242,29 @@ mod issue_560_masking_tests {
         ] {
             assert!(!joined_words_run_an_expansion_as_a_command(raw), "{raw}");
         }
+    }
+
+    #[test]
+    fn issue_769_deeply_nested_process_substitution_is_linear_and_fail_closed() {
+        let depth = 20usize;
+        let mut command = String::from("cat ");
+        for _ in 0..depth {
+            command.push_str("<(cat ");
+        }
+        command.push_str("<(echo 2>&1)");
+        for _ in 0..depth {
+            command.push(')');
+        }
+        let started = Instant::now();
+        let executed = written_file_is_executed(&command, &[]);
+        let elapsed = started.elapsed();
+        assert!(
+            executed,
+            "deeply nested process substitution beyond depth cap must fail closed"
+        );
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "nested write scan must stay linear without O(2^d) blowup, took {elapsed:?}"
+        );
     }
 }
