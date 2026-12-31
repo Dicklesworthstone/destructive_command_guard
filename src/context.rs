@@ -130,7 +130,7 @@ impl Span {
     }
 }
 
-type SpanVec = SmallVec<[Span; 32]>;
+type SpanVec = SmallVec<Span, 32>;
 
 /// A collection of classified spans for a command.
 ///
@@ -1531,7 +1531,7 @@ fn flowctl_static_word(raw: &str) -> Option<String> {
 
 /// Return static data operand indices for flowctl gate check/receipt (#538).
 #[must_use]
-pub(crate) fn flowctl_gate_data_values(words: &[&str]) -> Option<SmallVec<[usize; 4]>> {
+pub(crate) fn flowctl_gate_data_values(words: &[&str]) -> Option<SmallVec<usize, 4>> {
     if words.len() > 128 {
         return None;
     }
@@ -1719,7 +1719,7 @@ fn sanitize_mask_ranges(
     command: &str,
     depth: usize,
     budget: &mut HeredocReadBudget,
-) -> Option<SmallVec<[Range<usize>; 8]>> {
+) -> Option<SmallVec<Range<usize>, 8>> {
     budget.spend(command)?;
     let mut masked = plain_sanitize_mask_ranges(command)?;
     if masked.is_empty() || depth >= HEREDOC_SCAN_MAX_DEPTH {
@@ -1741,7 +1741,7 @@ fn sanitize_mask_ranges_by_parts(
     bodies: &[HeredocBody],
     depth: usize,
     budget: &mut HeredocReadBudget,
-) -> Option<SmallVec<[Range<usize>; 8]>> {
+) -> Option<SmallVec<Range<usize>, 8>> {
     budget.spend(command)?;
     let mut outside = command.as_bytes().to_vec();
     for body in bodies {
@@ -1765,7 +1765,7 @@ fn sanitize_mask_ranges_by_parts(
 }
 
 /// The ranges both sorted, merged range lists cover.
-fn intersect_ranges(left: &[Range<usize>], right: &[Range<usize>]) -> SmallVec<[Range<usize>; 8]> {
+fn intersect_ranges(left: &[Range<usize>], right: &[Range<usize>]) -> SmallVec<Range<usize>, 8> {
     let mut both = SmallVec::new();
     let (mut l, mut r) = (0, 0);
     while l < left.len() && r < right.len() {
@@ -1784,7 +1784,7 @@ fn intersect_ranges(left: &[Range<usize>], right: &[Range<usize>]) -> SmallVec<[
 }
 
 /// [`sanitize_mask_ranges`] for `command` read whole, heredoc bodies and all.
-fn plain_sanitize_mask_ranges(command: &str) -> Option<SmallVec<[Range<usize>; 8]>> {
+fn plain_sanitize_mask_ranges(command: &str) -> Option<SmallVec<Range<usize>, 8>> {
     // Quick-reject: if no safe-registry commands appear in the input AND no comments,
     // no masking is possible. Skip expensive tokenization entirely. This is a significant
     // optimization for heredocs and other large inputs that don't use these commands.
@@ -1867,8 +1867,8 @@ fn token_mask_ranges(
     command: &str,
     tokens: &[SanitizeToken],
     may_have_flowctl_data: bool,
-) -> Option<SmallVec<[Range<usize>; 8]>> {
-    let mut mask_ranges: SmallVec<[Range<usize>; 8]> = SmallVec::new();
+) -> Option<SmallVec<Range<usize>, 8>> {
+    let mut mask_ranges: SmallVec<Range<usize>, 8> = SmallVec::new();
 
     // Per-segment state (segments split on shell separators like |, ;, &&, ||).
     let mut segment_cmd: Option<&str> = None;
@@ -3199,7 +3199,7 @@ fn glued_redirect_split_position(token: &str) -> Option<usize> {
 /// and target stay visible for the destructive-redirect rules, as they do for
 /// `echo` above.
 fn push_data_value(
-    mask_ranges: &mut SmallVec<[Range<usize>; 8]>,
+    mask_ranges: &mut SmallVec<Range<usize>, 8>,
     token_text: &str,
     token_start: usize,
     range: Range<usize>,
@@ -3297,7 +3297,7 @@ impl SanitizeToken {
     }
 }
 
-type SanitizeTokens = SmallVec<[SanitizeToken; 16]>;
+type SanitizeTokens = SmallVec<SanitizeToken, 16>;
 
 fn tokenize_command(command: &str) -> SanitizeTokens {
     let bytes = command.as_bytes();
@@ -3858,9 +3858,9 @@ impl HeredocReadBudget {
 /// (parentheses, braces, backslashes, comment signs) is kept: it opens
 /// nothing that runs past a line, and the patterns that read a body run as a
 /// script need it.
-fn heredoc_body_openers(command: &str) -> SmallVec<[Range<usize>; 8]> {
+fn heredoc_body_openers(command: &str) -> SmallVec<Range<usize>, 8> {
     let bytes = command.as_bytes();
-    let mut openers: SmallVec<[Range<usize>; 8]> = SmallVec::new();
+    let mut openers: SmallVec<Range<usize>, 8> = SmallVec::new();
     for bodies in heredoc_body_layouts(command) {
         for body in bodies {
             openers.extend(
@@ -3904,7 +3904,7 @@ fn heredoc_body_openers(command: &str) -> SmallVec<[Range<usize>; 8]> {
 pub(crate) fn heredoc_body_ranges(
     command: &str,
     rules: HeredocRules,
-) -> SmallVec<[HeredocBody; 2]> {
+) -> SmallVec<HeredocBody, 2> {
     let bytes = command.as_bytes();
     if memchr::memmem::find(bytes, b"<<").is_none() {
         return SmallVec::new();
@@ -3923,7 +3923,7 @@ pub(crate) fn heredoc_body_ranges(
 /// The heredoc body layouts of `command` a reader takes apart: bash's, and
 /// dash's where it differs (see [`HeredocRules`]); a rule set that finds no
 /// body adds none. Empty when there is no body.
-pub(crate) fn heredoc_body_layouts(command: &str) -> SmallVec<[SmallVec<[HeredocBody; 2]>; 2]> {
+pub(crate) fn heredoc_body_layouts(command: &str) -> SmallVec<SmallVec<HeredocBody, 2>, 2> {
     let mut layouts = SmallVec::new();
     let bash = heredoc_body_ranges(command, HeredocRules::Bash);
     let dash = heredoc_body_ranges(command, HeredocRules::Dash);
@@ -3940,9 +3940,9 @@ pub(crate) fn heredoc_body_layouts(command: &str) -> SmallVec<[SmallVec<[Heredoc
 /// under every rule set, sorted and merged. A reader that leaves bodies out
 /// leaves out only these: text one shell reads as a body may be commands to
 /// another.
-pub(crate) fn undisputed_heredoc_body_ranges(command: &str) -> SmallVec<[Range<usize>; 8]> {
-    let ranges = |rules| -> SmallVec<[Range<usize>; 8]> {
-        let mut ranges: SmallVec<[Range<usize>; 8]> = heredoc_body_ranges(command, rules)
+pub(crate) fn undisputed_heredoc_body_ranges(command: &str) -> SmallVec<Range<usize>, 8> {
+    let ranges = |rules| -> SmallVec<Range<usize>, 8> {
+        let mut ranges: SmallVec<Range<usize>, 8> = heredoc_body_ranges(command, rules)
             .into_iter()
             .map(|body| body.range)
             .collect();
@@ -4032,10 +4032,10 @@ enum HeredocCodeEnd {
 struct HeredocScanner<'a> {
     bytes: &'a [u8],
     rules: HeredocRules,
-    bodies: SmallVec<[HeredocBody; 2]>,
+    bodies: SmallVec<HeredocBody, 2>,
     pending: Vec<PendingHeredoc>,
     /// The carriage returns [`bash_heredoc_line_end_view`] writes out.
-    carriage_returns: SmallVec<[usize; 2]>,
+    carriage_returns: SmallVec<usize, 2>,
 }
 
 impl HeredocScanner<'_> {
@@ -4342,7 +4342,7 @@ impl HeredocScanner<'_> {
         // carriage returns of those lines; `EOF\r` then a bare `EOF`, whether
         // there is one, and whether writing the word's carriage return as `_`
         // would make another body line its terminator.
-        let mut early_ends: SmallVec<[usize; 2]> = SmallVec::new();
+        let mut early_ends: SmallVec<usize, 2> = SmallVec::new();
         let mut bare_word_line = false;
         let mut view_collides = false;
         let line_end_from =
@@ -4428,7 +4428,7 @@ impl HeredocScanner<'_> {
     fn note_line_ends(
         &mut self,
         heredoc: &PendingHeredoc,
-        early_ends: SmallVec<[usize; 2]>,
+        early_ends: SmallVec<usize, 2>,
         bare_word_line: bool,
         cr_end: Option<usize>,
     ) {
@@ -4454,7 +4454,7 @@ pub(crate) fn shell_parse_source(command: &str) -> Cow<'_, str> {
     if memchr::memmem::find(command.as_bytes(), b"\\\n").is_none() {
         return Cow::Borrowed(command);
     }
-    let terminators: SmallVec<[Range<usize>; 2]> = heredoc_body_ranges(command, HeredocRules::Bash)
+    let terminators: SmallVec<Range<usize>, 2> = heredoc_body_ranges(command, HeredocRules::Bash)
         .into_iter()
         .filter_map(|body| body.joined_terminator)
         .collect();
@@ -4675,8 +4675,8 @@ fn segment_start_before_flag(command: &str, flag_start: usize) -> usize {
 }
 
 #[must_use]
-fn merge_ranges(ranges: &[Range<usize>]) -> SmallVec<[Range<usize>; 8]> {
-    let mut merged: SmallVec<[Range<usize>; 8]> = SmallVec::new();
+fn merge_ranges(ranges: &[Range<usize>]) -> SmallVec<Range<usize>, 8> {
+    let mut merged: SmallVec<Range<usize>, 8> = SmallVec::new();
     for range in ranges {
         if let Some(last) = merged.last_mut() {
             if range.start <= last.end {

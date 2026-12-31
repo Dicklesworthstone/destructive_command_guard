@@ -3742,8 +3742,8 @@ fn find_ascii_case_insensitive(haystack: &[u8], needle: &[u8], offset: usize) ->
     position.map(|position| offset + position)
 }
 
-fn split_keyword_parts(keyword: &str) -> SmallVec<[&str; 4]> {
-    let mut parts: SmallVec<[&str; 4]> = SmallVec::new();
+fn split_keyword_parts(keyword: &str) -> SmallVec<&str, 4> {
+    let mut parts: SmallVec<&str, 4> = SmallVec::new();
     let mut start: Option<usize> = None;
 
     for (idx, byte) in keyword.bytes().enumerate() {

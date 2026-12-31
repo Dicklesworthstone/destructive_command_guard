@@ -116,7 +116,7 @@ pub struct ConfidenceScore {
     /// Higher values mean more confident the match is truly destructive.
     pub value: f32,
     /// Signals that contributed to this score (for debugging/explain).
-    pub signals: SmallVec<[ConfidenceSignal; 4]>,
+    pub signals: SmallVec<ConfidenceSignal, 4>,
 }
 
 impl Default for ConfidenceScore {

@@ -1895,7 +1895,7 @@ fn is_dashed_git_builtin(word: &GitSemanticWord, dialect: ShellDialect) -> bool 
 fn dashed_git_builtin_subcommands(
     word: &GitSemanticWord,
     dialect: ShellDialect,
-) -> SmallVec<[&'static str; 4]> {
+) -> SmallVec<&'static str, 4> {
     CORE_GIT_DASHED_BUILTINS
         .iter()
         .filter_map(|(bare, exe, subcommand)| {
@@ -6157,7 +6157,7 @@ pub(crate) fn syntax_view_for_pattern_matching(
         args.push_str(&shell_words::quote(&word.decoded));
     }
     let subcommands = if executable_unbounded {
-        SmallVec::<[&'static str; 4]>::new()
+        SmallVec::<&'static str, 4>::new()
     } else {
         dashed_git_builtin_subcommands(executable, dialect)
     };
