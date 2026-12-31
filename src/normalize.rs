@@ -2824,7 +2824,7 @@ impl NormalizeToken {
     }
 }
 
-pub type NormalizeTokens = SmallVec<[NormalizeToken; 16]>;
+pub type NormalizeTokens = SmallVec<NormalizeToken, 16>;
 
 /// The shell syntax that produced a raw command token.
 ///
